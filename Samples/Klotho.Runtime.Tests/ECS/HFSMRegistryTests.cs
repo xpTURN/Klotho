@@ -1,4 +1,7 @@
 using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Threading;
 using NUnit.Framework;
 
 using xpTURN.Klotho.ECS.FSM;
@@ -69,6 +72,78 @@ namespace xpTURN.Klotho.ECS.Tests
             HFSMRoot.Register(MakeRoot(RootId));
 
             Assert.Throws<InvalidOperationException>(() => HFSMRoot.Register(MakeRoot(RootId)));
+        }
+
+        private static FieldInfo RegistryField
+            => typeof(HFSMRoot).GetField("_registry", BindingFlags.NonPublic | BindingFlags.Static);
+
+        [Test] // A reader that already holds the registry keeps a complete one while another thread registers or clears.
+        public void RegisterAndClear_LeaveTheRegistryAReaderHolds_Unchanged()
+        {
+            HFSMRoot.Register(MakeRoot(RootId));
+            var held = (Dictionary<int, HFSMRoot>)RegistryField.GetValue(null);
+
+            HFSMRoot.Register(MakeRoot(RootId + 1));
+            Assert.AreEqual(1, held.Count, "registering must not change the registry a reader already holds");
+            Assert.IsFalse(held.ContainsKey(RootId + 1));
+            Assert.IsTrue(HFSMRoot.Has(RootId + 1));
+
+            var heldBeforeClear = (Dictionary<int, HFSMRoot>)RegistryField.GetValue(null);
+            HFSMRoot.Clear();
+            Assert.AreEqual(2, heldBeforeClear.Count, "clearing must not empty the registry a reader already holds");
+            Assert.IsFalse(HFSMRoot.Has(RootId));
+        }
+
+        [Test] // Readers on other threads keep finding a registered root while more roots are registered.
+        public void Get_FromOtherThreads_WhileRegistering_AlwaysFindsARegisteredRoot()
+        {
+            const int Rounds = 200, Writes = 2000, Readers = 4;
+            long failures = 0;
+            int missingAfter = 0;
+            for (int round = 0; round < Rounds; round++)
+            {
+                HFSMRoot.Clear();
+                HFSMRoot.Register(MakeRoot(RootId));
+                int stop = 0;
+                var readers = new Thread[Readers];
+                for (int t = 0; t < Readers; t++)
+                {
+                    readers[t] = new Thread(() =>
+                    {
+                        while (Volatile.Read(ref stop) == 0)
+                        {
+                            try
+                            {
+                                if (!HFSMRoot.Has(RootId) || HFSMRoot.Get(RootId).RootId != RootId)
+                                    Interlocked.Increment(ref failures);
+                            }
+                            catch (ArgumentException) { Interlocked.Increment(ref failures); }
+                        }
+                    });
+                    readers[t].Start();
+                }
+                for (int i = 0; i < Writes; i++)
+                    HFSMRoot.Register(MakeRoot(RootId + 1 + i));
+                Volatile.Write(ref stop, 1);
+                foreach (var reader in readers) reader.Join();
+                for (int i = 0; i < Writes; i++)
+                    if (!HFSMRoot.Has(RootId + 1 + i)) missingAfter++;
+            }
+            Assert.AreEqual(0, failures, "a reader failed to find a root registered before it started");
+            Assert.AreEqual(0, missingAfter, "a registered root is missing after the writer finished");
+        }
+
+        [Test] // The editor's HFSM window reads this field by name and casts it to this type; a rename or a type
+               // change breaks the window without a compile error.
+        public void RegistryField_KeepsTheNameAndTypeTheEditorWindowReads()
+        {
+            var field = RegistryField;
+            Assert.IsNotNull(field);
+            Assert.AreEqual(typeof(Dictionary<int, HFSMRoot>), field.FieldType);
+
+            var root = MakeRoot(RootId);
+            HFSMRoot.Register(root);
+            Assert.AreSame(root, ((Dictionary<int, HFSMRoot>)field.GetValue(null))[RootId]);
         }
 
         [Test]

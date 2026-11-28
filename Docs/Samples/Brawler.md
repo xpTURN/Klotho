@@ -353,7 +353,7 @@ Higher Priority is evaluated first. Evade / knockback take top priority.
 
 ### 10-3. Registration
 
-`BotHFSMRoot.Build()` assembles the graph with the fluent `HFSMBuilder` (`Default` / `State` / `OnEnter`·`OnUpdate` / `To` / `Build`), called once from `BrawlerSimulationCallbacks.RegisterSystems()` right after DataAssets load. `Build()` validates the graph at registration (duplicate / dangling / non-dense ids, default-not-set, reachability) and stably sorts each state's transitions by descending priority. `BotFSMSystem` then holds the registered root per entity with `BotComponent` and calls `Tick()` every PreUpdate. See [Brawler.D.BotHFSM.md](Brawler.D.BotHFSM.md) §D-2.
+`BotHFSMRoot.Create()` assembles the graph with the fluent `HFSMBuilder` (`Default` / `State` / `OnEnter`·`OnUpdate` / `To` / `BuildIsolated`) and returns a new isolated root, with its own decision and action instances, on every call. `BotFSMSystem.OnInit()` calls it once per simulation after resolving that simulation's DataAssets and keeps the root (`BotFSMSystem.Root`); bots are spawned and updated with that root, so rooms of a dedicated server, which tick in parallel, never share a decision or action. The builder validates the graph (duplicate / dangling / non-dense ids, default-not-set, reachability) and stably sorts each state's transitions by descending priority. See [Brawler.D.BotHFSM.md](Brawler.D.BotHFSM.md) §D-2.
 
 ---
 
@@ -716,7 +716,7 @@ Phase 11 — Verify SyncTest · Desync · Replay · Spectator / Late Join
 | [Brawler.A.Skills.md](Brawler.A.Skills.md) | 4 classes × 2 skills spec + `PlatformerCommandSystem` branching code + SkillConfigAsset defaults |
 | [Brawler.B.Systems.md](Brawler.B.Systems.md) | Core logic of the 16 systems (TopdownMovement, Knockback, BoundaryCheck, GroundClamp, CombatHelper, etc.) |
 | [Brawler.C.DataAssets.md](Brawler.C.DataAssets.md) | All fields of the 9 DataAssets + AssetId allocation rules + defaults |
-| [Brawler.D.BotHFSM.md](Brawler.D.BotHFSM.md) | `BotHFSMRoot.Build()` implementation + decision criteria for the 6 Decisions |
+| [Brawler.D.BotHFSM.md](Brawler.D.BotHFSM.md) | `BotHFSMRoot.Create()` implementation + decision criteria for the 6 Decisions |
 | [Brawler.E.Bootstrap.md](Brawler.E.Bootstrap.md) | `BrawlerGameController` — full Awake → Start → HostGame / JoinGame / Replay flow |
 | [Brawler.F.SceneNumbers.md](Brawler.F.SceneNumbers.md) | Spawn coordinates · platform paths · physics constants · prefab checklist · Animator parameters |
 | [Brawler.G.InputCapture.md](Brawler.G.InputCapture.md) | Full `BrawlerInputCapture` code + key mapping + split-screen extension |

@@ -208,10 +208,10 @@ namespace xpTURN.Klotho.Tests.ECS.Systems
             frame.Add(entity, new SpawnMarkerComponent { PlayerId = playerId, SpawnPosition = spawn });
 
             // Explicit, because the bot is spawned AFTER Initialize(): BotFSMSystem.OnInit only
-            // registers the HFSM root, and Pass 2's filter requires an HFSMComponent before it will
+            // builds the HFSM root, and Pass 2's filter requires an HFSMComponent before it will
             // give the bot a nav agent at all. Without this the bots exist, never think, never get
             // a destination, and the fixture is back to motionless agents.
-            xpTURN.Klotho.ECS.FSM.HFSMManager.Init(ref frame, entity, BotHFSMRoot.Id);
+            xpTURN.Klotho.ECS.FSM.HFSMManager.Init(ref frame, entity, sim.Bots.Root);
             return entity;
         }
 

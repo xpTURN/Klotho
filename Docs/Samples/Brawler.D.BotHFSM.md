@@ -1,7 +1,7 @@
 # Brawler Appendix D — Bot HFSM Builder & Decision Predicates
 
 > Related: [Brawler.md](Brawler.md) §10 (Phase 7 — Bot HFSM) · [HFSM.md](../HFSM.md) (engine HFSM framework)
-> Target: `BotHFSMRoot.Build()` assembly + Decision criteria
+> Target: `BotHFSMRoot.Create()` assembly + Decision criteria
 >
 > ⚠️ **Note**: The snippets in §D-3 / §D-5 match the actual source (decisions derive `HFSMDecision`, actions derive `AIAction`, both taking `ref AIContext`; values flow through `AIParam<T>` / `AIFunction<T>`). Per-class skill logic lives in `BotFSMHelper` (§D-6). Threshold *values* (margin, knockback %, cooldowns) come from `BotDifficultyAsset` JSON and may change.
 
@@ -11,11 +11,11 @@
 
 ```
 BotFSMSystem (Update, multi-pass)
-   │ — Pass 1 runs HFSMManager.Update(frame, entity, ref AIContext) for every entity
+   │ — Pass 1 runs HFSMManager.Update(frame, entity, root, ref AIContext) for every entity
    │   matching <Transform, Character, Bot, PhysicsBody, HFSMComponent>
    ▼
-HFSMManager + per-entity HFSMComponent (drives the graph registered under BotHFSMRoot.Id=1)
-   │   graph is built once via BotHFSMRoot.Build() and registered into the HFSMRoot registry
+HFSMManager + per-entity HFSMComponent (drives this simulation's root; RootId = BotHFSMRoot.Id = 1)
+   │   BotFSMSystem builds the root once per simulation via BotHFSMRoot.Create() (isolated, not looked up by id)
    │
    ├── 5 states: Idle(0) / Chase(1) / Attack(2) / Evade(3) / Skill(4)
    │
@@ -52,93 +52,89 @@ State-transition diagram:
 
 ---
 
-## D-2. BotHFSMRoot.Build() — Actual Implementation
+## D-2. BotHFSMRoot.Create() — Actual Implementation
 
 ```csharp
 using xpTURN.Klotho.ECS.FSM;
 
 namespace Brawler
 {
+    /// <summary>
+    /// Bot AI state-graph definition.
+    /// Built as a flat FSM (5 states).
+    /// <see cref="Create"/> builds a new isolated root on every call, with its own decision and action
+    /// instances, so each simulation runs its bots on a root built from its own data assets. Rooms of a
+    /// dedicated server tick in parallel; a root shared between simulations would carry one room's assets
+    /// and per-execution state (the skill command <see cref="SkillUpdateAction"/> fills) into another.
+    /// </summary>
     public static class BotHFSMRoot
     {
-        public const int Id = 1; // HFSMRoot registry key
+        public const int Id = 1; // RootId stored on each bot's HFSMComponent
 
+        // ── State IDs ─────────────────────────────────────────────────────────
         public const int Idle   = BotStateId.Idle;   // 0
         public const int Chase  = BotStateId.Chase;  // 1
         public const int Attack = BotStateId.Attack; // 2
         public const int Evade  = BotStateId.Evade;  // 3
         public const int Skill  = BotStateId.Skill;  // 4
 
-        // Singleton Decisions / Actions (graph is shared by every entity, so these are stateless)
-        static ShouldEvadeDecision     _shouldEvade;
-        static IsKnockbackDecision     _isKnockback   = new IsKnockbackDecision();
-        static InAttackRangeDecision   _inAttackRange;
-        static ShouldUseSkillDecision  _shouldUseSkill;
-        static HasTargetDecision       _hasTarget     = new HasTargetDecision();
-        static NoTargetDecision        _noTarget      = new NoTargetDecision();
-        static EvadeArrivedDecision    _evadeArrived  = new EvadeArrivedDecision();
-        static SkillActionDoneDecision _skillDone     = new SkillActionDoneDecision();
+        // ── Create ────────────────────────────────────────────────────────────
+        // Transition priorities live in BotPriority (higher = evaluated first).
+        // Evade/Skill are committed states holding only their single exit transition.
 
-        static ClearDestinationAction _clearDest  = new ClearDestinationAction();
-        static EvadeEnterAction       _evadeEnter;
-        static SkillUpdateAction      _skillUpdate;
-
-        public static void Build(BotBehaviorAsset behavior, BotDifficultyAsset[] diffAssets,
-                                 BasicAttackConfigAsset attack, SkillConfigAsset[][] skills)
+        public static HFSMRoot Create(BotBehaviorAsset behavior, BotDifficultyAsset[] diffAssets,
+                                      BasicAttackConfigAsset attack, SkillConfigAsset[][] skills)
         {
-            if (HFSMRoot.Has(Id)) return;   // prevent duplicate build
+            var shouldEvade    = new ShouldEvadeDecision(
+                                     AIParam.From(new EvadeMarginByDifficulty(diffAssets)),
+                                     AIParam.From(new EvadeKnockbackPctByDifficulty(diffAssets)),
+                                     AIParam.Const(behavior.StageBoundary));
+            var isKnockback    = new IsKnockbackDecision();
+            var inAttackRange  = new InAttackRangeDecision(AIParam.Const(attack.MeleeRangeSqr));
+            var shouldUseSkill = new ShouldUseSkillDecision(behavior, diffAssets, skills);
+            var hasTarget      = new HasTargetDecision();
+            var noTarget       = new NoTargetDecision();
+            var evadeArrived   = new EvadeArrivedDecision();
+            var skillDone      = new SkillActionDoneDecision();
 
-            // 1) Initialize Decisions / Actions. Difficulty-driven values flow through AIParam:
-            //    AIParam.From(AIFunction) reads per-entity difficulty at Decide-time; AIParam.Const
-            //    captures a fixed value. The Decision logic itself never touches the asset arrays.
-            _shouldEvade    = new ShouldEvadeDecision(
-                                  AIParam.From(new EvadeMarginByDifficulty(diffAssets)),
-                                  AIParam.From(new EvadeKnockbackPctByDifficulty(diffAssets)),
-                                  AIParam.Const(behavior.StageBoundary));
-            _inAttackRange  = new InAttackRangeDecision(AIParam.Const(attack.MeleeRangeSqr));
-            _shouldUseSkill = new ShouldUseSkillDecision(behavior, diffAssets, skills);
-            _evadeEnter     = new EvadeEnterAction(behavior);
-            _skillUpdate    = new SkillUpdateAction(behavior, diffAssets, skills);
+            var clearDest      = new ClearDestinationAction();
+            var evadeEnter     = new EvadeEnterAction(behavior);
+            var skillUpdate    = new SkillUpdateAction(behavior, diffAssets, skills);
 
-            // 2) Assemble the graph fluently — each State() omits its own self-transition.
-            //    To(...) adds a transition; Build() validates the graph (duplicate / dangling /
-            //    non-dense ids, default-not-set, reachability) and stably sorts each state's
-            //    transitions by descending priority before registering it under Id.
-            //    Priorities are named constants in BotPriority (below).
-            //    Named(...) is a display name only (Unity HFSM window / overlays), never read by the runtime.
-            new HFSMBuilder(Id)
+            return new HFSMBuilder(Id)
                 .Default(Idle)
                 .State(Idle).Named(nameof(Idle))                   // excludes the self transition
-                    .OnEnter(_clearDest)
-                    .To(Evade,  _shouldEvade,    priority: BotPriority.Evade)
-                    .To(Chase,  _isKnockback,    priority: BotPriority.Knockback)
-                    .To(Attack, _inAttackRange,  priority: BotPriority.Attack)
-                    .To(Skill,  _shouldUseSkill, priority: BotPriority.Skill)
-                    .To(Chase,  _hasTarget,      priority: BotPriority.HasTarget)
+                    .OnEnter(clearDest)
+                    .To(Evade,  shouldEvade,    priority: BotPriority.Evade)
+                    .To(Chase,  isKnockback,    priority: BotPriority.Knockback)
+                    .To(Attack, inAttackRange,  priority: BotPriority.Attack)
+                    .To(Skill,  shouldUseSkill, priority: BotPriority.Skill)
+                    .To(Chase,  hasTarget,      priority: BotPriority.HasTarget)
                 .State(Chase).Named(nameof(Chase))                 // excludes the hasTarget transition
-                    .To(Evade,  _shouldEvade,    priority: BotPriority.Evade)
-                    .To(Chase,  _isKnockback,    priority: BotPriority.Knockback)
-                    .To(Attack, _inAttackRange,  priority: BotPriority.Attack)
-                    .To(Skill,  _shouldUseSkill, priority: BotPriority.Skill)
-                    .To(Idle,   _noTarget,       priority: BotPriority.NoTarget)
+                    .To(Evade,  shouldEvade,    priority: BotPriority.Evade)
+                    .To(Chase,  isKnockback,    priority: BotPriority.Knockback)
+                    .To(Attack, inAttackRange,  priority: BotPriority.Attack)
+                    .To(Skill,  shouldUseSkill, priority: BotPriority.Skill)
+                    .To(Idle,   noTarget,       priority: BotPriority.NoTarget)
                 .State(Attack).Named(nameof(Attack))               // excludes the self transition
-                    .OnEnter(_clearDest)
-                    .To(Evade,  _shouldEvade,    priority: BotPriority.Evade)
-                    .To(Chase,  _isKnockback,    priority: BotPriority.Knockback)
-                    .To(Skill,  _shouldUseSkill, priority: BotPriority.Skill)
-                    .To(Chase,  _hasTarget,      priority: BotPriority.HasTarget)
-                    .To(Idle,   _noTarget,       priority: BotPriority.NoTarget)
+                    .OnEnter(clearDest)
+                    .To(Evade,  shouldEvade,    priority: BotPriority.Evade)
+                    .To(Chase,  isKnockback,    priority: BotPriority.Knockback)
+                    .To(Skill,  shouldUseSkill, priority: BotPriority.Skill)
+                    .To(Chase,  hasTarget,      priority: BotPriority.HasTarget)
+                    .To(Idle,   noTarget,       priority: BotPriority.NoTarget)
                 .State(Evade).Named(nameof(Evade))                 // committed: single exit transition
-                    .OnEnter(_evadeEnter)
-                    .To(Idle,   _evadeArrived,   priority: BotPriority.EvadeArrived)
+                    .OnEnter(evadeEnter)
+                    .To(Idle,   evadeArrived,   priority: BotPriority.EvadeArrived)
                 .State(Skill).Named(nameof(Skill))                 // committed: returns to Chase once the action lock clears
-                    .OnEnter(_clearDest)
-                    .OnUpdate(_skillUpdate)
-                    .To(Chase,  _skillDone,      priority: BotPriority.SkillDone)
-                .Build();
+                    .OnEnter(clearDest)
+                    .OnUpdate(skillUpdate)
+                    .To(Chase,  skillDone,      priority: BotPriority.SkillDone)
+                .BuildIsolated();
         }
     }
 
+    /// <summary>State ID constants.</summary>
     public static class BotStateId
     {
         public const int Idle   = 0;
@@ -148,8 +144,8 @@ namespace Brawler
         public const int Skill  = 4;
     }
 
-    // Transition priorities — higher is evaluated first (Build sorts each state's
-    // transitions by descending priority).
+    /// <summary>Transition priorities for the bot HFSM. Higher is evaluated first
+    /// (Build sorts each state's transitions by descending priority).</summary>
     public static class BotPriority
     {
         public const int SkillDone    = 100; // Skill → Chase (committed exit)
@@ -166,7 +162,7 @@ namespace Brawler
 
 **Key types**:
 - `HFSMBuilder` — Fluent assembler (`Default`, `State`, `OnEnter / OnUpdate / OnExit`, `Named`, `To`, `Build`). `Build()` validates the graph at registration and fails fast on structural defects (duplicate / dangling / non-dense state ids, default-not-set), runs a reachability BFS, and stably sorts each state's transitions by descending priority — the runtime evaluates transitions in array order, so the sort is what gives `priority` its meaning. `Named` may be called once per state and rejects a blank name; the name is stored on `HFSMStateNode.Name` for display only (the Unity HFSM window shows it in place of the id) and is never part of a snapshot or hash. Advisory findings (unreachable / duplicate priority / self-transition / two states sharing a name) warn via `IKLogger` by default; `Build(strict: true)` promotes them to throws.
-- `HFSMRoot` — Root registry (`.Register`, `.Has`, `.Get`) + the instance type itself (`RootId`, `DefaultStateId`, `States`; each `States[id].Name` carries the `Named` display name). `HFSMBuilder.Build()` constructs and registers it for you.
+- `HFSMRoot` — Root registry (`.Register`, `.Has`, `.Get`) + the instance type itself (`RootId`, `DefaultStateId`, `States`; each `States[id].Name` carries the `Named` display name). `HFSMBuilder.Build()` constructs and registers it; `BuildIsolated()`, which `BotHFSMRoot.Create()` uses, constructs it without registering.
 - `HFSMManager` — Static driver over a per-entity HFSM component. `Init` / `Deinit` / `Update(ref Frame, EntityRef, ref AIContext)` / `GetLeafStateId` / `TriggerEvent`. The non-generic overloads operate on `HFSMComponent`; the generic `HFSMManager.Update<TComp>` form supports multiple HFSM axes per entity.
 - `HFSMComponent` — Per-entity HFSM runtime state (active state chain, elapsed ticks, pending events) added by `HFSMManager.Init`. The bot filter requires it.
 - `AIContext` — `ref struct` passed to every Decide/Execute call. Carries `Frame`, `Entity`, `NavQuery`, `CommandSystem`, `RayCaster`, `Logger`. Built fresh by `BotFSMSystem` each tick.
@@ -174,7 +170,7 @@ namespace Brawler
 - `HFSMDecision` — Base for transition predicates: `bool Decide(ref AIContext context)`.
 - `AIAction` — Base for state enter / update / exit actions: `void Execute(ref AIContext context)`.
 
-Build timing: `BotHFSMRoot.Build()` is called once from `BotFSMSystem.OnInit()` (`IInitSystem`) after the DataAssets are resolved from the registry; `OnInit` then calls `HFSMManager.Init(ref frame, entity, BotHFSMRoot.Id)` for every pre-existing `BotComponent`.
+Build timing: `BotFSMSystem.OnInit()` (`IInitSystem`) resolves this simulation's DataAssets from its registry and calls `BotHFSMRoot.Create()`, keeping the root as `BotFSMSystem.Root`; `OnInit` then calls `HFSMManager.Init(ref frame, entity, root)` for every pre-existing `BotComponent`. Every simulation builds its own root because the actions are not stateless across simulations: `SkillUpdateAction` fills one reusable `PlayerInputCommand` per execution, and a dedicated server ticks its rooms in parallel. `OnInit` also registers one root in the `HFSMRoot` registry when the id is free, only for the editor's HFSM window.
 
 ---
 
@@ -465,7 +461,7 @@ public static class BotFSMHelper
 
 ## D-7. Spawn & Registration
 
-`BrawlerSimSetup.SpawnBots` spawns each bot from a class prototype (chosen by a seeded `DeterministicRandom`), adds a `BotComponent`, and registers it with the HFSM via `HFSMManager.Init`. **No `NavAgentComponent` is added at spawn** — `BotFSMSystem` attaches one lazily the first frame the bot has a destination (§D-7, Pass 2).
+`BrawlerSimSetup.SpawnBots` spawns each bot from a class prototype (chosen by a seeded `DeterministicRandom`), adds a `BotComponent`, and initializes its HFSM with the simulation's bot root (`HFSMManager.Init(…, botRoot)`, the root `BotFSMSystem` built). **No `NavAgentComponent` is added at spawn** — `BotFSMSystem` attaches one lazily the first frame the bot has a destination (§D-7, Pass 2).
 
 ```csharp
 int botPlayerId = maxPlayers + 1 + i;
@@ -484,14 +480,14 @@ frame.Add(entity, new BotComponent {
     State      = (byte)BotStateId.Idle,
     Difficulty = (byte)BotDifficulty.Easy,   // DecisionCooldown/AttackCooldown come from BotDifficultyAsset
 });
-HFSMManager.Init(ref frame, entity, BotHFSMRoot.Id);
+HFSMManager.Init(ref frame, entity, botRoot);   // this simulation's root (BotFSMSystem.Root)
 ```
 
 > `DecisionCooldown` and `AttackCooldown` are **not** seeded at spawn; `BotFSMSystem` refills them from `BotDifficultyAsset` (`DecisionCooldown` / `AttackCooldownBase`) per tick.
 
 Each tick, `BotFSMSystem.Update` runs over the filter `<TransformComponent, CharacterComponent, BotComponent, PhysicsBodyComponent, HFSMComponent>` in five passes:
 
-1. **FSM decision** — `ValidateTarget`, decrement `EvadeCooldown`; on `DecisionCooldown` expiry pick a target (`SelectTarget`) and run `HFSMManager.Update(ref frame, entity, ref context)`, then `UpdateDestination`; otherwise just `UpdateDestination`.
+1. **FSM decision** — `ValidateTarget`, decrement `EvadeCooldown`; on `DecisionCooldown` expiry pick a target (`SelectTarget`) and run `HFSMManager.Update(ref frame, entity, _root, ref context)`, then `UpdateDestination`; otherwise just `UpdateDestination`.
 2. **NavAgent sync** — when `bot.HasDestination`, lazily add + position-sync a `NavAgentComponent` and push `bot.Destination`; otherwise `NavAgentComponent.Stop`.
 3. **Nav simulation** — `_navSystem.Update` over the collected nav entities.
 4. **Result feedback** — clear `bot.HasDestination` for agents that reached `Arrived`.

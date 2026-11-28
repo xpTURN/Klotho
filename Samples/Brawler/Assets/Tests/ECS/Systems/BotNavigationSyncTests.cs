@@ -208,20 +208,18 @@ namespace xpTURN.Klotho.Tests
         }
 
         /// <summary>
-        /// Verifies that BotFSMSystem.OnInit registers BotHFSMRoot at Initialize() time.
-        /// OnInit runs inside sim.Initialize(), so it is called before SpawnBot.
-        /// To actually inject HFSMComponent into a bot entity,
-        /// SpawnBot must be called before Initialize() (right after prototype registration).
+        /// After BotFSMSystem.OnInit a bot root is in the registry, where the editor's HFSM window finds a
+        /// root by RootId. Every simulation builds the same graph, so one registered root serves them all;
+        /// the bots run on their own simulation's root (BotFSMSystem.Root).
         /// </summary>
         [Test]
         public void Init_RegistersBotHFSMRoot()
         {
-            // HFSMRoot is not registered before Initialize()
-            // (it may already be registered if another test ran first, but Build() is idempotent)
-            CreateSimulation(); // OnInit is invoked inside Initialize() -> BotHFSMRoot.Build()
+            // Another test may have registered one first: OnInit registers only when the id is free.
+            CreateSimulation(); // OnInit is invoked inside Initialize() -> BotHFSMRoot.Create()
 
             Assert.IsTrue(xpTURN.Klotho.ECS.FSM.HFSMRoot.Has(BotHFSMRoot.Id),
-                "BotHFSMRoot should be registered after BotFSMSystem.OnInit");
+                "a bot root should be in the registry for the HFSM window after BotFSMSystem.OnInit");
         }
 
         /// <summary>
@@ -231,9 +229,9 @@ namespace xpTURN.Klotho.Tests
         [Test]
         public void Init_BotHFSMRootStatesAreNamed()
         {
-            CreateSimulation(); // OnInit -> BotHFSMRoot.Build()
+            var sim = CreateSimulation(); // OnInit -> BotHFSMRoot.Create()
 
-            var root = xpTURN.Klotho.ECS.FSM.HFSMRoot.Get(BotHFSMRoot.Id);
+            var root = sim.GetSystem<BotFSMSystem>().Root;
             foreach (var state in root.States)
                 Assert.IsFalse(string.IsNullOrEmpty(state.Name), $"BotHFSMRoot state {state.StateId} has no name");
         }
@@ -257,8 +255,8 @@ namespace xpTURN.Klotho.Tests
             Assert.IsFalse(frame.Has<xpTURN.Klotho.ECS.FSM.HFSMComponent>(entity),
                 "HFSMComponent should not exist before explicit Init");
 
-            // Init directly after spawning
-            xpTURN.Klotho.ECS.FSM.HFSMManager.Init(ref frame, entity, BotHFSMRoot.Id);
+            // Init directly after spawning, with the simulation's bot root
+            xpTURN.Klotho.ECS.FSM.HFSMManager.Init(ref frame, entity, sim.GetSystem<BotFSMSystem>().Root);
 
             Assert.IsTrue(frame.Has<xpTURN.Klotho.ECS.FSM.HFSMComponent>(entity),
                 "HFSMComponent should exist after explicit HFSMManager.Init");

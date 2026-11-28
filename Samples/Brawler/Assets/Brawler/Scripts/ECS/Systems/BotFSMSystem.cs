@@ -27,6 +27,12 @@ namespace Brawler
 
         Frame        _lastFrame;
 
+        HFSMRoot     _root;
+
+        /// <summary>The bot HFSM root this simulation's bots run on — built in <see cref="OnInit"/> from this
+        /// simulation's data assets. Spawning and resetting a bot initializes it with this root.</summary>
+        public HFSMRoot Root => _root;
+
         // Single reused unified input command (bot bypasses the buffer/network — direct OnCommand).
         readonly PlayerInputCommand _inputCmd = new PlayerInputCommand();
 
@@ -87,11 +93,16 @@ namespace Brawler
             }
 
             var attack = frame.AssetRegistry.Get<BasicAttackConfigAsset>();
-            BotHFSMRoot.Build(_behavior, _diffAssets, attack, _skills);
+            _root = BotHFSMRoot.Create(_behavior, _diffAssets, attack, _skills);
+
+            // The editor's HFSM window finds a root by RootId in the registry. Every simulation builds the
+            // same graph, so one registered root shows any bot's states; the bots themselves run on _root.
+            if (!HFSMRoot.Has(BotHFSMRoot.Id))
+                HFSMRoot.Register(_root);
 
             var filter = frame.Filter<BotComponent>();
             while (filter.Next(out var entity))
-                HFSMManager.Init(ref frame, entity, BotHFSMRoot.Id);
+                HFSMManager.Init(ref frame, entity, _root);
         }
 
         // Headless demo: bots inject building commands
@@ -400,7 +411,7 @@ namespace Brawler
                         RayCaster     = _rayCaster,
                         Logger        = frame.Logger,
                     };
-                    HFSMManager.Update(ref frame, entity, ref context);
+                    HFSMManager.Update(ref frame, entity, _root, ref context);
 
                     BotFSMHelper.UpdateDestination(ref frame, entity, ref bot, in character, _query, in _behavior, frame.Logger);
 
@@ -649,7 +660,7 @@ namespace Brawler
         //
         // Reorder those type arguments and this silently starts skipping one bot and processing another
         // twice, with no exception and no hash mismatch. Docs/ECS.md §5 has the mechanism.
-        static void ResetBotState(ref Frame frame, EntityRef entity, ref BotComponent bot)
+        void ResetBotState(ref Frame frame, EntityRef entity, ref BotComponent bot)
         {
             bot.HasDestination = false;
             bot.Target         = EntityRef.None;
@@ -661,8 +672,8 @@ namespace Brawler
                 NavAgentComponent.Stop(ref nav);
             }
 
-            HFSMManager.Deinit(ref frame, entity);
-            HFSMManager.Init(ref frame, entity, BotHFSMRoot.Id);
+            HFSMManager.Deinit(ref frame, entity, _root);
+            HFSMManager.Init(ref frame, entity, _root);
         }
 
         void EnsureNavCapacity(int required)

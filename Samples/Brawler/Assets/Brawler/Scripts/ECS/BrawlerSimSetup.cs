@@ -67,7 +67,7 @@ namespace Brawler
 
             // Bot spawn — place bots beyond the player range
             if (botCount > 0)
-                SpawnBots(ref frame, maxPlayers, botCount,
+                SpawnBots(ref frame, maxPlayers, botCount, BotRootOf(engine),
                           frame.GetReadOnlySingleton<RandomSeedComponent>().Seed);
         }
 
@@ -139,7 +139,14 @@ namespace Brawler
         //   Real players (SD):  [1, maxPlayers]      — server has no slot.
         //   Bots:               [maxPlayers+1, ...]  — strictly above the player range, so bot[i] never
         //                                              collides with a LateJoiner that lands on maxPlayers.
-        static void SpawnBots(ref Frame frame, int maxPlayers, int botCount, ulong worldSeed)
+        // The root this engine's bot system runs its bots on. Bots must be initialized with it, not with
+        // a root of another simulation that shares the id.
+        static HFSMRoot BotRootOf(xpTURN.Klotho.Core.IKlothoEngine engine)
+            => (engine.Simulation as EcsSimulation)?.GetSystem<BotFSMSystem>()?.Root
+               ?? throw new System.InvalidOperationException(
+                   "[BrawlerSimSetup] botCount > 0, but the simulation has no initialized BotFSMSystem to run the bots");
+
+        static void SpawnBots(ref Frame frame, int maxPlayers, int botCount, HFSMRoot botRoot, ulong worldSeed)
         {
             var rules = frame.AssetRegistry.Get<BrawlerGameRulesAsset>();
             var stats  = new CharacterStatsAsset[4];
@@ -179,7 +186,7 @@ namespace Brawler
                     Difficulty = (byte)BotDifficulty.Easy,
                 });
 
-                HFSMManager.Init(ref frame, entity, BotHFSMRoot.Id);
+                HFSMManager.Init(ref frame, entity, botRoot);
 
                 var marker = frame.CreateEntity();
                 frame.Add(marker, new SpawnMarkerComponent

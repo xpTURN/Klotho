@@ -5,11 +5,14 @@ namespace Brawler
     /// <summary>
     /// Bot AI state-graph definition.
     /// Built as a flat FSM (5 states).
-    /// Registered by calling Build() once at app start (or when BotFSMSystem is created).
+    /// <see cref="Create"/> builds a new isolated root on every call, with its own decision and action
+    /// instances, so each simulation runs its bots on a root built from its own data assets. Rooms of a
+    /// dedicated server tick in parallel; a root shared between simulations would carry one room's assets
+    /// and per-execution state (the skill command <see cref="SkillUpdateAction"/> fills) into another.
     /// </summary>
     public static class BotHFSMRoot
     {
-        public const int Id = 1; // HFSMRoot registry key
+        public const int Id = 1; // RootId stored on each bot's HFSMComponent
 
         // ── State IDs ─────────────────────────────────────────────────────────
         public const int Idle   = BotStateId.Idle;   // 0
@@ -18,68 +21,59 @@ namespace Brawler
         public const int Evade  = BotStateId.Evade;  // 3
         public const int Skill  = BotStateId.Skill;  // 4
 
-        // ── Singleton Decision/Action (initialized when Build() is called) ────
-        static ShouldEvadeDecision    _shouldEvade;
-        static IsKnockbackDecision    _isKnockback    = new IsKnockbackDecision();
-        static InAttackRangeDecision  _inAttackRange;
-        static ShouldUseSkillDecision _shouldUseSkill;
-        static HasTargetDecision      _hasTarget      = new HasTargetDecision();
-        static NoTargetDecision       _noTarget       = new NoTargetDecision();
-        static EvadeArrivedDecision   _evadeArrived   = new EvadeArrivedDecision();
-        static SkillActionDoneDecision _skillDone     = new SkillActionDoneDecision();
-
-        static ClearDestinationAction _clearDest  = new ClearDestinationAction();
-        static EvadeEnterAction       _evadeEnter;
-        static SkillUpdateAction      _skillUpdate;
-
-        // ── Build ─────────────────────────────────────────────────────────────
+        // ── Create ────────────────────────────────────────────────────────────
         // Transition priorities live in BotPriority (higher = evaluated first).
         // Evade/Skill are committed states holding only their single exit transition.
 
-        public static void Build(BotBehaviorAsset behavior, BotDifficultyAsset[] diffAssets,
-                                 BasicAttackConfigAsset attack, SkillConfigAsset[][] skills)
+        public static HFSMRoot Create(BotBehaviorAsset behavior, BotDifficultyAsset[] diffAssets,
+                                      BasicAttackConfigAsset attack, SkillConfigAsset[][] skills)
         {
-            if (HFSMRoot.Has(Id)) return;
+            var shouldEvade    = new ShouldEvadeDecision(
+                                     AIParam.From(new EvadeMarginByDifficulty(diffAssets)),
+                                     AIParam.From(new EvadeKnockbackPctByDifficulty(diffAssets)),
+                                     AIParam.Const(behavior.StageBoundary));
+            var isKnockback    = new IsKnockbackDecision();
+            var inAttackRange  = new InAttackRangeDecision(AIParam.Const(attack.MeleeRangeSqr));
+            var shouldUseSkill = new ShouldUseSkillDecision(behavior, diffAssets, skills);
+            var hasTarget      = new HasTargetDecision();
+            var noTarget       = new NoTargetDecision();
+            var evadeArrived   = new EvadeArrivedDecision();
+            var skillDone      = new SkillActionDoneDecision();
 
-            _shouldEvade    = new ShouldEvadeDecision(
-                                  AIParam.From(new EvadeMarginByDifficulty(diffAssets)),
-                                  AIParam.From(new EvadeKnockbackPctByDifficulty(diffAssets)),
-                                  AIParam.Const(behavior.StageBoundary));
-            _inAttackRange  = new InAttackRangeDecision(AIParam.Const(attack.MeleeRangeSqr));
-            _shouldUseSkill = new ShouldUseSkillDecision(behavior, diffAssets, skills);
-            _evadeEnter     = new EvadeEnterAction(behavior);
-            _skillUpdate    = new SkillUpdateAction(behavior, diffAssets, skills);
+            var clearDest      = new ClearDestinationAction();
+            var evadeEnter     = new EvadeEnterAction(behavior);
+            var skillUpdate    = new SkillUpdateAction(behavior, diffAssets, skills);
 
-            new HFSMBuilder(Id)
+            return new HFSMBuilder(Id)
                 .Default(Idle)
                 .State(Idle).Named(nameof(Idle))                   // excludes the self transition
-                    .OnEnter(_clearDest)
-                    .To(Evade,  _shouldEvade,    priority: BotPriority.Evade)
-                    .To(Chase,  _isKnockback,    priority: BotPriority.Knockback)
-                    .To(Attack, _inAttackRange,  priority: BotPriority.Attack)
-                    .To(Skill,  _shouldUseSkill, priority: BotPriority.Skill)
-                    .To(Chase,  _hasTarget,      priority: BotPriority.HasTarget)
+                    .OnEnter(clearDest)
+                    .To(Evade,  shouldEvade,    priority: BotPriority.Evade)
+                    .To(Chase,  isKnockback,    priority: BotPriority.Knockback)
+                    .To(Attack, inAttackRange,  priority: BotPriority.Attack)
+                    .To(Skill,  shouldUseSkill, priority: BotPriority.Skill)
+                    .To(Chase,  hasTarget,      priority: BotPriority.HasTarget)
                 .State(Chase).Named(nameof(Chase))                 // excludes the hasTarget transition
-                    .To(Evade,  _shouldEvade,    priority: BotPriority.Evade)
-                    .To(Chase,  _isKnockback,    priority: BotPriority.Knockback)
-                    .To(Attack, _inAttackRange,  priority: BotPriority.Attack)
-                    .To(Skill,  _shouldUseSkill, priority: BotPriority.Skill)
-                    .To(Idle,   _noTarget,       priority: BotPriority.NoTarget)
+                    .To(Evade,  shouldEvade,    priority: BotPriority.Evade)
+                    .To(Chase,  isKnockback,    priority: BotPriority.Knockback)
+                    .To(Attack, inAttackRange,  priority: BotPriority.Attack)
+                    .To(Skill,  shouldUseSkill, priority: BotPriority.Skill)
+                    .To(Idle,   noTarget,       priority: BotPriority.NoTarget)
                 .State(Attack).Named(nameof(Attack))               // excludes the self transition
-                    .OnEnter(_clearDest)
-                    .To(Evade,  _shouldEvade,    priority: BotPriority.Evade)
-                    .To(Chase,  _isKnockback,    priority: BotPriority.Knockback)
-                    .To(Skill,  _shouldUseSkill, priority: BotPriority.Skill)
-                    .To(Chase,  _hasTarget,      priority: BotPriority.HasTarget)
-                    .To(Idle,   _noTarget,       priority: BotPriority.NoTarget)
+                    .OnEnter(clearDest)
+                    .To(Evade,  shouldEvade,    priority: BotPriority.Evade)
+                    .To(Chase,  isKnockback,    priority: BotPriority.Knockback)
+                    .To(Skill,  shouldUseSkill, priority: BotPriority.Skill)
+                    .To(Chase,  hasTarget,      priority: BotPriority.HasTarget)
+                    .To(Idle,   noTarget,       priority: BotPriority.NoTarget)
                 .State(Evade).Named(nameof(Evade))                 // committed: single exit transition
-                    .OnEnter(_evadeEnter)
-                    .To(Idle,   _evadeArrived,   priority: BotPriority.EvadeArrived)
+                    .OnEnter(evadeEnter)
+                    .To(Idle,   evadeArrived,   priority: BotPriority.EvadeArrived)
                 .State(Skill).Named(nameof(Skill))                 // committed: returns to Chase once the action lock clears
-                    .OnEnter(_clearDest)
-                    .OnUpdate(_skillUpdate)
-                    .To(Chase,  _skillDone,      priority: BotPriority.SkillDone)
-                .Build();
+                    .OnEnter(clearDest)
+                    .OnUpdate(skillUpdate)
+                    .To(Chase,  skillDone,      priority: BotPriority.SkillDone)
+                .BuildIsolated();
         }
     }
 

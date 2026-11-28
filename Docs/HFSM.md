@@ -94,7 +94,7 @@ Each state may carry up to one array each of `OnEnter`, `OnUpdate`, and `OnExit`
 ```csharp
 using xpTURN.Klotho.ECS.FSM;
 
-public static class BotHFSMRoot
+public static class EnemyHFSMRoot
 {
     public const int Id = 1; // HFSMRoot registry key
 
@@ -139,16 +139,22 @@ A composite state declares its parent/default-child via the `State` overload:
 
 `Build()` returns the registered `HFSMRoot`. The builder constructs and registers it for you via `HFSMRoot.Register` — you normally never construct `HFSMRoot`/`HFSMStateNode` arrays by hand.
 
+This registers one graph for the whole process, built from whatever config the first caller passes — the shape for a process that runs one simulation at a time. A process that runs several simulations side by side, such as a dedicated server's rooms, builds a graph per simulation instead (isolated roots, below).
+
 **Isolated roots.** `BuildIsolated()` validates and assembles the graph exactly like `Build()` but does not register it. Hold the returned `HFSMRoot` yourself — per room, per map — and drive it with the `HFSMManager` overloads that take the root instead of an id:
 
 ```csharp
-var root = new HFSMBuilder(BotHFSMRoot.Id) /* ... */ .BuildIsolated();
+var root = new HFSMBuilder(EnemyHFSMRoot.Id) /* ... */ .BuildIsolated();
 HFSMManager.Init(ref frame, entity, root);      // also (…, root, ref context)
 HFSMManager.Update(ref frame, entity, root);
 HFSMManager.Deinit(ref frame, entity, root);
 ```
 
 The static registry is one dictionary for the whole process; an isolated root never touches it, so rooms on one server can build their own graphs (for example from stage-specific assets) while other rooms tick. The entity still stores `root.RootId`, and `Update` / `Deinit` throw when the root passed has a different id. Rooms may build the same graph under the same id, as above; passing each entity its own room's root is then up to you, because roots that share an id cannot be told apart. Do not mix the two styles on one entity: the id-only overloads look the id up in the registry.
+
+The Brawler sample builds its bot graph this way: `BotHFSMRoot.Create(...)` returns a new isolated root with its own decision and action instances, `BotFSMSystem` builds one per simulation from that simulation's data assets (`BotFSMSystem.Root`), and bots are spawned and updated with it. It registers one of those roots only so the editor's HFSM window, which looks roots up by id, can show bot states.
+
+**Registry and threads.** `Register` and `Clear` may run on any thread, also while other threads read the registry: a reader sees it before or after a registration, never in between, and `Has` / `Get` take no lock. Each registration allocates the registry anew, so register when building graphs, not per tick.
 
 ### Reusing a transition set across states
 
@@ -210,7 +216,8 @@ new HFSMBuilder(Id, logger).Default(Idle)./* … */.Build(strict: true);
 ### Init
 
 ```csharp
-HFSMManager.Init(ref frame, entity, BotHFSMRoot.Id);
+HFSMManager.Init(ref frame, entity, EnemyHFSMRoot.Id);   // a registered root, by id
+HFSMManager.Init(ref frame, entity, root);                // an isolated root
 ```
 
 Adds an `HFSMComponent`, enters the root's default state (descending the default-child chain, running `OnEnter` actions), and resets `StateElapsedTicks`. Throws if the entity already has an `HFSMComponent`, or if `rootId` was never registered. In Brawler this runs once per bot inside `InitSystem`/spawn.
@@ -367,7 +374,7 @@ public class ClearDestinationAction : AIAction
 }
 ```
 
-**Construct decisions/actions once and reuse them** (the Brawler graph holds them as `static` singletons). They are stateless apart from injected config, so a single instance is shared across all entities — keep per-entity mutable state in components, never in the decision/action object. The same rule applies to any `AIFunction<T>` source (below): one shared instance, no state carried across `Resolve` calls.
+**Construct decisions/actions once per graph and reuse them.** One instance serves every entity the graph drives, so keep per-entity mutable state in components, never in the decision/action object. A field an action fills and hands on within one execution — a command object it reuses instead of allocating, say — is fine only while one simulation uses that instance: simulations that tick in parallel would write the same object. If your process runs several simulations side by side, build the graph per simulation (isolated roots, above), as the Brawler bot graph does; its skill action reuses one command object per instance. The same rule applies to any `AIFunction<T>` source (below): one shared instance, no state carried across `Resolve` calls.
 
 `AIContext` carries optional service handles. They are only populated if you set them when building the context (`HFSMManager.Update(ref frame, entity)` leaves them null), so guard before use:
 
@@ -377,7 +384,7 @@ if (context.RayCaster != null) { /* line-of-sight check */ }
 
 ### Value sources — `AIParam<T>` / `AIFunction<T>`
 
-A field typed `AIParam<T>` lets a decision/action read a value **without hard-coding where the value comes from** — the source is decided at graph-build time, in `BotHFSMRoot.Build`, not in the decision body. The decision just calls `Resolve(ref context)`.
+A field typed `AIParam<T>` lets a decision/action read a value **without hard-coding where the value comes from** — the source is decided at graph-build time, in `BotHFSMRoot.Create`, not in the decision body. The decision just calls `Resolve(ref context)`.
 
 A value comes from one of two places:
 

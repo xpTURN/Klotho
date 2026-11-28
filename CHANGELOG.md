@@ -1,5 +1,54 @@
 # Changelog
 
+## [0.16.1] - 2026-11-28
+
+### Changed
+
+- The `HFSMRoot` registry may be written while other threads read it. `Register` and `Clear` publish a new
+  registry instead of changing the one readers hold, so `Has` and `Get` never miss a root that was
+  registered before them — a reader on another thread could fail to find one, or get `ArgumentException`
+  ("Unknown HFSMRoot"), while a root was being registered. Reads cost the same; each registration now
+  allocates the registry anew, so register when building graphs, not per tick.
+
+### Fixed
+
+- Brawler sample: every simulation in a process ran its bots on one shared HFSM root, whose decisions and
+  actions were built once from the first simulation's data assets. On a dedicated server, whose rooms tick
+  in parallel, two rooms whose bots used a skill at the same time could swap the skill command — the
+  skill action filled one command object for every room — so a bot cast with another room's player id
+  and aim, and that room's server state diverged from its clients'. Rooms created later also used the first
+  room's bot assets. `BotHFSMRoot.Build` is replaced by `BotHFSMRoot.Create`, which builds a new isolated
+  root on each call; `BotFSMSystem` builds one per simulation (`BotFSMSystem.Root`) and drives its bots
+  with it, and `BrawlerSimSetup` spawns bots with that root. Bot behavior and the state hash are unchanged.
+
+### Tests
+
+- **Each change is under test.** The `HFSMRoot` registry has three new dotnet tests. Two fail on 0.16.0:
+  registering or clearing leaves the registry a reader already holds unchanged, and readers on other
+  threads find every root registered before they started while another thread registers — a race test,
+  which failed on 0.16.0 each time it was run. The third pins the field the editor's HFSM window reads, by
+  name and type. The Brawler bot fix has three new EditMode tests and one server scenario. Two of the
+  EditMode tests fail on 0.16.0: two simulations built with different bot assets each decide with their
+  own, and the bots of two simulations using a skill at the same moment — forced with a barrier — each send
+  their own player id. The third checks that every simulation's root has the same shape and that the HFSM
+  window still finds one. The server scenario spawns bots the way a match does and checks that each comes
+  up with a running HFSM; it passes on 0.16.0 and holds the spawn path.
+- **The Brawler dedicated-server suite no longer fails or logs errors at random.** Its mock transport kept
+  what rooms sent in an unguarded dictionary, and rooms that tick in parallel wrote it at once, so a room
+  could throw while answering a handshake; the room caught it, so it showed only in the log. The mock now
+  keeps its state under a lock — the real transport is safe to call from several rooms at once. A straggler
+  test counted a room twice in about 2% of runs: it took the rooms to be slow on the loop's first cycle, but
+  the first update after `Engine.Start` drops its delta and does not tick. The test now spends that update
+  before the loop starts. The two tests that tick rooms in parallel now also fail when a room logs an error,
+  which their "no crash" checks could not see. New checks cover the mock under concurrent calls and the
+  first loop cycle ticking.
+- **Verified.** Each guard was checked to fail when the rule it guards is undone (twelve mutations). A match
+  with three bots that use their skills gives the same state hash and full-state fingerprint as 0.16.0 at
+  four ticks, in Debug and Release. The dotnet suites pass in Debug and Release, the Brawler server suite
+  passes, the EditMode suites pass on Unity 6000.3.28f1 and 6000.6.8f1 (the 2022.3 line was not run), and
+  the Godot samples, built against the rebuilt addon, play a headless match over a real UDP transport — a
+  dedicated server with two server-driven clients, and a peer-to-peer host with a guest.
+
 ## [0.16.0] - 2026-11-28
 
 ### Changed — each simulation owns its component layout, so rooms in one process may differ

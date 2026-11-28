@@ -25,13 +25,16 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
         private static int _passed;
         private static int _failed;
         private static readonly MessageSerializer _serializer = new MessageSerializer();
+        private static ErrorCountingSink _errors;
 
         public static int RunAll()
         {
+            _errors = new ErrorCountingSink();
             _loggerFactory = KLoggerFactory.Create(b =>
             {
                 b.SetMinimumLevel(KLogLevel.Warning);
                 b.AddConsole();
+                b.AddSink(_errors);
             });
             _logger = _loggerFactory.CreateLogger("Test");
             _passed = 0;
@@ -55,6 +58,7 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
             Test21_StragglerWindowRecovers();
             Test22_ReleasedRoomSlots();
             Test23_BuildingCapacityPerRoomLayout();
+            Test24_MockTransportConcurrentSends();
 
             Console.WriteLine($"\n=== Results: {_passed} passed, {_failed} failed ===");
             _loggerFactory.Dispose();
@@ -167,6 +171,7 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
 
             // Run 100 cycles
             var readyRooms = new List<Room>();
+            _errors.Reset();
             var sw = System.Diagnostics.Stopwatch.StartNew();
 
             for (int cycle = 0; cycle < 100; cycle++)
@@ -191,8 +196,10 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
 
             sw.Stop();
             long elapsedMs = sw.ElapsedMilliseconds;
+            int errors = _errors.Count;
             Assert("#11a 100 cycles completed", true);
             Assert($"#11b No crash ({elapsedMs}ms for 100 cycles)", elapsedMs < 10000);
+            Assert($"#11d No room logged an error over 100 cycles (errors={errors})", errors == 0);
 
             // All rooms still Active (peers are still connected)
             for (int i = 0; i < 4; i++)
@@ -287,6 +294,7 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
             for (int r = 0; r < 4; r++)
                 SimulatePeerJoin(env, peerId: 100 + r, roomId: r);
 
+            _errors.Reset();
             try
             {
                 for (int cycle = 0; cycle < 200; cycle++)
@@ -315,6 +323,8 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
             }
 
             Assert("#15a No crash in 200 cycles", !crashed);
+            int errors = _errors.Count;
+            Assert($"#15b No room logged an error over 200 cycles (errors={errors})", errors == 0);
 
             env.Dispose();
         }
@@ -523,6 +533,22 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
                 Assert("#20d Short tick interval still attributes", env.RoomManager.GetRoom(0).StragglerCount == 1);
                 env.Dispose();
             }
+
+            // (d) The rooms tick on the loop's first cycle — the cycle (a) to (c) count. A first cycle that
+            //     does not tick leaves (c) to a late worker: marked once in cycle 1, then again in cycle 2.
+            {
+                var env = CreateTwoSlowRoomsEnv();
+                new ServerLoop(env.Transport, env.RoomManager, 25, _logger).RunCyclesForTest(1, 0.025f);
+
+                var r0 = env.RoomManager.GetRoom(0);
+                var r1 = env.RoomManager.GetRoom(1);
+                for (int spin = 0; spin < 500 && !(r0.UpdateComplete && r1.UpdateComplete); spin++) Thread.Sleep(1);
+                bool done = r0.UpdateComplete && r1.UpdateComplete;
+                Assert($"#20e The first loop cycle ticks both slow rooms "
+                    + $"(done={done}, ticks={r0.Engine.CurrentTick}/{r1.Engine.CurrentTick})",
+                    done && r0.Engine.CurrentTick == 1 && r1.Engine.CurrentTick == 1);
+                env.Dispose();
+            }
         }
 
         // ── #21: C — the straggle window decays on a room's own clean cycles ──
@@ -610,6 +636,10 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
             SimulatePeerJoin(env, 222, 1); SimulatePeerJoin(env, 223, 1);
             room0.Update(0.025f); room0.Engine.Start();
             room1.Update(0.025f); room1.Engine.Start();
+            // Start makes the next Update drop its delta. These zero-delta Updates take that one, so the
+            // loop's first cycle is the rooms' first tick.
+            room0.Update(0f);
+            room1.Update(0f);
             return env;
         }
 
@@ -667,6 +697,58 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
                 && new Brawler.NavMeshEffectiveTickSystem(layout1).Capacity == 24);
 
             env.Dispose();
+        }
+
+        // ── #24: the mock transport takes sends and disconnects from several rooms' workers at once ──
+
+        static void Test24_MockTransportConcurrentSends()
+        {
+            const int threads = 8;
+            const int peersPerThread = 1000;
+            var transport = new MockTransport();
+            var payload = new byte[] { 1, 2, 3 };
+            var start = new Barrier(threads);
+            Exception failure = null;
+            var workers = new Thread[threads];
+            for (int t = 0; t < threads; t++)
+            {
+                int first = t * peersPerThread;
+                var reason = new byte[] { (byte)(1 + t) };
+                workers[t] = new Thread(() =>
+                {
+                    try
+                    {
+                        start.SignalAndWait();
+                        for (int p = first; p < first + peersPerThread; p++)
+                        {
+                            transport.Send(p, payload, payload.Length, DeliveryMethod.Reliable);
+                            transport.DisconnectPeer(p, reason);
+                        }
+                    }
+                    catch (Exception ex) { Interlocked.CompareExchange(ref failure, ex, null); }
+                });
+                workers[t].Start();
+            }
+            foreach (var w in workers) w.Join();
+
+            int sent = 0, disconnected = 0;
+            try
+            {
+                for (int p = 0; p < threads * peersPerThread; p++)
+                {
+                    if (transport.LastSentTo(p) != null) sent++;
+                    if (transport.DisconnectedPeers.Contains(p) && transport.DisconnectReasonTo(p) == 1 + p / peersPerThread)
+                        disconnected++;
+                }
+            }
+            catch (Exception ex) { failure ??= ex; sent = disconnected = -1; }
+
+            Assert($"#24a Concurrent calls do not throw{(failure != null ? " — " + failure.GetType().Name : "")}",
+                failure == null);
+            Assert($"#24b Every peer's last send is kept ({sent}/{threads * peersPerThread})",
+                sent == threads * peersPerThread);
+            Assert($"#24c Every peer's disconnect and its reason are kept ({disconnected}/{threads * peersPerThread})",
+                disconnected == threads * peersPerThread);
         }
 
         static TestEnvironment CreateTestEnv(int maxRooms, int maxPlayersPerRoom)
@@ -823,9 +905,12 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
 
     /// <summary>
     /// Mock implementation of INetworkTransport. Manually fires events without an actual network.
+    /// Rooms' workers call it at once, as they call the real transport, so its state is kept under one lock.
     /// </summary>
     public class MockTransport : INetworkTransport
     {
+        private readonly object _gate = new object();
+
         public bool IsConnected => true;
         public int LocalPeerId => 0;
         public string RemoteAddress => "127.0.0.1";
@@ -849,13 +934,19 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
 
         public byte[] LastSentTo(int peerId)
         {
-            _lastSent.TryGetValue(peerId, out var data);
-            return data;
+            lock (_gate)
+            {
+                _lastSent.TryGetValue(peerId, out var data);
+                return data;
+            }
         }
 
         // Reject reason byte carried on the disconnect packet for a peer, or -1 if none.
         public int DisconnectReasonTo(int peerId)
-            => _disconnectReason.TryGetValue(peerId, out var r) ? r : -1;
+        {
+            lock (_gate)
+                return _disconnectReason.TryGetValue(peerId, out var r) ? r : -1;
+        }
 
         // ── Manual event firing ──
 
@@ -880,30 +971,33 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
         {
             byte[] copy = new byte[data.Length];
             Array.Copy(data, copy, data.Length);
-            _lastSent[peerId] = copy;
+            lock (_gate) _lastSent[peerId] = copy;
         }
 
         public void Send(int peerId, byte[] data, int length, DeliveryMethod deliveryMethod)
         {
             byte[] copy = new byte[length];
             Array.Copy(data, copy, length);
-            _lastSent[peerId] = copy;
+            lock (_gate) _lastSent[peerId] = copy;
         }
 
-        public void Broadcast(byte[] data, DeliveryMethod deliveryMethod) { BroadcastCount++; }
-        public void Broadcast(byte[] data, int length, DeliveryMethod deliveryMethod) { BroadcastCount++; }
+        public void Broadcast(byte[] data, DeliveryMethod deliveryMethod) { lock (_gate) BroadcastCount++; }
+        public void Broadcast(byte[] data, int length, DeliveryMethod deliveryMethod) { lock (_gate) BroadcastCount++; }
 
         public void DisconnectPeer(int peerId)
         {
-            DisconnectedPeers.Add(peerId);
+            lock (_gate) DisconnectedPeers.Add(peerId);
         }
 
         public void DisconnectPeer(int peerId, byte[] data)
         {
-            DisconnectedPeers.Add(peerId);
             int reason = (data != null && data.Length >= 1) ? data[0] : -1;
-            _disconnectReason[peerId] = reason;
-            LastDisconnectPayload = reason;
+            lock (_gate)
+            {
+                DisconnectedPeers.Add(peerId);
+                _disconnectReason[peerId] = reason;
+                LastDisconnectPayload = reason;
+            }
         }
 
         public IEnumerable<int> GetConnectedPeerIds() => System.Linq.Enumerable.Empty<int>();
@@ -920,5 +1014,26 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
         public bool Listen(string address, int port, int maxConnections) => true;
         public bool Connect(string address, int port) => true;
         public void Disconnect() { }
+    }
+
+    /// <summary>
+    /// Counts the Error-and-above lines of every logger the suite's factory made, the rooms' included.
+    /// A room catches and logs what its message handlers throw, so this count is how a test sees them.
+    /// Rooms log from their own workers, so the count is atomic.
+    /// </summary>
+    sealed class ErrorCountingSink : IKLogSink
+    {
+        private int _count;
+
+        public int Count => Volatile.Read(ref _count);
+        public void Reset() => Interlocked.Exchange(ref _count, 0);
+
+        public void Write(KLogLevel level, string message, Exception exception)
+        {
+            if (level >= KLogLevel.Error) Interlocked.Increment(ref _count);
+        }
+
+        public void Flush() { }
+        public void Dispose() { }
     }
 }

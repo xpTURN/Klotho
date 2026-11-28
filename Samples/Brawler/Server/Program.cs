@@ -51,6 +51,7 @@ if (isTest)
     failures += SafeRunSuite("BrawlerMatchResultTests", BrawlerMatchResultTests.RunAll);
     failures += SafeRunSuite("BrawlerReplayVerifierTests", BrawlerReplayVerifierTests.RunAll);
     failures += SafeRunSuite("ReplayJoinSeedTests", ReplayJoinSeedTests.RunAll);
+    failures += SafeRunSuite("BotSpawnPathTests", BotSpawnPathTests.RunAll);
     return failures;
 }
 else if (memReport)
