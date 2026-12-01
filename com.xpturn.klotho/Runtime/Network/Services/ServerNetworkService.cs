@@ -180,6 +180,7 @@ namespace xpTURN.Klotho.Network
         // Per-peer token bucket throttling outgoing CommandRejected hints.
         private struct RejectTokenState { public int Tokens; public long LastRefillMs; }
         private readonly Dictionary<int, RejectTokenState> _rejectTokens = new Dictionary<int, RejectTokenState>();
+        private readonly HashSet<int> _forgedReadyWarnedPeers = new HashSet<int>();
 
         // Message cache (GC avoidance)
         private readonly PingMessage _pingMessageCache = new PingMessage();
@@ -232,10 +233,10 @@ namespace xpTURN.Klotho.Network
                 // Snapshot input collector counters per phase (monitoring).
                 if (_inputCollector != null && prevPhase != value)
                 {
-                    _inputCollector.GetAndResetStats(out int accepted, out int pastTick, out int peerMismatch);
-                    if (accepted > 0 || pastTick > 0 || peerMismatch > 0)
+                    _inputCollector.GetAndResetStats(out int accepted, out int pastTick, out int peerMismatch, out int futureTick);
+                    if (accepted > 0 || pastTick > 0 || peerMismatch > 0 || futureTick > 0)
                     {
-                        _logger?.KInformation($"[InputCollector] Phase {prevPhase} stats: accepted={accepted}, rejectedPastTick={pastTick}, rejectedPeerMismatch={peerMismatch}");
+                        _logger?.KInformation($"[InputCollector] Phase {prevPhase} stats: accepted={accepted}, rejectedPastTick={pastTick}, rejectedPeerMismatch={peerMismatch}, droppedFutureTick={futureTick}");
                     }
                 }
 
@@ -388,6 +389,7 @@ namespace xpTURN.Klotho.Network
             _inputCollector = new ServerInputCollector();
             _inputCollector.Configure(_peerToPlayer);
             _inputCollector.SetLogger(logger);
+            _inputCollector.SetReliableInboxLimit(_maxPendingReliableCommands);
 
             // Layer 1: transport-level rejects originate here — peerId is already in scope, no lookup needed.
             _inputCollector.OnCommandRejected += HandleInputCollectorRejected;
@@ -488,6 +490,64 @@ namespace xpTURN.Klotho.Network
             // ServerInputCollector); chronic lateness self-corrects via lead escalation.
             // HardToleranceMs is deprecated and has no effect.
             _inputCollector.Configure(_peerToPlayer);
+            ApplyFutureInputWindow();
+        }
+
+        /// <summary>Default for <see cref="MaxPendingReliableCommands"/>.</summary>
+        public const int DefaultMaxPendingReliableCommands = 64;
+
+        private int _maxPendingReliableCommands = DefaultMaxPendingReliableCommands;
+
+        /// <summary>
+        /// The most reliable commands (<c>IReliableCommand</c>, issued with <c>IssueOnce</c>) a player may have
+        /// pending — received but not yet placed on a tick. The server places them on its next tick, and holds
+        /// them until the match runs. A peer that sends past the cap is disconnected and its pending commands
+        /// are dropped. An honest client sends one per <c>IssueOnce</c> call; raise the cap if a game issues more
+        /// between two server ticks — on a <c>RoomManager</c> server, from <c>RoomManagerConfig.OnRoomCreated</c>.
+        /// Values below 1 count as 1.
+        /// </summary>
+        public int MaxPendingReliableCommands
+        {
+            get => _maxPendingReliableCommands;
+            set
+            {
+                _maxPendingReliableCommands = value > 0 ? value : 1;
+                _inputCollector?.SetReliableInboxLimit(_maxPendingReliableCommands);
+            }
+        }
+
+        /// <summary>Default for <see cref="FutureInputSlackTicks"/>.</summary>
+        public const int DefaultFutureInputSlackTicks = 256;
+
+        private int _futureInputSlackTicks = DefaultFutureInputSlackTicks;
+
+        /// <summary>
+        /// Ticks of slack the server allows past the furthest an honest client can be ahead. An input for a
+        /// tick more than <c>1 + MaxRollbackTicks + MaxRollbackTicks / 2 + InputDelayTicks + FutureInputSlackTicks</c>
+        /// past the last executed tick is dropped — not stored, not acknowledged, not reported. The first terms
+        /// are how far a client can get: it stops predicting MaxRollbackTicks past the last verified tick (one
+        /// past the last executed), and the recommended extra delay is capped at MaxRollbackTicks / 2. The slack
+        /// covers a command's own extra delay (<c>InputCommand(command, extraDelay)</c>, up to
+        /// <c>ReliabilityPolicy.ExtraDelayMax</c> for <c>IssueOnce</c>); raise it if a game delays commands by
+        /// more — on a <c>RoomManager</c> server, from <c>RoomManagerConfig.OnRoomCreated</c>, which runs before
+        /// the room takes peers. Negative values count as 0.
+        /// </summary>
+        public int FutureInputSlackTicks
+        {
+            get => _futureInputSlackTicks;
+            set
+            {
+                _futureInputSlackTicks = value > 0 ? value : 0;
+                if (_engine != null)
+                    ApplyFutureInputWindow();
+            }
+        }
+
+        private void ApplyFutureInputWindow()
+        {
+            int maxRollback = Math.Max(1, _simConfig.MaxRollbackTicks);
+            int inputDelay = Math.Max(0, _simConfig.InputDelayTicks);
+            _inputCollector.SetFutureInputWindow(1 + maxRollback + maxRollback / 2 + inputDelay + _futureInputSlackTicks);
         }
 
         // ── Session management ───────────────────────────────────────
@@ -548,6 +608,7 @@ namespace xpTURN.Klotho.Network
             _spectators.Clear();
             _playerConfigBytes.Clear();
             _rejectTokens.Clear();
+            _forgedReadyWarnedPeers.Clear();
             _inputCollector.Reset();
             _sessionMagic = 0;
             _gameStartTime = 0;
@@ -1398,7 +1459,7 @@ namespace xpTURN.Klotho.Network
             }
 
             // Delegate to InputCollector (includes peerId-PlayerId validation and deadline check)
-            if (_inputCollector.TryAcceptInput(peerId, msg.Tick, msg.PlayerId, command))
+            if (_inputCollector.TryAcceptInput(peerId, msg.Tick, msg.PlayerId, command, out bool droppedFuture))
             {
                 // Update peer state LastAckedTick
                 if (_peerStates.TryGetValue(peerId, out var peerInfo))
@@ -1410,6 +1471,9 @@ namespace xpTURN.Klotho.Network
             else
             {
                 CommandPool.Return(command);
+                // Past the future window: not acknowledged — an ack would tell the client it was delivered.
+                if (droppedFuture)
+                    return;
             }
 
             // Send ACK — also ACK rejected past-tick inputs to allow client unacked queue cleanup
@@ -1465,13 +1529,23 @@ namespace xpTURN.Klotho.Network
             }
 
             int seq = command is IReliableCommand rel ? rel.SequenceNumber : 0;
-            if (!_inputCollector.TryAcceptReliable(peerId, msg.PlayerId, seq, command))
+            if (!_inputCollector.TryAcceptReliable(peerId, msg.PlayerId, seq, command, out bool overflow))
+            {
                 CommandPool.Return(command);
+                if (overflow)
+                {
+                    _logger?.KWarning($"[ServerNetworkService] Too many pending reliable commands from peerId={peerId} (limit {_maxPendingReliableCommands}) — disconnect");
+                    _transport.DisconnectPeer(peerId);
+                }
+            }
         }
 
         private void HandleClientInputBundleMessage(int peerId, ClientInputBundleMessage bundle)
         {
             int maxAckedTick = -1;
+            // Max tick in the bundle including past-tick rejects (acked so the client can clean up its
+            // unacked queue), excluding entries dropped past the future window (never acked).
+            int maxBundleTick = -1;
 
             for (int i = 0; i < bundle.Count; i++)
             {
@@ -1495,7 +1569,7 @@ namespace xpTURN.Klotho.Network
                     return;
                 }
 
-                if (_inputCollector.TryAcceptInput(peerId, entry.Tick, bundle.PlayerId, command))
+                if (_inputCollector.TryAcceptInput(peerId, entry.Tick, bundle.PlayerId, command, out bool droppedFuture))
                 {
                     if (entry.Tick > maxAckedTick)
                         maxAckedTick = entry.Tick;
@@ -1504,14 +1578,9 @@ namespace xpTURN.Klotho.Network
                 {
                     CommandPool.Return(command);
                 }
-            }
 
-            // Track max tick in bundle (including rejected)
-            int maxBundleTick = -1;
-            for (int i = 0; i < bundle.Count; i++)
-            {
-                if (bundle.Entries[i].Tick > maxBundleTick)
-                    maxBundleTick = bundle.Entries[i].Tick;
+                if (!droppedFuture && entry.Tick > maxBundleTick)
+                    maxBundleTick = entry.Tick;
             }
 
             if (maxAckedTick >= 0)
@@ -1531,7 +1600,31 @@ namespace xpTURN.Klotho.Network
 
         private void HandlePlayerReadyMessage(PlayerReadyMessage msg, int fromPeerId)
         {
-            _logger?.KInformation($"[ServerNetworkService] Player ready: playerId={msg.PlayerId}, isReady={msg.IsReady}, fromPeerId={fromPeerId}");
+            // Security: a ready is the sender's own — bind it to the authenticated peer's playerId, never the
+            // wire-claimed msg.PlayerId (otherwise a client could ready or un-ready another player and start
+            // the match early). Bound before anything reads the message, so the fingerprint check, the start
+            // gate and the relay all see the sender. A peer bound to no player (a spectator, a peer still in
+            // the handshake) cannot ready anyone. A peer's first ready naming another player in the room is logged
+            // as a warning, in every build; the rest stay at Debug — a peer can send this at will, and an honest
+            // client that has no id yet sends 0, which names no player.
+            if (!_peerToPlayer.TryGetValue(fromPeerId, out int boundPlayerId))
+            {
+                _logger?.KDebug($"[ServerNetworkService] PlayerReady from unbound peer={fromPeerId} dropped");
+                return;
+            }
+            if (msg.PlayerId != boundPlayerId)
+            {
+                if (FindPlayerById(msg.PlayerId) != null && _forgedReadyWarnedPeers.Add(fromPeerId))
+                    _logger?.KWarning($"[ServerNetworkService] PlayerReady claimed playerId={msg.PlayerId}, bound to {boundPlayerId} (peer={fromPeerId}) — further forged readies from this peer are not logged");
+                else
+                    _logger?.KDebug($"[ServerNetworkService] PlayerReady claimed playerId={msg.PlayerId}, bound to {boundPlayerId} (peer={fromPeerId})");
+            }
+            msg.PlayerId = boundPlayerId;
+
+            if (_gameStarted)
+                _logger?.KDebug($"[ServerNetworkService] Player ready after the match started: playerId={msg.PlayerId}, isReady={msg.IsReady}, fromPeerId={fromPeerId}");
+            else
+                _logger?.KInformation($"[ServerNetworkService] Player ready: playerId={msg.PlayerId}, isReady={msg.IsReady}, fromPeerId={fromPeerId}");
 
             // Setup check first: the registered component-type set is state-hash input, so a client whose
             // layout differs would diverge from tick 0. Refusing costs this client only — same shape as
@@ -1548,6 +1641,12 @@ namespace xpTURN.Klotho.Network
                     return;
                 }
             }
+
+            // Once the match has started a ready changes nothing: its layout was checked above (the only layout
+            // check for a peer that joins a running match), and it changes no player, is not relayed and does
+            // not call StartGame again.
+            if (_gameStarted)
+                return;
 
             var player = FindPlayerById(msg.PlayerId);
             if (player != null)
@@ -1831,6 +1930,8 @@ namespace xpTURN.Klotho.Network
                         int prevCount = _players.Count;
                         bool prevReady = AllPlayersReady;
                         _players.Remove(player);
+                        // The id can go to the next player, who must not inherit this one's reliable commands or sequence.
+                        _inputCollector.ClearReliableState(playerId);
                         OnPlayerLeft?.Invoke(player);
                         RaisePlayerCountIfChanged(prevCount);
                         RaiseAllPlayersReadyIfChanged(prevReady);
@@ -1876,6 +1977,7 @@ namespace xpTURN.Klotho.Network
             _peerClaimedDisplayNames.Remove(peerId);
             _peerTickets.Remove(peerId);
             _rejectTokens.Remove(peerId);
+            _forgedReadyWarnedPeers.Remove(peerId);
 
             for (int i = _spectators.Count - 1; i >= 0; i--)
             {

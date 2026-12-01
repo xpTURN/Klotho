@@ -148,6 +148,7 @@ namespace xpTURN.Klotho.Network
         private readonly Dictionary<(int tick, int playerId), (long state, long cmd)> _syncHashes = new Dictionary<(int tick, int playerId), (long, long)>();
         private readonly Dictionary<int, PeerSyncState> _peerSyncStates = new Dictionary<int, PeerSyncState>();
         private readonly HashSet<int> _pendingPeers = new HashSet<int>();
+        private readonly HashSet<int> _forgedReadyWarnedPeers = new HashSet<int>();
         private readonly Dictionary<int, long> _peerConnectedAtMs = new Dictionary<int, long>();
         private readonly List<int> _zombieScanSnapshot = new List<int>();
         private readonly List<SpectatorInfo> _spectators = new List<SpectatorInfo>();
@@ -803,6 +804,7 @@ namespace xpTURN.Klotho.Network
             RaiseAllPlayersReadyIfChanged(prevReady);
             _spectators.Clear();
             _peerToPlayer.Clear();
+            _forgedReadyWarnedPeers.Clear();
             _peerDeviceIds.Clear();
             _peerClaimedDisplayNames.Clear();
             _peerTickets.Clear();
@@ -833,7 +835,8 @@ namespace xpTURN.Klotho.Network
                 PlayerId = LocalPlayerId,
                 IsReady = ready,
                 // Setup fingerprints ride the ready exchange: it is the one pre-first-tick message every
-                // peer sends, and the host relays it verbatim, so a cold-start P2P match compares full mesh.
+                // peer sends, and the host relays it with these fingerprints unchanged (its PlayerId bound to the
+                // sender), so a cold-start P2P match compares full mesh.
                 LayoutFingerprint = engineForFp?.GetLocalLayoutFingerprint() ?? 0,
                 EnvironmentFingerprint = engineForFp?.GetLocalEnvironmentFingerprint() ?? 0,
             };
@@ -1407,7 +1410,12 @@ namespace xpTURN.Klotho.Network
                     break;
 
                 case GameStartMessage startMsg:
-                    HandleGameStartMessage(startMsg);
+                    // Only the host starts a match: it applies its own GameStart directly in StartGame, so one
+                    // arriving over the wire at the host came from a guest and would rewrite the host's session
+                    // config and roster. Ignored here, as HandleMatchAbortMessage and HandleFullStateResponse
+                    // ignore theirs.
+                    if (!IsHost)
+                        HandleGameStartMessage(startMsg);
                     break;
 
                 case PlayerConfigMessage playerConfigMsg:
@@ -1758,12 +1766,45 @@ namespace xpTURN.Klotho.Network
 
         private void HandlePlayerReadyMessage(PlayerReadyMessage msg, int fromPeerId = -1)
         {
-            _logger?.KInformation($"[KlothoNetworkService][HandlePlayerReadyMessage] Player ready: playerId={msg.PlayerId}, isReady={msg.IsReady}, fromPeerId={fromPeerId}");
+            // Security: when the host receives a ready directly from a guest, the ready is that guest's own —
+            // bind it to the authenticated sender before anything reads it (fingerprint check, start gate, relay),
+            // so a guest cannot ready or un-ready another player. A peer bound to no player (a spectator, a peer
+            // still in the handshake) cannot ready anyone. A guest trusts the readies the host relays to it
+            // (the host bound them on receipt), and the local SetReady call (-1) is the caller's own.
+            // A guest's first ready naming another player in the room is logged as a warning, in every build; the
+            // rest stay at Debug — a peer can send this at will.
+            if (IsHost && fromPeerId != -1)
+            {
+                if (!_peerToPlayer.TryGetValue(fromPeerId, out int boundPlayerId))
+                {
+                    _logger?.KDebug($"[KlothoNetworkService][HandlePlayerReadyMessage] From unbound peer={fromPeerId} dropped");
+                    return;
+                }
+                if (msg.PlayerId != boundPlayerId)
+                {
+                    if (FindPlayerById(msg.PlayerId) != null && _forgedReadyWarnedPeers.Add(fromPeerId))
+                        _logger?.KWarning($"[KlothoNetworkService][HandlePlayerReadyMessage] Claimed playerId={msg.PlayerId}, bound to {boundPlayerId} (peer={fromPeerId}) — further forged readies from this peer are not logged");
+                    else
+                        _logger?.KDebug($"[KlothoNetworkService][HandlePlayerReadyMessage] Claimed playerId={msg.PlayerId}, bound to {boundPlayerId} (peer={fromPeerId})");
+                }
+                msg.PlayerId = boundPlayerId;
+            }
+
+            bool afterStart = IsHost && fromPeerId != -1 && _gameStarted;
+            if (afterStart)
+                _logger?.KDebug($"[KlothoNetworkService][HandlePlayerReadyMessage] Player ready after the match started: playerId={msg.PlayerId}, isReady={msg.IsReady}, fromPeerId={fromPeerId}");
+            else
+                _logger?.KInformation($"[KlothoNetworkService][HandlePlayerReadyMessage] Player ready: playerId={msg.PlayerId}, isReady={msg.IsReady}, fromPeerId={fromPeerId}");
 
             // Setup check before anything else: a layout difference means the registered component-type
             // set differs, which is state-hash input — these peers cannot share a match. Environment is
             // only comparable before the match runs (runtime rebakes move it), hence the phase gate.
             if (fromPeerId != -1 && !HandleReadySetupFingerprints(msg, fromPeerId))
+                return;
+
+            // Once the match has started, a guest's ready changes nothing past the fingerprint check: no player
+            // state, no relay, no second StartGame.
+            if (afterStart)
                 return;
 
             var player = FindPlayerById(msg.PlayerId);

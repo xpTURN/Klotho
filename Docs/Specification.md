@@ -1158,15 +1158,15 @@ INetworkTransport:
 | RoomHandshake | 1 | Handshake for multi-room server routing |
 | JoinRoom | 10 | Join a room |
 | LeaveRoom | 11 | Leave a room |
-| PlayerReady | 12 | Player ready state. Also carries the two **setup fingerprints** (`LayoutFingerprint`, `EnvironmentFingerprint`, appended after the original fields) — the host relays a ready verbatim, so every peer ends up comparing against every other and a cold-start match that never delivers a FullState is still checked (§9.4.4) |
-| GameStart | 13 | Game start + config delivery |
+| PlayerReady | 12 | Player ready state. Also carries the two **setup fingerprints** (`LayoutFingerprint`, `EnvironmentFingerprint`, appended after the original fields) — the host relays every ready it accepts with its fingerprints unchanged, so every peer ends up comparing against every other and a cold-start match that never delivers a FullState is still checked (§9.4.4). The authority — the server-driven server, and the peer-to-peer host for a ready it receives from a guest — takes the ready's `PlayerId` from the peer that sent it, not from the message; a ready from a peer bound to no player is dropped. Once the match has started, the authority checks a ready's fingerprints and drops it — it changes no player, is not relayed and does not start the match again |
+| GameStart | 13 | Game start + config delivery. Host → guest only: a peer-to-peer host ignores one it receives |
 | PlayerJoin | 14 | Player-join notification. Carries the optional lobby `Ticket` (opaque base64url credential) and an unverified `ClaimedDisplayName` (no-lobby nickname) — see Player Identity Handoff (§9.6) |
 | JoinReject | 15 | Room-join rejection. `Reason` is a wire byte: room codes 1~5, identity codes 6~11 — distinct from the client-local `JoinFailReason` enum (mapped by `FromJoinReject`); see §9.6 |
 | **Command** | | |
 | Command | 20 | Player input command |
 | CommandAck | 21 | Command receipt ack |
 | CommandRequest | 22 | Re-request a missing command |
-| ReliableCommandSubmit | 23 | Reliable command submit (`IReliableCommand`) — client→authority, tick-less; the authority assigns the execution tick. ServerDriven path; P2P uses the legacy path (see API §3.4) |
+| ReliableCommandSubmit | 23 | Reliable command submit (`IReliableCommand`) — client→authority, tick-less; the authority assigns the execution tick. ServerDriven path; P2P uses the legacy path (see API §3.4). The server holds at most `ServerNetworkService.MaxPendingReliableCommands` (64 by default) pending per player and disconnects a peer that sends past it; a player who leaves before the match runs leaves no pending command or sequence to the next player given its id |
 | **Sync** | | |
 | SyncHash | 30 | State-hash sync verification |
 | SyncHashAck | 31 | SyncHash receipt ack |

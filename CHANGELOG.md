@@ -1,5 +1,86 @@
 # Changelog
 
+## [0.16.2] - 2026-12-01
+
+### Security — a ready is the sender's own, and a client's inputs and reliable commands are bounded
+
+- **What was wrong.**
+  - Neither a server-driven server nor a peer-to-peer host checked which player a `PlayerReadyMessage` came
+    from: it used the `PlayerId` written in the message. A client could ready another player and start the
+    match before that player was ready, or un-ready one and hold the start back — and so could a spectator or
+    a peer still in the handshake. The forged ready was relayed to every peer, and the setup-fingerprint check
+    logged it under the forged id. Reported by @Muteless in #16.
+  - A server-driven server rejected an input for a tick it had already run, but kept an input for any future
+    tick until that tick came up or the room ended. A client could send inputs for ticks far ahead and grow
+    the server's memory without bound — 200,000 of them held about 110 MB. Reported by @Muteless in #17.
+  - A peer-to-peer host applied a `GameStartMessage` it received from a guest: one message started the host's
+    match and rewrote its session config and roster.
+  - A server-driven server queued every reliable command a player submitted, with no limit, and placed them
+    only on its next tick — and it runs no tick before the match. A client could submit commands in the lobby
+    until the room ended and grow the server's memory, and in a match every command sent between two ticks
+    ran in one.
+  - A player who left a server-driven room before the match left its pending reliable commands and their
+    sequence behind. The next player given the same id inherited both: the leaver's commands ran under the
+    new player's id on the first tick, and the new player's own reliable commands — a spawn — were dropped as
+    duplicates.
+  - Once the match had started, a ready still changed the player's state, was relayed to every peer, and on a
+    server-driven server or a peer-to-peer host called `StartGame` again, logging a warning each time. A
+    client could flood the logs and the other peers, and flip the host's all-ready state mid-match.
+- **What changed.**
+  - The authority binds a ready to the player of the peer that sent it, before the fingerprint check, the
+    start gate and the relay read it. A ready from a peer bound to no player is dropped. A peer-to-peer guest
+    still applies the readies the host relays to it.
+  - A ready naming another player in the room is logged as a warning, once per sending peer — in release
+    builds too, where debug lines are compiled out. Later ones from that peer stay at debug level, as do a
+    ready from a peer bound to no player and one naming no player: an honest client that has no id yet sends
+    player 0.
+  - A server-driven server drops an input for a tick more than
+    `1 + MaxRollbackTicks + MaxRollbackTicks / 2 + InputDelayTicks + FutureInputSlackTicks` past the last
+    executed tick. An honest client cannot be that far ahead: it stops predicting `MaxRollbackTicks` past the
+    last verified tick, and its recommended extra delay is capped at half of that. The new
+    `ServerNetworkService.FutureInputSlackTicks` (256 by default) covers a command's own extra delay — raise
+    it if a game delays commands by more; on a `RoomManager` server, set it per room from
+    `RoomManagerConfig.OnRoomCreated`, which runs before the room takes peers. A dropped input is not stored,
+    not acknowledged and not reported back, because a `PastTick` rejection makes the client add delay. The
+    first drop from a peer in each phase is logged, and the phase stats line counts them (`droppedFutureTick`).
+  - `ServerInputCollector` gains `SetFutureInputWindow`, a `TryAcceptInput` overload with
+    `out bool droppedFuture`, and a `GetAndResetStats` overload that also returns the future-tick count. The
+    existing signatures are unchanged, and a collector with no window keeps any future tick as before.
+  - A peer-to-peer host ignores a `GameStartMessage` it receives.
+  - A server-driven server holds at most `MaxPendingReliableCommands` (64 by default) pending reliable commands
+    per player. A peer that sends past it is disconnected and its pending commands are dropped. Nothing is
+    refused by phase: a client can reach its start time before the server and submit while the server still
+    counts down, and the reliable channel does not resend. Raise the cap if a game issues more reliable
+    commands between two server ticks — on a `RoomManager` server, from `RoomManagerConfig.OnRoomCreated`.
+  - A player who leaves a server-driven room before the match takes its reliable state with it.
+  - Once the match has started, a server-driven server and a peer-to-peer host check a ready's setup
+    fingerprints — still the only layout check for a peer joining a running match — and drop it.
+  - `ServerNetworkService.MaxPendingReliableCommands` is new. `ServerInputCollector` gains
+    `SetReliableInboxLimit`, a `TryAcceptReliable` overload with `out bool overflow`, and `ClearReliableState`.
+    The existing signatures are unchanged, and a collector with no limit keeps any number of pending commands
+    as before.
+  - Not yet covered: a peer-to-peer host still stores and relays a guest's far-future commands. That needs a
+    bound of its own and follows separately.
+
+### Tests
+
+- **Each change is under test.** Forty-one new dotnet tests, twenty-three of which fail on 0.16.1. On the
+  server-driven server: a forged ready, a forged un-ready, a ready from a peer bound to no player, the relay
+  naming the sender, the fingerprint log naming the sender, the one warning per forging peer, a ready naming
+  player 0 or no player counting as the sender's, a reliable-command flood in the lobby and in a match, a
+  leaver's reliable state reaching the next player with its id, and a ready after the match started. On the
+  peer-to-peer host: a forged ready, a ready from a peer bound to no player, the relay naming the sender, a
+  guest's `GameStartMessage`, the one warning per forging guest, and a ready after the match started. For
+  future inputs: one tick past the window, 20,000 past it, and the acknowledgement of a dropped input alone
+  and in a bundle. The rest pin what must not change: a guest applies the readies the host relays, a client
+  driven to its prediction limit with the largest delays still has its input kept, honest inputs every tick
+  through a delay push are never dropped, the collector's window, bootstrap start, silence and counters, a
+  ready from a peer bound to no player leaves no warning, setting `FutureInputSlackTicks` resizes the window
+  and counts a negative value as 0, a different layout is still refused after the match started, a player's
+  reliable commands up to the cap all run, a reliable command reaching the server during its countdown is
+  kept, and the collector's reliable limit and state clearing. Three existing ready tests now give their peer
+  a player.
+
 ## [0.16.1] - 2026-11-28
 
 ### Changed

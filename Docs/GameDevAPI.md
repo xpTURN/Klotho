@@ -519,7 +519,7 @@ if (_spawnHandle != null && _spawnHandle.WouldCollideAt(tick)) return;
 if (HasCharacterFor(playerId)) _spawnHandle?.Confirm();
 ```
 
-`IReliableCommandHandle` surface: `WouldCollideAt(tick)` (caller-side empty-move skip), `Confirm()` (state-driven ack — caller decides), `Cancel()` (caller-side abort), `OutstandingTargetTick`, `OnRejected` / `OnResolved` events. `ReliabilityPolicy.Default` (RetryIntervalTicks=20 / ExtraDelayStep=4 / ExtraDelayMax=40 / TreatDuplicateAsAck=true / TreatPastTickAsEscalation=true) matches the prior Brawler spawn invariant. Construct a custom policy for other reliable-input scenarios (e.g. `TreatDuplicateAsAck=false` when the same logical command can legitimately fire multiple times).
+`IReliableCommandHandle` surface: `WouldCollideAt(tick)` (caller-side empty-move skip), `Confirm()` (state-driven ack — caller decides), `Cancel()` (caller-side abort), `OutstandingTargetTick`, `OnRejected` / `OnResolved` events. `ReliabilityPolicy.Default` (RetryIntervalTicks=20 / ExtraDelayStep=4 / ExtraDelayMax=40 / TreatDuplicateAsAck=true / TreatPastTickAsEscalation=true) matches the prior Brawler spawn invariant. Construct a custom policy for other reliable-input scenarios (e.g. `TreatDuplicateAsAck=false` when the same logical command can legitimately fire multiple times). A ServerDriven server drops an input that is further ahead than an honest client can be plus `ServerNetworkService.FutureInputSlackTicks` (256 by default), so an `ExtraDelayMax` — or an `extraDelay` passed to `InputCommand(command, extraDelay)` — above that slack needs the slack raised on the server — on a `RoomManager` server, per room from `RoomManagerConfig.OnRoomCreated`, which runs before the room takes peers: `config.OnRoomCreated += room => room.NetworkService.FutureInputSlackTicks = 512;` on the config `Build()` returns.
 
 ### 3.5 EcsSimulation.GetSystem<T> — registered-system lookup
 
@@ -776,7 +776,7 @@ public partial class SpawnCharacterCommand : CommandBase, IReliableCommand
 }
 ```
 
-In ServerDriven the server assigns the execution tick (confirmed-only, no client predict); in P2P it falls back to the legacy `IssueOnce` path. Reliable commands share the non-slot system channel (not counted by `HasAllCommands`) and are **not predicted** — use only for latency-insensitive actions. See §3.4.
+In ServerDriven the server assigns the execution tick (confirmed-only, no client predict); in P2P it falls back to the legacy `IssueOnce` path. Reliable commands share the non-slot system channel (not counted by `HasAllCommands`) and are **not predicted** — use only for latency-insensitive actions. See §3.4. A ServerDriven server holds at most `ServerNetworkService.MaxPendingReliableCommands` (64 by default) of a player's reliable commands — those received but not yet placed on a tick, which before the match runs is all of them — and disconnects a peer that sends past it. Raise it if a game issues more between two server ticks: on a `RoomManager` server, per room from `RoomManagerConfig.OnRoomCreated`.
 
 ---
 

@@ -1783,6 +1783,9 @@ namespace xpTURN.Klotho.Core
         /// the engine may store it in InputBuffer (SD), serialize it through the transport (P2P), and
         /// eventually return it to CommandPool via cleanup. Violating this contract risks pool poisoning.</para>
         /// </summary>
+        /// <param name="extraDelay">Extra ticks of lead for this command. A ServerDriven server drops an input
+        /// further ahead than an honest client can be plus <c>ServerNetworkService.FutureInputSlackTicks</c>
+        /// (256 by default), so keep this below that slack or raise it on the server.</param>
         public void InputCommand(ICommand command, int extraDelay = 0)
         {
             // Target tick reflecting input delay. extraDelay adds per-command lead margin

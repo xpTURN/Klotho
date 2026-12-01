@@ -1,6 +1,7 @@
 #pragma warning disable CS0067
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using NUnit.Framework;
 using xpTURN.Klotho.Logging;
 
@@ -510,6 +511,171 @@ namespace xpTURN.Klotho.Network.Tests
 
             // unregistered type byte
             Assert.IsNull(serializer.Deserialize(new byte[] { 255 }));
+        }
+
+        #endregion
+
+        #region What the host takes from a guest
+
+        private static IPlayerInfo FindPlayer(IKlothoNetworkService service, int playerId)
+        {
+            foreach (var player in service.Players)
+                if (player.PlayerId == playerId) return player;
+            return null;
+        }
+
+        private static List<int> PlayerIds(IKlothoNetworkService service)
+        {
+            var ids = new List<int>();
+            foreach (var player in service.Players)
+                ids.Add(player.PlayerId);
+            return ids;
+        }
+
+        private void SendFromClient(INetworkMessage message)
+            => _clientTransport.Send(0, new MessageSerializer().Serialize(message), DeliveryMethod.Reliable);
+
+        // The readies the guest receives from the host.
+        private List<(int PlayerId, bool IsReady)> CaptureClientReadies()
+        {
+            var readies = new List<(int, bool)>();
+            var serializer = new MessageSerializer();
+            _clientTransport.OnDataReceived += (peerId, data, length) =>
+            {
+                if (serializer.Deserialize(data, length) is PlayerReadyMessage ready)
+                    readies.Add((ready.PlayerId, ready.IsReady));
+            };
+            return readies;
+        }
+
+        [Test]
+        public void Host_GuestForgedReadyForTheHost_DoesNotStartTheMatch()
+        {
+            CompleteHandshake();
+            int hostId = _hostService.LocalPlayerId, guestId = _clientService.LocalPlayerId;
+            SendClientReadyToHost(guestId, true);
+            PumpMessages();
+
+            SendFromClient(new PlayerReadyMessage { PlayerId = hostId, IsReady = true });
+            PumpMessages();
+
+            Assert.AreNotEqual(SessionPhase.Countdown, _hostService.Phase, "a guest's forged ready does not start the match");
+            Assert.IsFalse(FindPlayer(_hostService, hostId).IsReady, "the host never readied");
+            Assert.IsTrue(FindPlayer(_hostService, guestId).IsReady, "the guest's own ready stands");
+        }
+
+        [Test]
+        public void Host_ReadyFromAPeerBoundToNoPlayer_IsIgnoredAndNotRelayed()
+        {
+            CompleteHandshake();
+            int hostId = _hostService.LocalPlayerId;
+            var seenByGuest = CaptureClientReadies();
+            var handler = typeof(KlothoNetworkService).GetMethod("HandlePlayerReadyMessage", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.IsNotNull(handler, "reflection: HandlePlayerReadyMessage");
+
+            handler.Invoke(_hostService, new object[] { new PlayerReadyMessage { PlayerId = hostId, IsReady = true }, 99 });
+            PumpMessages();
+
+            Assert.IsFalse(FindPlayer(_hostService, hostId).IsReady, "a peer bound to no player cannot ready one");
+            Assert.AreEqual(0, seenByGuest.Count, "nothing is relayed");
+        }
+
+        [Test]
+        public void Host_RelayedForgedReady_NamesTheSendingGuest()
+        {
+            CompleteHandshake();
+            int hostId = _hostService.LocalPlayerId, guestId = _clientService.LocalPlayerId;
+            var seenByGuest = CaptureClientReadies();   // the host relays to every peer, the sender included
+
+            SendFromClient(new PlayerReadyMessage { PlayerId = hostId, IsReady = true });
+            PumpMessages();
+
+            Assert.AreEqual(1, seenByGuest.Count, "the host relays the ready");
+            Assert.AreEqual(guestId, seenByGuest[0].PlayerId, "the relay names the guest who sent it");
+        }
+
+        [Test]
+        public void Host_ForgedReady_IsWarnedOncePerGuest()
+        {
+            CompleteHandshake();
+            int hostId = _hostService.LocalPlayerId;
+            Assert.AreEqual(0, hostId, "precondition: the host is player 0");
+            var capture = new LogCapture();
+            var loggerField = typeof(KlothoNetworkService).GetField("_logger", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.IsNotNull(loggerField, "reflection: _logger");
+            loggerField.SetValue(_hostService, capture);
+
+            SendFromClient(new PlayerReadyMessage { PlayerId = hostId, IsReady = true });
+            SendFromClient(new PlayerReadyMessage { PlayerId = hostId, IsReady = true });
+            PumpMessages();
+
+            int warnings = 0;
+            foreach (var entry in capture.Entries)
+                if (entry.Level == KLogLevel.Warning && entry.Message.Contains("[HandlePlayerReadyMessage]"))
+                    warnings++;
+            Assert.AreEqual(1, warnings, "two forgeries from one guest leave one warning");
+        }
+
+        [Test]
+        public void Host_ReadyAfterTheMatchStarted_ChangesNothing_AndIsNotRelayed()
+        {
+            CompleteHandshake();
+            int guestId = _clientService.LocalPlayerId;
+            var capture = new LogCapture();
+            var loggerField = typeof(KlothoNetworkService).GetField("_logger", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.IsNotNull(loggerField, "reflection: _logger");
+            loggerField.SetValue(_hostService, capture);
+            SendClientReadyToHost(guestId, true);
+            PumpMessages();
+            _hostService.SetReady(true);
+            PumpMessages();
+            Assert.AreEqual(SessionPhase.Countdown, _hostService.Phase, "precondition: the match has started");
+            var seenByGuest = CaptureClientReadies();
+
+            SendFromClient(new PlayerReadyMessage { PlayerId = guestId, IsReady = false });
+            PumpMessages();
+            Assert.IsTrue(FindPlayer(_hostService, guestId).IsReady, "an un-ready after the start changes nothing");
+
+            SendFromClient(new PlayerReadyMessage { PlayerId = guestId, IsReady = true });
+            PumpMessages();
+
+            Assert.AreEqual(0, seenByGuest.Count, "nothing is relayed");
+            Assert.IsFalse(capture.Contains(KLogLevel.Warning, "StartGame called twice"), "StartGame is not called again");
+        }
+
+        [Test]
+        public void Guest_AppliesTheReadyTheHostRelays()
+        {
+            CompleteHandshake();
+            int hostId = _hostService.LocalPlayerId;
+            // A guest's lobby roster fills from join notifications and GameStart; seat the host directly.
+            var guestPlayers = (List<PlayerInfo>)typeof(KlothoNetworkService)
+                .GetField("_players", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(_clientService);
+            Assert.IsNull(FindPlayer(_clientService, hostId), "precondition: the guest does not know the host yet");
+            guestPlayers.Add(new PlayerInfo { PlayerId = hostId, IsReady = false });
+
+            _hostService.SetReady(true);
+            PumpMessages();
+
+            Assert.IsTrue(FindPlayer(_clientService, hostId).IsReady, "a guest applies the ready the host sends it");
+        }
+
+        [Test]
+        public void Host_IgnoresAGameStartFromAGuest()
+        {
+            CompleteHandshake();
+            var phase = _hostService.Phase;
+            int maxPlayers = _hostEngine.SessionConfig.MaxPlayers;
+            var roster = PlayerIds(_hostService);
+
+            var forged = new GameStartMessage { RandomSeed = 1234, StartTime = 1, MaxPlayers = 99, MinPlayers = 1 };
+            forged.PlayerIds.Add(42);
+            SendFromClient(forged);
+            PumpMessages();
+
+            Assert.AreEqual(phase, _hostService.Phase, "a guest cannot start the host's match");
+            Assert.AreEqual(maxPlayers, _hostEngine.SessionConfig.MaxPlayers, "a guest cannot rewrite the host's session config");
+            CollectionAssert.AreEqual(roster, PlayerIds(_hostService), "a guest cannot rewrite the host's roster");
         }
 
         #endregion

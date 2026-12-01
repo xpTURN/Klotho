@@ -71,5 +71,63 @@ namespace xpTURN.Klotho.Tests.Network
             var next = c.CollectTickInputs(tick: 8);
             Assert.IsFalse(next.Contains(rel), "reliable must not be re-placed on a later tick (drained once)");
         }
+
+        // ── the inbox limit ──
+
+        private static int Pending(ServerInputCollector c, int tick, int playerId)
+        {
+            int count = 0;
+            foreach (var cmd in c.CollectTickInputs(tick))
+                if (cmd is FakeReliable && cmd.PlayerId == playerId)
+                    count++;
+            return count;
+        }
+
+        [Test]
+        public void TryAcceptReliable_PastTheLimit_Overflows_AndDropsThePending()
+        {
+            var c = NewCollector(0, 0);
+            c.SetReliableInboxLimit(3);
+            for (int seq = 0; seq < 3; seq++)
+            {
+                Assert.IsTrue(c.TryAcceptReliable(0, 0, seq, new FakeReliable { SequenceNumber = seq }, out bool under));
+                Assert.IsFalse(under);
+            }
+            Assert.IsFalse(c.TryAcceptReliable(0, 0, 3, new FakeReliable { SequenceNumber = 3 }, out bool overflow));
+            Assert.IsTrue(overflow, "the fourth pending command overflows a limit of three");
+            Assert.AreEqual(0, Pending(c, 5, 0), "the overflowing player's pending commands are dropped");
+        }
+
+        [Test]
+        public void TryAcceptReliable_ADuplicate_DoesNotCountTowardTheLimit()
+        {
+            var c = NewCollector(0, 0);
+            c.SetReliableInboxLimit(3);
+            Assert.IsTrue(c.TryAcceptReliable(0, 0, 0, new FakeReliable { SequenceNumber = 0 }, out _));
+            Assert.IsTrue(c.TryAcceptReliable(0, 0, 1, new FakeReliable { SequenceNumber = 1 }, out _));
+            Assert.IsFalse(c.TryAcceptReliable(0, 0, 1, new FakeReliable { SequenceNumber = 1 }, out bool duplicateOverflow));
+            Assert.IsFalse(duplicateOverflow, "a duplicate is not an overflow");
+            Assert.IsTrue(c.TryAcceptReliable(0, 0, 2, new FakeReliable { SequenceNumber = 2 }, out _), "the third distinct command fits");
+        }
+
+        [Test]
+        public void TryAcceptReliable_WithoutALimit_KeepsEveryCommand()
+        {
+            var c = NewCollector(0, 0);
+            for (int seq = 0; seq < 200; seq++)
+                Assert.IsTrue(c.TryAcceptReliable(0, 0, seq, new FakeReliable { SequenceNumber = seq }));
+            Assert.AreEqual(200, Pending(c, 5, 0));
+        }
+
+        [Test]
+        public void ClearReliableState_DropsThePending_AndForgetsTheSequence()
+        {
+            var c = NewCollector(0, 0);
+            Assert.IsTrue(c.TryAcceptReliable(0, 0, 1000, new FakeReliable { SequenceNumber = 1000 }));
+            c.ClearReliableState(0);
+            Assert.AreEqual(0, Pending(c, 5, 0), "the pending command is gone");
+            Assert.IsTrue(c.TryAcceptReliable(0, 0, 0, new FakeReliable { SequenceNumber = 0 }), "sequence 0 is new again");
+            Assert.AreEqual(1, Pending(c, 6, 0));
+        }
     }
 }

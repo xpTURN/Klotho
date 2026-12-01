@@ -43,6 +43,13 @@ namespace xpTURN.Klotho.Network
         private int _acceptedCount;
         private int _rejectedPastTickCount;
         private int _rejectedPeerMismatchCount;
+        private int _rejectedFutureTickCount;
+
+        // Inputs more than this many ticks past _lastExecutedTick are dropped; 0 = no bound. Config-derived
+        // (set by ServerNetworkService), so Reset keeps it. A dropped future input is warned once per peer
+        // until the next GetAndResetStats — the sender controls how many it sends.
+        private int _futureWindowTicks;
+        private readonly HashSet<int> _futureDropWarnedPeers = new HashSet<int>();
 
         // Reliable channel: per-player FIFO of pending reliable commands awaiting authoritative tick
         // placement, plus a per-player high-water sequence number for dedup. Reliably-ordered delivery
@@ -51,6 +58,7 @@ namespace xpTURN.Klotho.Network
             = new Dictionary<int, Queue<ICommand>>();
         private readonly Dictionary<int, int> _reliableSeqHighWater
             = new Dictionary<int, int>();
+        private int _reliableInboxLimit;
 
         // Server-authored system commands (e.g. the late-join PlayerJoinCommand) awaiting their
         // scheduled tick. A separate lane from _inputs: the per-(tick, playerId) slot would collide
@@ -98,6 +106,24 @@ namespace xpTURN.Klotho.Network
         /// </summary>
         public void SetBootstrapPending(bool pending) => _bootstrapPending = pending;
 
+        /// <summary>
+        /// Bounds how far ahead of the last executed tick an input may be: an input for a tick more than
+        /// <paramref name="ticks"/> past it is dropped (not stored, no rejection raised). 0 removes the bound.
+        /// Owned by ServerNetworkService, which derives it from the simulation config.
+        /// </summary>
+        public void SetFutureInputWindow(int ticks) => _futureWindowTicks = ticks > 0 ? ticks : 0;
+
+        public int FutureInputWindowTicks => _futureWindowTicks;
+
+        /// <summary>
+        /// Caps each player's pending reliable commands: a submit that would go past <paramref name="limit"/>
+        /// overflows (see the <c>TryAcceptReliable</c> overload with <c>out bool overflow</c>). 0 removes the cap.
+        /// Owned by ServerNetworkService (<c>MaxPendingReliableCommands</c>).
+        /// </summary>
+        public void SetReliableInboxLimit(int limit) => _reliableInboxLimit = limit > 0 ? limit : 0;
+
+        public int ReliableInboxLimit => _reliableInboxLimit;
+
         public void AddPlayer(int playerId) => _activePlayerIds.Add(playerId);
 
         // Permanent leave (both call sites) — also drop the player's reliable state: the drain loop
@@ -120,6 +146,23 @@ namespace xpTURN.Klotho.Network
             // joinTick would still create a participant slot at joinTick (an orphan / ghost participant,
             // never cleaned up since the leave already ran before the slot existed).
             PurgePendingSystemCommands(playerId);
+        }
+
+        /// <summary>
+        /// Drops a player's reliable state — pending commands, sequence high-water and placement floor — and
+        /// leaves the active set alone. For a player who leaves before the match runs: its id can go to the
+        /// next player, who must inherit neither its commands nor its sequence.
+        /// </summary>
+        public void ClearReliableState(int playerId)
+        {
+            _reliablePlacementFloor.Remove(playerId);
+            _reliableSeqHighWater.Remove(playerId);
+            if (_reliableInbox.TryGetValue(playerId, out var queue))
+            {
+                while (queue.Count > 0)
+                    CommandPool.Return(queue.Dequeue());
+                _reliableInbox.Remove(playerId);
+            }
         }
 
         // Drops pending _systemCommands scheduled for a departed player (currently the late-join
@@ -183,7 +226,18 @@ namespace xpTURN.Klotho.Network
         /// <param name="command">Deserialized command</param>
         /// <returns>Whether the input was accepted</returns>
         public bool TryAcceptInput(int peerId, int tick, int playerId, ICommand command)
+            => TryAcceptInput(peerId, tick, playerId, command, out _);
+
+        /// <summary>
+        /// Validates and stores a client input on receipt.
+        /// </summary>
+        /// <param name="droppedFuture">True when the input was dropped for being past the future window —
+        /// the only rejection the caller must not acknowledge, and the only one raised to no one.</param>
+        /// <returns>Whether the input was accepted</returns>
+        public bool TryAcceptInput(int peerId, int tick, int playerId, ICommand command, out bool droppedFuture)
         {
+            droppedFuture = false;
+
             // 1. peerId-PlayerId mismatch → spoofed or unregistered
             if (_peerToPlayer == null
                 || !_peerToPlayer.TryGetValue(peerId, out int expectedPlayerId)
@@ -215,7 +269,19 @@ namespace xpTURN.Klotho.Network
                 }
             }
 
-            // 3. Store
+            // 3. Too far ahead. An honest client stops predicting MaxRollbackTicks past the last verified tick,
+            //    so its inputs stay within the window; anything past it would only be held until the tick came
+            //    up. Not reported: a PastTick-style rejection makes a client add delay, moving it further ahead.
+            if (_futureWindowTicks > 0 && (long)tick - _lastExecutedTick > _futureWindowTicks)
+            {
+                _rejectedFutureTickCount++;
+                droppedFuture = true;
+                if (_futureDropWarnedPeers.Add(peerId))
+                    _logger?.KWarning($"[InputCollector] Dropped (future tick): tick={tick}, lastExec={_lastExecutedTick}, window={_futureWindowTicks}, peerId={peerId}, playerId={playerId} — further drops from this peer are counted, not logged");
+                return false;
+            }
+
+            // 4. Store
             if (!_inputs.TryGetValue(tick, out var tickInputs))
             {
                 tickInputs = DictionaryPoolHelper.GetIntDictionary<ICommand>();
@@ -262,7 +328,17 @@ namespace xpTURN.Klotho.Network
         /// false so the caller disposes them.
         /// </summary>
         public bool TryAcceptReliable(int peerId, int playerId, int sequenceNumber, ICommand command)
+            => TryAcceptReliable(peerId, playerId, sequenceNumber, command, out _);
+
+        /// <summary>
+        /// Accept a reliable command submit into the per-player inbox (see the overload above).
+        /// </summary>
+        /// <param name="overflow">True when the player already holds as many pending commands as the limit
+        /// (<see cref="SetReliableInboxLimit"/>): the submit is refused and the player's pending commands are
+        /// dropped. A duplicate is filtered first and never overflows.</param>
+        public bool TryAcceptReliable(int peerId, int playerId, int sequenceNumber, ICommand command, out bool overflow)
         {
+            overflow = false;
             // PeerMismatch — spoofed or unregistered peer (security; mirrors TryAcceptInput).
             if (_peerToPlayer == null
                 || !_peerToPlayer.TryGetValue(peerId, out int expectedPlayerId)
@@ -287,6 +363,13 @@ namespace xpTURN.Klotho.Network
                 queue = new Queue<ICommand>();
                 _reliableInbox[playerId] = queue;
             }
+            if (_reliableInboxLimit > 0 && queue.Count >= _reliableInboxLimit)
+            {
+                overflow = true;
+                while (queue.Count > 0)
+                    CommandPool.Return(queue.Dequeue());
+                return false;
+            }
             queue.Enqueue(command);
             _logger?.KDebug($"[InputCollector][Reliable] Enqueued: playerId={playerId}, seq={sequenceNumber}, cmd={command.GetType().Name}, pending={queue.Count}");
             return true;
@@ -296,14 +379,24 @@ namespace xpTURN.Klotho.Network
         /// Snapshot and reset rejection/acceptance counters for phase-tagged monitoring.
         /// </summary>
         public void GetAndResetStats(out int accepted, out int rejectedPastTick, out int rejectedPeerMismatch)
+            => GetAndResetStats(out accepted, out rejectedPastTick, out rejectedPeerMismatch, out _);
+
+        /// <summary>
+        /// Snapshot and reset rejection/acceptance counters, including inputs dropped past the future window.
+        /// Also re-arms the once-per-peer future-drop warning.
+        /// </summary>
+        public void GetAndResetStats(out int accepted, out int rejectedPastTick, out int rejectedPeerMismatch, out int rejectedFutureTick)
         {
             accepted = _acceptedCount;
             rejectedPastTick = _rejectedPastTickCount;
             rejectedPeerMismatch = _rejectedPeerMismatchCount;
+            rejectedFutureTick = _rejectedFutureTickCount;
 
             _acceptedCount = 0;
             _rejectedPastTickCount = 0;
             _rejectedPeerMismatchCount = 0;
+            _rejectedFutureTickCount = 0;
+            _futureDropWarnedPeers.Clear();
         }
 
         /// <summary>
@@ -464,6 +557,8 @@ namespace xpTURN.Klotho.Network
             _acceptedCount = 0;
             _rejectedPastTickCount = 0;
             _rejectedPeerMismatchCount = 0;
+            _rejectedFutureTickCount = 0;
+            _futureDropWarnedPeers.Clear();
         }
     }
 }

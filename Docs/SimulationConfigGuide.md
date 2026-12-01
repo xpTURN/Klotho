@@ -27,6 +27,9 @@ Effective input latency (perceived) ≈ (InputDelayTicks + SDInputLeadTicks) × 
 Server input deadline                = the tick's execution moment (no fixed tolerance window)
   · inputs missing at execution → EmptyCommand · later arrivals → past-tick reject
   · chronic lateness self-corrects via client lead escalation (no HardToleranceMs knob — see §3.2 note)
+Server input future bound            = last executed tick + 1 + MaxRollbackTicks + MaxRollbackTicks/2
+                                       + InputDelayTicks + FutureInputSlackTicks (server-side, 256 by default)
+  · inputs past it → dropped (not stored, not acked, not reported)
 ```
 
 **Key formulas (P2P mode):**

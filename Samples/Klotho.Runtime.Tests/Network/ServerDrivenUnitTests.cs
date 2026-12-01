@@ -188,6 +188,101 @@ namespace xpTURN.Klotho.Tests.Network
             Assert.AreEqual(0, cmd.Tick, "A redirected input carries the tick it is executed at");
         }
 
+        // ── #2d ServerInputCollector future-tick window ─────
+        // A collector given a window drops an input more than that many ticks past the last executed tick:
+        // it is not stored, the caller gets false with droppedFuture set, and no rejection is raised — a
+        // PastTick rejection makes a client add delay, which would push it further ahead.
+
+        private static ServerInputCollector WindowedCollector(int window)
+        {
+            var collector = new ServerInputCollector();
+            collector.Configure(new Dictionary<int, int> { { 1, 10 } });
+            collector.AddPlayer(10);
+            collector.SetFutureInputWindow(window);
+            return collector;
+        }
+
+        [Test]
+        public void ServerInputCollector_FutureWindow_KeepsTheLastTickInside_DropsTheFirstPast()
+        {
+            var collector = WindowedCollector(20);
+            collector.CollectTickInputs(0);
+
+            Assert.IsTrue(collector.TryAcceptInput(1, 20, 10, new StopCommand(10, 20), out bool inside));
+            Assert.IsFalse(inside);
+            Assert.IsFalse(collector.TryAcceptInput(1, 21, 10, new StopCommand(10, 21), out bool past));
+            Assert.IsTrue(past, "the first tick past the window is a future drop");
+            Assert.IsTrue(collector.HasInput(20, 10));
+            Assert.IsFalse(collector.HasInput(21, 10), "a dropped input is not stored");
+        }
+
+        [Test]
+        public void ServerInputCollector_FutureWindow_CountsFromBeforeTheFirstTick()
+        {
+            var collector = WindowedCollector(20);
+            collector.SetBootstrapPending(true);
+
+            // Nothing executed yet (last executed -1): ticks up to 19 are inside, 20 is past.
+            Assert.IsTrue(collector.TryAcceptInput(1, 19, 10, new StopCommand(10, 19), out _));
+            Assert.IsFalse(collector.TryAcceptInput(1, 20, 10, new StopCommand(10, 20), out bool past));
+            Assert.IsTrue(past);
+
+            // The bootstrap redirect still applies to a pre-start tick.
+            Assert.IsTrue(collector.TryAcceptInput(1, -1, 10, new EmptyCommand(10, -1), out bool redirectedPast));
+            Assert.IsFalse(redirectedPast);
+            Assert.IsTrue(collector.HasInput(0, 10));
+        }
+
+        [Test]
+        public void ServerInputCollector_WithoutAWindow_KeepsAnyFutureTick()
+        {
+            var collector = new ServerInputCollector();
+            collector.Configure(new Dictionary<int, int> { { 1, 10 } });
+            collector.AddPlayer(10);
+
+            Assert.IsTrue(collector.TryAcceptInput(1, 1_000_000, 10, new StopCommand(10, 1_000_000), out bool past));
+            Assert.IsFalse(past);
+            Assert.IsTrue(collector.HasInput(1_000_000, 10), "a collector without a window behaves as before");
+        }
+
+        [Test]
+        public void ServerInputCollector_FutureDrop_RaisesNoRejection()
+        {
+            var collector = WindowedCollector(20);
+            collector.CollectTickInputs(0);
+            var reasons = new List<RejectionReason>();
+            collector.OnCommandRejected += (peerId, tick, typeId, reason) => reasons.Add(reason);
+
+            collector.TryAcceptInput(1, 100, 10, new StopCommand(10, 100), out _);
+            Assert.AreEqual(0, reasons.Count, "a future drop is not reported to the client");
+
+            collector.TryAcceptInput(1, 0, 10, new StopCommand(10, 0), out _);
+            CollectionAssert.AreEqual(new[] { RejectionReason.PastTick }, reasons, "a past tick still is");
+        }
+
+        [Test]
+        public void ServerInputCollector_Stats_CountFutureDrops()
+        {
+            var collector = WindowedCollector(20);
+            collector.CollectTickInputs(0);
+
+            collector.TryAcceptInput(1, 5, 10, new StopCommand(10, 5), out _);
+            collector.TryAcceptInput(1, 50, 10, new StopCommand(10, 50), out _);
+            collector.TryAcceptInput(1, 60, 10, new StopCommand(10, 60), out _);
+            collector.TryAcceptInput(1, 0, 10, new StopCommand(10, 0), out _);
+
+            collector.GetAndResetStats(out int accepted, out int pastTick, out int peerMismatch, out int futureTick);
+            Assert.AreEqual((1, 1, 0, 2), (accepted, pastTick, peerMismatch, futureTick));
+            collector.GetAndResetStats(out accepted, out pastTick, out peerMismatch, out futureTick);
+            Assert.AreEqual((0, 0, 0, 0), (accepted, pastTick, peerMismatch, futureTick), "the counters reset");
+
+            // The three-value overload resets the future count too.
+            collector.TryAcceptInput(1, 70, 10, new StopCommand(10, 70), out _);
+            collector.GetAndResetStats(out _, out _, out _);
+            collector.GetAndResetStats(out _, out _, out _, out futureTick);
+            Assert.AreEqual(0, futureTick);
+        }
+
         // ── #3 ClientInputMessage.Serialize/Deserialize ─────
 
         [Test]

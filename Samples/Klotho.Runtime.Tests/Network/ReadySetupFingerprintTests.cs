@@ -38,6 +38,15 @@ namespace xpTURN.Klotho.Network.Tests
             return engine;
         }
 
+        // The authority binds a ready to the player of the peer that sent it, so a peer these tests send
+        // from needs a player.
+        private static void MapPeer(object service, int peerId, int playerId)
+        {
+            var field = service.GetType().GetField("_peerToPlayer", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.IsNotNull(field, "reflection: _peerToPlayer");
+            ((System.Collections.Generic.Dictionary<int, int>)field.GetValue(service))[peerId] = playerId;
+        }
+
         // ── sentinel / pure comparison ─────────────────────────────────────
 
         [Test]
@@ -210,6 +219,8 @@ namespace xpTURN.Klotho.Network.Tests
             var handler = typeof(ServerNetworkService).GetMethod(
                 "HandlePlayerReadyMessage", BindingFlags.Instance | BindingFlags.NonPublic);
             Assert.IsNotNull(handler, "reflection: HandlePlayerReadyMessage");
+            MapPeer(service, 1, 4);
+            MapPeer(service, 2, 5);
 
             var bad = new PlayerReadyMessage
             {
@@ -239,6 +250,40 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         [Test]
+        public void Server_RefusesADifferentLayoutAfterTheMatchStarted()
+        {
+            TestTransport.Reset();
+            var transport = new TestTransport();
+            transport.Listen("localhost", 0, 4);
+            var clientTransport = new TestTransport();
+            clientTransport.Connect("localhost", 0);
+
+            var service = new ServerNetworkService();
+            service.Initialize(transport, new CommandFactory(), new LogCapture());
+            service.CreateRoom("reject-test", 4);
+            var engine = NewEngine(out _, new LogCapture());
+            service.SubscribeEngine(engine);
+            MapPeer(service, 1, 4);
+            var started = typeof(ServerNetworkService).GetField("_gameStarted", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.IsNotNull(started, "reflection: _gameStarted");
+            started.SetValue(service, true);
+            var handler = typeof(ServerNetworkService).GetMethod(
+                "HandlePlayerReadyMessage", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.IsNotNull(handler, "reflection: HandlePlayerReadyMessage");
+
+            var bad = new PlayerReadyMessage
+            {
+                PlayerId = 4,
+                IsReady = true,
+                LayoutFingerprint = engine.GetLocalLayoutFingerprint() ^ 0xFF,
+            };
+            try { handler.Invoke(service, new object[] { bad, 1 }); }
+            catch (TargetInvocationException) { /* boundary state is what this asserts */ }
+
+            Assert.AreEqual(1, transport.DisconnectPeerCallCount, "a different layout is refused after the start too");
+        }
+
+        [Test]
         public void Server_AllowLayoutMismatchGate_DowngradesRefusalToLog()
         {
             TestTransport.Reset();
@@ -256,6 +301,7 @@ namespace xpTURN.Klotho.Network.Tests
 
             var handler = typeof(ServerNetworkService).GetMethod(
                 "HandlePlayerReadyMessage", BindingFlags.Instance | BindingFlags.NonPublic);
+            MapPeer(service, 1, 6);
             var bad = new PlayerReadyMessage
             {
                 PlayerId = 6,
@@ -268,6 +314,55 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(0, transport.DisconnectPeerCallCount, "the dev gate must not drop the peer");
             Assert.IsTrue(logger.Contains(Logging.KLogLevel.Error, "AllowLayoutMismatch is on"),
                 "the log must say the check was deliberately downgraded");
+
+            TestTransport.Reset();
+        }
+
+        // A ready's player is the sender's, so the per-player log suppression is keyed by the real sender:
+        // a peer that names a different player in each message still gets one line, naming its own player.
+        [Test]
+        public void Server_EnvironmentMismatchLog_NamesTheSendersPlayer()
+        {
+            TestTransport.Reset();
+            var transport = new TestTransport();
+            transport.Listen("localhost", 0, 4);
+
+            var logger = new LogCapture();
+            var service = new ServerNetworkService();
+            service.Initialize(transport, new CommandFactory(), logger);
+            service.CreateRoom("bind-test", 4);
+
+            var engine = NewEngine(out _, logger, gameFp: 0x1111);
+            service.SubscribeEngine(engine);
+            MapPeer(service, 1, 4);
+
+            var handler = typeof(ServerNetworkService).GetMethod(
+                "HandlePlayerReadyMessage", BindingFlags.Instance | BindingFlags.NonPublic);
+            long layout = engine.GetLocalLayoutFingerprint();
+            foreach (int claimed in new[] { 7, 8 })
+            {
+                var ready = new PlayerReadyMessage
+                {
+                    PlayerId = claimed,
+                    IsReady = true,
+                    LayoutFingerprint = layout,
+                    EnvironmentFingerprint = 0x2222,
+                };
+                try { handler.Invoke(service, new object[] { ready, 1 }); }
+                catch (TargetInvocationException) { }
+            }
+
+            int lines = 0;
+            bool namesSender = false;
+            foreach (var entry in logger.Entries)
+            {
+                if (entry.Level != Logging.KLogLevel.Error || !entry.Message.Contains("Static environment mismatch"))
+                    continue;
+                lines++;
+                namesSender |= entry.Message.Contains("playerId=4:");
+            }
+            Assert.AreEqual(1, lines, "one sending peer, one line");
+            Assert.IsTrue(namesSender, "the line names the sender's player, not the one the message claims");
 
             TestTransport.Reset();
         }
@@ -286,6 +381,7 @@ namespace xpTURN.Klotho.Network.Tests
             var hostService = new KlothoNetworkService();
             hostService.Initialize(hostTransport, new CommandFactory(), new LogCapture());
             hostService.CreateRoom("relay-test", 4);   // sets IsHost — the relay branch is host-only
+            MapPeer(hostService, 1, 2);
 
             PlayerReadyMessage relayed = null;
             var serializer = new MessageSerializer();
