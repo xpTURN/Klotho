@@ -6,14 +6,27 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>xpTURN.Klotho.DeterminismVerification</RootNamespace>
     <Nullable>disable</Nullable>
+    <!-- Which core build to link as the baseline: 'unity' (default, the Server~ mirror of the Unity
+         asmdef layout) or 'godot' (the Godot~ single assembly the addon ships).
+
+         Hashes are only comparable when both sides use the same one: the state hash folds every
+         REGISTERED component type, including zero-entity ones, and the Godot build compiles
+         Gameplay/ in, so it registers 5 extra components and shifts every typeId. A baseline for
+         Samples/GodotDeterminismCheck therefore needs  -p:KlothoCoreLayout=godot. -->
+    <KlothoCoreLayout Condition="'$(KlothoCoreLayout)' == ''">unity</KlothoCoreLayout>
   </PropertyGroup>
 
   <!-- Klotho engine-agnostic assemblies (mirror the client asmdef structure).
        Determinism verification needs only the deterministic core + logging; it does no
        networking, so Gameplay/transport (and KlothoServer) are intentionally not referenced. -->
-  <ItemGroup>
+  <ItemGroup Condition="'$(KlothoCoreLayout)' == 'unity'">
     <ProjectReference Include="..\..\com.xpturn.klotho\Server~\xpTURN.Klotho.Runtime\xpTURN.Klotho.Runtime.csproj" />
     <ProjectReference Include="..\..\com.xpturn.klotho\Server~\xpTURN.Klotho.Logging\xpTURN.Klotho.Logging.csproj" />
+  </ItemGroup>
+
+  <!-- Godot layout: the addon's single assembly (Logging is compiled in, so no separate reference). -->
+  <ItemGroup Condition="'$(KlothoCoreLayout)' == 'godot'">
+    <ProjectReference Include="..\..\com.xpturn.klotho\Godot~\xpTURN.Klotho.Runtime.csproj" />
   </ItemGroup>
 
   <!-- Source Generator (KlothoGenerator, built from source) for the verification-specific
