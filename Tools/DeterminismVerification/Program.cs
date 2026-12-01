@@ -19,6 +19,8 @@ WarmupRegistry.RunAll();
 
 Console.WriteLine($"=== Determinism Verification (.NET {Environment.Version}) ===");
 Console.WriteLine($"Ticks: {TotalTicks}, Seeds: {seeds.Length}, MaxEntities: {MaxEntities}");
+// Hash comparability gate: identical registered-type count is a precondition for identical hashes.
+Console.WriteLine($"Registered components: {ComponentStorageRegistry.RegisteredTypeCount}");
 Console.WriteLine();
 
 string outputDir = args.Length > 0 ? args[0] : "output";

@@ -8,8 +8,11 @@ using xpTURN.Klotho.DeterminismVerification;
 using xpTURN.Klotho.ECS;
 
 // Headless determinism check inside a Godot (.NET) process.
-// Mirrors Tools/DeterminismVerification/Program.cs exactly (same harness, same input
-// sequence), so the per-tick hash dump must match the net8 console baseline byte-for-byte.
+// Mirrors Tools/DeterminismVerification/Program.cs (same harness, same inputs). The state hash folds
+// every REGISTERED component type, including zero-entity ones, so hashes are only comparable when
+// both sides link the same core build. This sample links the Godot addon's assembly; build the
+// baseline the same way with  -p:KlothoCoreLayout=godot
+// (see Tools/DeterminismVerification/DeterminismVerification.csproj).
 public partial class Main : Node
 {
     private const int TotalTicks = 10_000;
@@ -36,6 +39,7 @@ public partial class Main : Node
         Directory.CreateDirectory(outputDir);
 
         GD.Print($"=== Determinism Verification (Godot {Engine.GetVersionInfo()["string"]}, .NET {System.Environment.Version}) ===");
+        GD.Print($"Registered components: {ComponentStorageRegistry.RegisteredTypeCount}");
         GD.Print($"Ticks: {TotalTicks}, Seeds: {Seeds.Length}, MaxEntities: {MaxEntities}");
 
         foreach (int seed in Seeds)
