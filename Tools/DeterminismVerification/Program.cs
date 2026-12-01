@@ -19,8 +19,10 @@ WarmupRegistry.RunAll();
 
 Console.WriteLine($"=== Determinism Verification (.NET {Environment.Version}) ===");
 Console.WriteLine($"Ticks: {TotalTicks}, Seeds: {seeds.Length}, MaxEntities: {MaxEntities}");
-// Hash comparability gate: identical registered-type count is a precondition for identical hashes.
-Console.WriteLine($"Registered components: {ComponentStorageRegistry.RegisteredTypeCount}");
+// Same constructor arguments as the per-seed simulations. Equal layouts are a precondition for equal
+// hashes, so compare this line before the hash files.
+var layout = new EcsSimulation(MaxEntities, maxRollbackTicks: 2, deltaTimeMs: DeltaTimeMs).Layout;
+Console.WriteLine($"Layout: types={layout.LayoutTypeCount} cleanup={layout.CleanupTypeCount} fp=0x{layout.LayoutFingerprint:X16}");
 Console.WriteLine();
 
 string outputDir = args.Length > 0 ? args[0] : "output";

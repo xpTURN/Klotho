@@ -2,12 +2,15 @@
   GodotDeterminismCheck — headless cross-build determinism check.
 
   Runs the same determinism harness as the net8 console tool (Tools/DeterminismVerification),
-  but inside a Godot (.NET) process, and dumps per-tick state hashes. Comparing the output
-  against the net8 baseline proves the engine swap does not break determinism.
+  but inside a Godot (.NET) process, and dumps per-tick state hashes. Compared against a console
+  baseline built with -p:KlothoCoreLayout=godot (the same core build this project references),
+  the output shows whether the Godot host changes determinism. The default console build links
+  the Unity-layout core, whose registered component set differs, so every hash differs; the
+  "Layout:" line both print tells the two cases apart.
 
-  Shares the exact harness sources with the console tool (Brawler test harness), and the
-  same engine-agnostic core via ProjectReference. Only difference from the console tool is
-  the host: Godot.NET.Sdk + a Node entry point instead of a console Main.
+  Shares the exact harness sources with the console tool (Brawler test harness). Only difference
+  from the console tool's godot layout is the host: Godot.NET.Sdk + a Node entry point instead of
+  a console Main.
 -->
 <Project Sdk="Godot.NET.Sdk/4.6.3">
   <PropertyGroup>

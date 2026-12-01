@@ -39,8 +39,11 @@ public partial class Main : Node
         Directory.CreateDirectory(outputDir);
 
         GD.Print($"=== Determinism Verification (Godot {Engine.GetVersionInfo()["string"]}, .NET {System.Environment.Version}) ===");
-        GD.Print($"Registered components: {ComponentStorageRegistry.RegisteredTypeCount}");
         GD.Print($"Ticks: {TotalTicks}, Seeds: {Seeds.Length}, MaxEntities: {MaxEntities}");
+        // Same constructor arguments as the per-seed simulations. Equal layouts are a precondition for
+        // equal hashes, so compare this line before the hash files.
+        var layout = new EcsSimulation(MaxEntities, maxRollbackTicks: 2, deltaTimeMs: DeltaTimeMs).Layout;
+        GD.Print($"Layout: types={layout.LayoutTypeCount} cleanup={layout.CleanupTypeCount} fp=0x{layout.LayoutFingerprint:X16}");
 
         foreach (int seed in Seeds)
         {

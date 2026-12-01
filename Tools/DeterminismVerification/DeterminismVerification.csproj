@@ -9,14 +9,15 @@
     <!-- Which core build to link as the baseline: 'unity' (default, the Server~ mirror of the Unity
          asmdef layout) or 'godot' (the Godot~ single assembly the addon ships).
 
-         Hashes are only comparable when both sides use the same one: the state hash folds every
-         REGISTERED component type, including zero-entity ones, and the Godot build compiles
-         Gameplay/ in, so it registers 5 extra components and shifts every typeId. A baseline for
-         Samples/GodotDeterminismCheck therefore needs  -p:KlothoCoreLayout=godot. -->
+         Hashes are only comparable when both sides use the same one. The state hash folds every
+         REGISTERED component type, including ones with no instances, so the registered set is itself
+         hash input; the Godot build compiles Gameplay/ in and registers its components on top of the
+         core's. A baseline for Samples/GodotDeterminismCheck therefore needs  -p:KlothoCoreLayout=godot,
+         and the "Layout:" line both tools print is then identical. -->
     <KlothoCoreLayout Condition="'$(KlothoCoreLayout)' == ''">unity</KlothoCoreLayout>
   </PropertyGroup>
 
-  <!-- Klotho engine-agnostic assemblies (mirror the client asmdef structure).
+  <!-- 'unity' layout: Klotho engine-agnostic assemblies (mirror the client asmdef structure).
        Determinism verification needs only the deterministic core + logging; it does no
        networking, so Gameplay/transport (and KlothoServer) are intentionally not referenced. -->
   <ItemGroup Condition="'$(KlothoCoreLayout)' == 'unity'">
@@ -24,10 +25,16 @@
     <ProjectReference Include="..\..\com.xpturn.klotho\Server~\xpTURN.Klotho.Logging\xpTURN.Klotho.Logging.csproj" />
   </ItemGroup>
 
-  <!-- Godot layout: the addon's single assembly (Logging is compiled in, so no separate reference). -->
+  <!-- Godot layout: the addon's single assembly. It compiles the whole Runtime tree in: Logging (so no
+       separate reference), Gameplay, the LiteNetLib transport, ThirdParty and Json. -->
   <ItemGroup Condition="'$(KlothoCoreLayout)' == 'godot'">
     <ProjectReference Include="..\..\com.xpturn.klotho\Godot~\xpTURN.Klotho.Runtime.csproj" />
   </ItemGroup>
+
+  <Target Name="CheckKlothoCoreLayout" BeforeTargets="BeforeBuild"
+          Condition="'$(KlothoCoreLayout)' != 'unity' and '$(KlothoCoreLayout)' != 'godot'">
+    <Error Text="KlothoCoreLayout must be 'unity' or 'godot' (got '$(KlothoCoreLayout)')." />
+  </Target>
 
   <!-- Source Generator (KlothoGenerator, built from source) for the verification-specific
        components/commands compiled into this exe. -->

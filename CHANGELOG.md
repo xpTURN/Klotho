@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.16.3] - 2026-12-01
+
+### Fixed — the Godot determinism check can be compared with the console baseline again
+
+- Since 0.5.7, `Samples/GodotDeterminismCheck` has not matched `Tools/DeterminismVerification` byte for
+  byte, as it says it should. The console tool links the Unity-layout core and the Godot sample the
+  addon's single assembly, which also registers Gameplay's components, and since 0.5.7 the state hash
+  covers every registered component type, including ones with no instances. Build the console baseline
+  with `-p:KlothoCoreLayout=godot` to link the same core as the Godot sample; the two then match again.
+  Both tools now print the simulation's layout — types, cleanup types and fingerprint — so a mismatch
+  shows before any hash does, and an unknown `KlothoCoreLayout` value fails the build with a message.
+  Contributed by @burhanyasar in [#18](https://github.com/xpTURN/Klotho/pull/18).
+
 ## [0.16.2] - 2026-12-01
 
 ### Security — a ready is the sender's own, and a client's inputs and reliable commands are bounded
