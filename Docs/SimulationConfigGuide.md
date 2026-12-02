@@ -36,6 +36,10 @@ Server input future bound            = last executed tick + 1 + MaxRollbackTicks
 ```
 Effective input latency (perceived) ≈ InputDelayTicks × TickIntervalMs
 Remote input arrival slack          ≈ InputDelayTicks × TickIntervalMs (RTT/2 must be < this for hiccup-free play)
+Host command future bound           = host's current tick + MaxRollbackTicks + MaxRollbackTicks/2
+                                      + InputDelayTicks + FutureInputSlackTicks (host-side, 256 by default)
+                                      + LateJoinDelayTicks (session, 10 by default)
+  · guest commands past it → dropped (not stored, not relayed)
 ```
 
 **Key formula (View interpolation, both modes):**

@@ -40,6 +40,20 @@ namespace xpTURN.Klotho.Helper.Tests
         public int DisconnectPeerCallCount { get; private set; }
 
         /// <summary>
+        /// When true, the host announces a peer it disconnects on its next PollEvents, as LiteNetLib does, instead of
+        /// inside DisconnectPeer. Messages already handed to the host in between still reach it.
+        /// </summary>
+        public bool DeferPeerDisconnected { get; set; }
+
+        private readonly List<int> _deferredPeerDisconnects = new List<int>();
+
+        /// <summary>
+        /// When false, a guest's broadcast reaches only the host, which relays it; the direct copy to the other
+        /// guests is skipped.
+        /// </summary>
+        public bool ForwardGuestBroadcasts { get; set; } = true;
+
+        /// <summary>
         /// Number of times Send has been called (test instrumentation).
         /// </summary>
         public int SendCallCount { get; private set; }
@@ -123,6 +137,12 @@ namespace xpTURN.Klotho.Helper.Tests
 
         public void PollEvents()
         {
+            if (_deferredPeerDisconnects.Count > 0)
+            {
+                for (int i = 0; i < _deferredPeerDisconnects.Count; i++)
+                    NotifyPeerDisconnected(_deferredPeerDisconnects[i]);
+                _deferredPeerDisconnects.Clear();
+            }
 #if KLOTHO_FAULT_INJECTION
             if (_delayedMessages.Count > 0)
             {
@@ -163,7 +183,7 @@ namespace xpTURN.Klotho.Helper.Tests
                 // matching the test intent of triggering the client's reconnect flow.
                 client.OnDisconnected?.Invoke(DisconnectReason.NetworkFailure);
                 _peers.Remove(peerId);
-                NotifyPeerDisconnected(peerId);
+                NotifyOrDeferPeerDisconnected(peerId);
             }
         }
 
@@ -178,7 +198,7 @@ namespace xpTURN.Klotho.Helper.Tests
                 // Server-initiated reject disconnect carrying a reason byte → client observes RemoteDisconnect + payload.
                 client.OnDisconnected?.Invoke(DisconnectReason.RemoteDisconnect);
                 _peers.Remove(peerId);
-                NotifyPeerDisconnected(peerId);
+                NotifyOrDeferPeerDisconnected(peerId);
             }
         }
 
@@ -259,6 +279,8 @@ namespace xpTURN.Klotho.Helper.Tests
                 _incomingMessages.Enqueue((fromPeerId, data));
 
             // Forward to other clients (excluding sender)
+            if (!ForwardGuestBroadcasts)
+                return;
             foreach (var kvp in _peers)
             {
                 if (kvp.Key != fromPeerId)
@@ -271,6 +293,14 @@ namespace xpTURN.Klotho.Helper.Tests
         private void NotifyPeerConnected(int peerId)
         {
             OnPeerConnected?.Invoke(peerId);
+        }
+
+        private void NotifyOrDeferPeerDisconnected(int peerId)
+        {
+            if (DeferPeerDisconnected)
+                _deferredPeerDisconnects.Add(peerId);
+            else
+                NotifyPeerDisconnected(peerId);
         }
 
         private void NotifyPeerDisconnected(int peerId)

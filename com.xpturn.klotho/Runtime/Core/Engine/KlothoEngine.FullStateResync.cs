@@ -525,7 +525,12 @@ namespace xpTURN.Klotho.Core
         /// </summary>
         private void ResetTransientSyncStateAfterFullState(int tick)
         {
+            // The catchup brings back the reliable commands held at `tick` and later, and the state holds the effect
+            // of those before it. Each player's high-water for that earlier part survives the clear, so a retry of
+            // one is dropped here as it is on the host.
+            _inputBuffer.SnapshotReliableHighWaterBefore(tick, _reliableHighWaterScratch);
             _inputBuffer.Clear();
+            _inputBuffer.RestoreReliableHighWater(_reliableHighWaterScratch);
             _pendingCommands.Clear();
             // State-jump watermark, NOT a promotion — does not call RecordVerifiedTick.
             // For corrective reset / resync, recording has already been truncated (StopRecording) BEFORE

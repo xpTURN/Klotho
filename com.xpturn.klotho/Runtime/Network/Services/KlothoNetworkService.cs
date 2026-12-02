@@ -149,6 +149,9 @@ namespace xpTURN.Klotho.Network
         private readonly Dictionary<int, PeerSyncState> _peerSyncStates = new Dictionary<int, PeerSyncState>();
         private readonly HashSet<int> _pendingPeers = new HashSet<int>();
         private readonly HashSet<int> _forgedReadyWarnedPeers = new HashSet<int>();
+        private readonly HashSet<int> _futureCommandWarnedPeers = new HashSet<int>();
+        private readonly HashSet<int> _inboundDropWarnedPeers = new HashSet<int>();
+        private readonly HashSet<int> _guardDisconnectedPeers = new HashSet<int>();
         private readonly Dictionary<int, long> _peerConnectedAtMs = new Dictionary<int, long>();
         private readonly List<int> _zombieScanSnapshot = new List<int>();
         private readonly List<SpectatorInfo> _spectators = new List<SpectatorInfo>();
@@ -253,6 +256,109 @@ namespace xpTURN.Klotho.Network
         public bool IsHost { get; private set; }
         public int RandomSeed { get; private set; }
         public IReadOnlyList<IPlayerInfo> Players => _players;
+
+        /// <summary>Default for <see cref="FutureInputSlackTicks"/>.</summary>
+        public const int DefaultFutureInputSlackTicks = 256;
+
+        private int _futureInputSlackTicks = DefaultFutureInputSlackTicks;
+
+        /// <summary>
+        /// Ticks of slack the host allows past the furthest an honest guest is ahead. The host drops a guest's
+        /// command for a tick more than <c>MaxRollbackTicks + MaxRollbackTicks / 2 + InputDelayTicks + FutureInputSlackTicks</c>
+        /// <c>+ LateJoinDelayTicks</c> past its own current tick — not stored, not relayed; the guest stays connected. It
+        /// is the window a server-driven server uses (<c>ServerNetworkService.FutureInputSlackTicks</c>) plus the
+        /// session's late-join delay, which a late joiner's first commands lead the host by. The slack covers a
+        /// command's own extra delay (<c>InputCommand(command, extraDelay)</c>) and a host that stops updating for
+        /// a while: a guest that is sending input does not wait for it, so it moves one tick further ahead for each
+        /// tick the host misses. Raise it if a game delays commands by more. Negative values count as 0.
+        /// </summary>
+        public int FutureInputSlackTicks
+        {
+            get => _futureInputSlackTicks;
+            set => _futureInputSlackTicks = value > 0 ? value : 0;
+        }
+
+        /// <summary>Default for <see cref="MaxReliableCommandsPerTick"/>.</summary>
+        public const int DefaultMaxReliableCommandsPerTick = 64;
+
+        private int _maxReliableCommandsPerTick = DefaultMaxReliableCommandsPerTick;
+
+        /// <summary>
+        /// The most reliable commands (<c>IReliableCommand</c>, issued with <c>IssueOnce</c>) the host keeps from a
+        /// guest for one tick. A guest that sends past the cap is disconnected; the commands already kept stay. An
+        /// honest guest sends one per <c>IssueOnce</c> call and moves a reliable command that finds its tick
+        /// holding this many of its own to the next tick, by its own value of this property, so set the same value
+        /// on every peer. Values below 1 count as 1.
+        /// </summary>
+        public int MaxReliableCommandsPerTick
+        {
+            get => _maxReliableCommandsPerTick;
+            set => _maxReliableCommandsPerTick = value > 0 ? value : 1;
+        }
+
+        private int _droppedFutureCommandCount;
+
+        internal int DroppedFutureCommandCount => _droppedFutureCommandCount;
+
+        private int _droppedDuplicateReliableCount;
+
+        internal int DroppedDuplicateReliableCount => _droppedDuplicateReliableCount;
+
+        // Past the host's current tick by more than the window of FutureInputSlackTicks.
+        internal bool IsPastFutureCommandWindow(int tick)
+        {
+            if (_engine == null || _simConfig == null)
+                return false;
+            int maxRollback = Math.Max(1, _simConfig.MaxRollbackTicks);
+            int inputDelay = Math.Max(0, _simConfig.InputDelayTicks);
+            int lateJoinDelay = Math.Max(0, _sessionConfig?.LateJoinDelayTicks ?? 0);
+            long window = (long)maxRollback + maxRollback / 2 + inputDelay + _futureInputSlackTicks + lateJoinDelay;
+            return tick > _engine.CurrentTick + window;
+        }
+
+        private int _droppedInboundMessageCount;
+
+        internal int DroppedInboundMessageCount => _droppedInboundMessageCount;
+
+        // Types only a host sends. One arriving at a peer-to-peer host came from a guest.
+        private static bool IsHostToGuestOnly(NetworkMessageType type)
+        {
+            switch (type)
+            {
+                case NetworkMessageType.SyncRequest:
+                case NetworkMessageType.SyncComplete:
+                case NetworkMessageType.RecommendedExtraDelayUpdate:
+                case NetworkMessageType.GameStart:
+                case NetworkMessageType.MatchAbort:
+                case NetworkMessageType.PlayerJoinNotification:
+                case NetworkMessageType.PlayerLeaveNotification:
+                case NetworkMessageType.PlayerStateNotification:
+                case NetworkMessageType.LateJoinNotification:
+                case NetworkMessageType.FullState:
+                case NetworkMessageType.ReconnectAccept:
+                case NetworkMessageType.ReconnectReject:
+                case NetworkMessageType.LateJoinAccept:
+                case NetworkMessageType.SpectatorInput:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        // Disconnects a peer that broke a host guard and ignores its later commands until the disconnect arrives:
+        // the transport keeps handing over what it already received from that peer in the meantime.
+        private void GuardDisconnect(int peerId)
+        {
+            _guardDisconnectedPeers.Add(peerId);
+            _transport.DisconnectPeer(peerId);
+        }
+
+        // Counts a message the host drops from a peer; true for the first from that peer, the one that is logged.
+        private bool CountInboundDrop(int peerId)
+        {
+            _droppedInboundMessageCount++;
+            return _inboundDropWarnedPeers.Add(peerId);
+        }
 
         /// <summary>
         /// The independently-verified entitlement bytes this peer extracted and re-verified from the player's
@@ -805,6 +911,9 @@ namespace xpTURN.Klotho.Network
             _spectators.Clear();
             _peerToPlayer.Clear();
             _forgedReadyWarnedPeers.Clear();
+            _futureCommandWarnedPeers.Clear();
+            _inboundDropWarnedPeers.Clear();
+            _guardDisconnectedPeers.Clear();
             _peerDeviceIds.Clear();
             _peerClaimedDisplayNames.Clear();
             _peerTickets.Clear();
@@ -1199,9 +1308,16 @@ namespace xpTURN.Klotho.Network
             BroadcastMessagePooled(msg, DeliveryMethod.ReliableOrdered);
         }
 
-        private void HandleResyncFailureReportMessage(ResyncFailureReportMessage msg)
+        private void HandleResyncFailureReportMessage(ResyncFailureReportMessage msg, int peerId)
         {
             if (!IsHost) return;
+            // A report counts only for the sender's own player.
+            if (!_peerToPlayer.TryGetValue(peerId, out int senderPlayerId) || msg.PlayerId != senderPlayerId)
+            {
+                if (CountInboundDrop(peerId))
+                    _logger?.KWarning($"[KlothoNetworkService][HandleResyncFailureReportMessage] Dropped ResyncFailureReport naming playerId={msg.PlayerId} from peerId={peerId} — not the sender's player; further drops from this peer are counted, not logged");
+                return;
+            }
             _logger?.KWarning($"[KlothoNetworkService][ResyncFailure] received: playerId={msg.PlayerId}, tick={msg.Tick}, reason={(ResyncFailureReason)msg.Reason}, local=0x{msg.LocalHash:X16}, remote=0x{msg.RemoteHash:X16}");
             OnResyncFailureReported?.Invoke(msg.PlayerId, msg.Tick);
         }
@@ -1374,17 +1490,32 @@ namespace xpTURN.Klotho.Network
                 return;
             }
 
-            // Spectator peers: process FullStateRequest without the player-side throttle
+            // Spectator peers: FullStateRequest is served here, not on the player path, under the same per-peer
+            // cooldown. A spectator asks once, when it is accepted; a request inside the cooldown is dropped.
             if (message is FullStateRequestMessage spectatorFullReq)
             {
                 for (int i = 0; i < _spectators.Count; i++)
                 {
                     if (_spectators[i].PeerId == peerId)
                     {
+                        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        if (_lastResyncResponseTime.TryGetValue(peerId, out long lastMs)
+                            && nowMs - lastMs < ResyncPolicy.RESYNC_RESPONSE_COOLDOWN_MS)
+                            return;
+                        _lastResyncResponseTime[peerId] = nowMs;
                         OnFullStateRequested?.Invoke(peerId, spectatorFullReq.RequestTick);
                         return;
                     }
                 }
+            }
+
+            // The host applies what it sends itself directly, not through this switch, so a host-to-guest type
+            // arriving here came from a guest. Dropped, and the guest stays connected.
+            if (IsHost && IsHostToGuestOnly(message.MessageTypeId))
+            {
+                if (CountInboundDrop(peerId))
+                    _logger?.KWarning($"[KlothoNetworkService][HandleDataReceived] Dropped {message.MessageTypeId} from peerId={peerId} — only a host sends it; further drops from this peer are counted, not logged");
+                return;
             }
 
             switch (message)
@@ -1398,11 +1529,11 @@ namespace xpTURN.Klotho.Network
                     break;
 
                 case SyncHashMessage hashMsg:
-                    HandleSyncHashMessage(hashMsg);
+                    HandleSyncHashMessage(hashMsg, peerId);
                     break;
 
                 case ResyncFailureReportMessage resyncFailMsg:
-                    HandleResyncFailureReportMessage(resyncFailMsg);
+                    HandleResyncFailureReportMessage(resyncFailMsg, peerId);
                     break;
 
                 case MatchAbortMessage matchAbortMsg:
@@ -1534,12 +1665,20 @@ namespace xpTURN.Klotho.Network
 
         private void HandleCommandMessage(CommandMessage msg, int fromPeerId = -1)
         {
+            // A guest a guard has disconnected is ignored until its disconnect arrives (GuardDisconnect).
+            if (IsHost && fromPeerId != -1 && _guardDisconnectedPeers.Contains(fromPeerId))
+                return;
+
             var cmdSpan = msg.CommandDataSpan;
             if (cmdSpan.Length < 4)
             {
-                _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Command data too short: length={cmdSpan.Length}, playerId={msg.PlayerId}, tick={msg.Tick}");
                 if (IsHost && fromPeerId != -1)
-                    _transport.DisconnectPeer(fromPeerId);
+                {
+                    _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Command data too short from peerId={fromPeerId}: length={cmdSpan.Length}, playerId={msg.PlayerId}, tick={msg.Tick} — disconnect; further commands from this peer are ignored until it is gone");
+                    GuardDisconnect(fromPeerId);
+                }
+                else
+                    _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Command data too short: length={cmdSpan.Length}, playerId={msg.PlayerId}, tick={msg.Tick}");
                 return;
             }
 
@@ -1549,9 +1688,13 @@ namespace xpTURN.Klotho.Network
             var reader = new SpanReader(cmdSpan);
             if (!_commandFactory.TryDeserializeCommandRaw(ref reader, out var command, out var error))
             {
-                _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Malformed command payload from peerId={fromPeerId} (dataLen={cmdSpan.Length}): {error.GetType().Name}: {error.Message}");
                 if (IsHost && fromPeerId != -1)
-                    _transport.DisconnectPeer(fromPeerId);
+                {
+                    _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Malformed command payload from peerId={fromPeerId} (dataLen={cmdSpan.Length}): {error.GetType().Name}: {error.Message} — disconnect; further commands from this peer are ignored until it is gone");
+                    GuardDisconnect(fromPeerId);
+                }
+                else
+                    _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Malformed command payload from peerId={fromPeerId} (dataLen={cmdSpan.Length}): {error.GetType().Name}: {error.Message}");
                 return;
             }
 
@@ -1560,8 +1703,8 @@ namespace xpTURN.Klotho.Network
             {
                 if (command == null)
                 {
-                    _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Malformed command payload from peerId={fromPeerId}: unknown command type {System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(cmdSpan)} — disconnect");
-                    _transport.DisconnectPeer(fromPeerId);
+                    _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Malformed command payload from peerId={fromPeerId}: unknown command type {System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(cmdSpan)} — disconnect; further commands from this peer are ignored until it is gone");
+                    GuardDisconnect(fromPeerId);
                     return;
                 }
 
@@ -1574,9 +1717,9 @@ namespace xpTURN.Klotho.Network
                     || msg.PlayerId != senderPlayerId
                     || (command != null && (command.PlayerId != msg.PlayerId || command.Tick != msg.Tick)))
                 {
-                    _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Command not from the player it names: peerId={fromPeerId}, header=(tick={msg.Tick}, playerId={msg.PlayerId}), payload=(tick={(command != null ? command.Tick : -1)}, playerId={(command != null ? command.PlayerId : -1)})");
+                    _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Command not from the player it names: peerId={fromPeerId}, header=(tick={msg.Tick}, playerId={msg.PlayerId}), payload=(tick={(command != null ? command.Tick : -1)}, playerId={(command != null ? command.PlayerId : -1)}) — disconnect; further commands from this peer are ignored until it is gone");
                     if (command != null) CommandPool.Return(command);
-                    _transport.DisconnectPeer(fromPeerId);
+                    GuardDisconnect(fromPeerId);
                     return;
                 }
 
@@ -1585,9 +1728,43 @@ namespace xpTURN.Klotho.Network
                 // every node's verified chain. A reliable command is a system command a guest does send.
                 if (command is ISystemCommand && !(command is IReliableCommand))
                 {
-                    _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Authority-only command from peerId={fromPeerId}: {command.GetType().Name} — disconnect");
+                    _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Authority-only command from peerId={fromPeerId}: {command.GetType().Name} — disconnect; further commands from this peer are ignored until it is gone");
                     CommandPool.Return(command);
-                    _transport.DisconnectPeer(fromPeerId);
+                    GuardDisconnect(fromPeerId);
+                    return;
+                }
+
+                // A command further ahead than an honest guest can be is neither stored nor relayed. The guest
+                // stays connected: a host that stops updating lets an honest guest's commands get that far.
+                if (IsPastFutureCommandWindow(msg.Tick))
+                {
+                    _droppedFutureCommandCount++;
+                    if (_futureCommandWarnedPeers.Add(fromPeerId))
+                        _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Dropped (future tick): tick={msg.Tick}, hostTick={_engine.CurrentTick}, peerId={fromPeerId}, playerId={msg.PlayerId} — past the future window; further drops from this peer are counted, not logged");
+                    CommandPool.Return(command);
+                    return;
+                }
+
+                // A reliable command at or below the sender's high-water sequence is one every buffer that has
+                // seen the original drops, so it is neither stored nor relayed: a peer that joined late has no
+                // high-water for the sender and would run it alone. An honest retry lands here, so the guest
+                // stays connected and nothing is logged.
+                if (command is IReliableCommand duplicateCandidate && _engine is KlothoEngine dedupEngine
+                    && dedupEngine.IsReliableDuplicate(msg.PlayerId, duplicateCandidate.SequenceNumber))
+                {
+                    _droppedDuplicateReliableCount++;
+                    CommandPool.Return(command);
+                    return;
+                }
+
+                // Reliable commands are kept by sequence number, not by slot, so each one a guest sends for a
+                // tick is held and relayed. An honest guest sends one per IssueOnce call.
+                if (command is IReliableCommand && _engine is KlothoEngine reliableEngine
+                    && reliableEngine.CountSystemCommands(msg.Tick, msg.PlayerId) >= _maxReliableCommandsPerTick)
+                {
+                    _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Too many reliable commands for tick={msg.Tick} from peerId={fromPeerId} (limit {_maxReliableCommandsPerTick}) — disconnect; further commands from this peer are ignored until it is gone");
+                    CommandPool.Return(command);
+                    GuardDisconnect(fromPeerId);
                     return;
                 }
 
@@ -1649,8 +1826,26 @@ namespace xpTURN.Klotho.Network
                 OnFrameAdvantageReceived?.Invoke(msg.PlayerId, msg.SenderTick, msg.SenderAdvantage);
         }
 
-        private void HandleSyncHashMessage(SyncHashMessage msg)
+        private void HandleSyncHashMessage(SyncHashMessage msg, int peerId)
         {
+            // The host keeps a guest's hash only for the sender's own player, and none for a tick past the future
+            // window: an honest guest hashes verified ticks, which are well inside it.
+            if (IsHost)
+            {
+                if (!_peerToPlayer.TryGetValue(peerId, out int senderPlayerId) || msg.PlayerId != senderPlayerId)
+                {
+                    if (CountInboundDrop(peerId))
+                        _logger?.KWarning($"[KlothoNetworkService][HandleSyncHashMessage] Dropped SyncHash naming playerId={msg.PlayerId} from peerId={peerId} — not the sender's player; further drops from this peer are counted, not logged");
+                    return;
+                }
+                if (IsPastFutureCommandWindow(msg.Tick))
+                {
+                    if (CountInboundDrop(peerId))
+                        _logger?.KWarning($"[KlothoNetworkService][HandleSyncHashMessage] Dropped SyncHash for tick={msg.Tick}, hostTick={_engine.CurrentTick}, peerId={peerId} — past the future window; further drops from this peer are counted, not logged");
+                    return;
+                }
+            }
+
             _syncHashes[(msg.Tick, msg.PlayerId)] = (msg.Hash, msg.CommandHash);
 
             // Compare when the local hash for this tick has already been computed;

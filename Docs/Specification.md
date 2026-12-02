@@ -1163,15 +1163,15 @@ INetworkTransport:
 | PlayerJoin | 14 | Player-join notification. Carries the optional lobby `Ticket` (opaque base64url credential) and an unverified `ClaimedDisplayName` (no-lobby nickname) — see Player Identity Handoff (§9.6) |
 | JoinReject | 15 | Room-join rejection. `Reason` is a wire byte: room codes 1~5, identity codes 6~11 — distinct from the client-local `JoinFailReason` enum (mapped by `FromJoinReject`); see §9.6 |
 | **Command** | | |
-| Command | 20 | Player input command |
+| Command | 20 | Player input command. A peer-to-peer host drops a guest's command for a tick more than `MaxRollbackTicks + MaxRollbackTicks/2 + InputDelayTicks + KlothoNetworkService.FutureInputSlackTicks` (256 by default) `+ SessionConfig.LateJoinDelayTicks` (10 by default) past its current tick — not stored, not relayed, the guest stays connected — and disconnects a guest that sends more than `KlothoNetworkService.MaxReliableCommandsPerTick` (64 by default) reliable commands for one tick (a sender moves a reliable command that finds its tick full to the next tick). It drops, without relaying, a reliable command whose sequence number it has already seen. A guest the host disconnects for a command (malformed, in another player's name, authority-only, or past the reliable cap) is logged and disconnected once, and its later commands are ignored until the disconnect arrives |
 | CommandAck | 21 | Command receipt ack |
 | CommandRequest | 22 | Re-request a missing command |
 | ReliableCommandSubmit | 23 | Reliable command submit (`IReliableCommand`) — client→authority, tick-less; the authority assigns the execution tick. ServerDriven path; P2P uses the legacy path (see API §3.4). The server holds at most `ServerNetworkService.MaxPendingReliableCommands` (64 by default) pending per player and disconnects a peer that sends past it; a player who leaves before the match runs leaves no pending command or sequence to the next player given its id |
 | **Sync** | | |
-| SyncHash | 30 | State-hash sync verification |
+| SyncHash | 30 | State-hash sync verification. A peer-to-peer host keeps a guest's hash only for the sender's own player, and drops one for a tick past the future window of `Command` |
 | SyncHashAck | 31 | SyncHash receipt ack |
 | FullState | 32 | Full state transmission |
-| FullStateRequest | 33 | Request full state |
+| FullStateRequest | 33 | Request full state. The authority answers each peer, a spectator included, at most once every 2 seconds |
 | **Connection** | | |
 | Ping | 40 | Latency measurement |
 | Pong | 41 | Ping response |
@@ -1192,7 +1192,7 @@ INetworkTransport:
 | LateJoinAccept | 73 | Late-join accept |
 | RecommendedExtraDelayUpdate | 74 | Dynamic InputDelay push (server → client) when smoothed RTT change crosses the asymmetric UP/DOWN threshold. Seed value also carried inline on SyncComplete / LateJoinAccept / ReconnectAccept |
 | LateJoinNotification | 75 | Host (P2P) / server (SD) → existing peers and spectators when a late-joiner is admitted. Recipients update their player list (`OnPlayerJoined` / `PlayerCount`) so mid-match joins propagate without a poll. Forged-sender guards: P2P rejects when `IsHost` is true; SD rejects when `peerId != 0`. Idempotent — duplicate notifications for the same player are dropped against the local roster |
-| ResyncFailureReport | 76 | Guest → host: a resync attempt failed. Feeds the recovery ladder's rung-3 corrective-reset attempt budget (`CorrectiveResetMaxAttempts`) |
+| ResyncFailureReport | 76 | Guest → host: a resync attempt failed. Feeds the recovery ladder's rung-3 corrective-reset attempt budget (`CorrectiveResetMaxAttempts`). A peer-to-peer host drops a report naming a player other than the sender's |
 | MatchAbort | 77 | Host → guests: corrective resets are exhausted (rung 4). Broadcast when `AutoAbortOnRecoveryExhausted` is true, paired with a local `AbortReason.StateDivergence` |
 | PlayerStateNotification | 78 | In-game roster change — host (P2P) → existing guests on a confirmed disconnect / reconnect / leave, so guests exclude a departed peer from the timing vote |
 | PlayerJoinNotification | 79 | Pre-game (lobby) roster add — host (P2P) / server (SD) → existing peers when a player completes the normal-join handshake, so every peer's roster is consistent before StartGame |
@@ -1211,6 +1211,8 @@ INetworkTransport:
 | ReactiveExtraDelayReport | 92 | Client → authority report of the client's *effective* extra delay (baseline + reactive), so the authority folds the client's reactive correction into its authoritative baseline. SD: client → server; P2P: guest → host (star topology, peerId 0) |
 | **User-Defined Reservation** | | |
 | UserDefined_Start | 200 | Values beyond this can be cast and used freely by sample/game code (prevents inverting Runtime enum dependency direction) |
+
+A peer-to-peer host drops any of the fourteen types only a host sends — `SyncRequest`, `SyncComplete`, `RecommendedExtraDelayUpdate`, `GameStart`, `MatchAbort`, `PlayerJoinNotification`, `PlayerLeaveNotification`, `PlayerStateNotification`, `LateJoinNotification`, `FullState`, `ReconnectAccept`, `ReconnectReject`, `LateJoinAccept` and `SpectatorInput` — when it receives one: it came from a guest, and the guest stays connected. A guest's `SyncHash` and `ResyncFailureReport` count only for the sender's own player; one naming another player, or from a peer that is not a player, is dropped. The host logs the first drop from each peer.
 
 ### 9.3 Message Serialization
 

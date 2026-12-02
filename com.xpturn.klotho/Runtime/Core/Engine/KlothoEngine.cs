@@ -368,6 +368,9 @@ namespace xpTURN.Klotho.Core
 
         private DynamicInputDelayPolicy _dynamicInputDelayPolicy;
         private ReliableCommandTracker _reliableTracker;
+        private readonly Dictionary<int, int> _reliableHighWaterScratch = new Dictionary<int, int>();
+        private readonly Dictionary<int, int> _sentReliablePerTick = new Dictionary<int, int>();
+        private readonly List<int> _sentReliableTicksToRemove = new List<int>();
 
         private EventBuffer _eventBuffer;
         private EventCollector _eventCollector;
@@ -1018,6 +1021,7 @@ namespace xpTURN.Klotho.Core
 
             _reliableTracker = new ReliableCommandTracker(this, _logger);
             _reliableTracker.Attach();
+            _sentReliablePerTick.Clear();
 
             State = KlothoState.WaitingForPlayers;
         }
@@ -1087,6 +1091,7 @@ namespace xpTURN.Klotho.Core
             // outstanding handles stay 0 and the tick hook is effectively no-op.
             _reliableTracker = new ReliableCommandTracker(this, _logger);
             _reliableTracker.Attach();
+            _sentReliablePerTick.Clear();
         }
 
         /// <summary>
@@ -1704,6 +1709,12 @@ namespace xpTURN.Klotho.Core
             _logger?.KInformation($"[KlothoEngine][LateJoin] Command floor set: joinTick={joinTick} (CurrentTick={CurrentTick})");
         }
 
+        internal int CountSystemCommands(int tick, int playerId) => _inputBuffer.CountSystemCommands(tick, playerId);
+
+        internal bool IsReliableDuplicate(int playerId, int sequenceNumber) => _inputBuffer.IsReliableDuplicate(playerId, sequenceNumber);
+
+        private int SentReliableAt(int tick) => _sentReliablePerTick.TryGetValue(tick, out int n) ? n : 0;
+
         public void EscalateExtraDelay(int step, int max)
         {
             int clampMax = _simConfig.MaxRollbackTicks / 2;
@@ -1783,9 +1794,10 @@ namespace xpTURN.Klotho.Core
         /// the engine may store it in InputBuffer (SD), serialize it through the transport (P2P), and
         /// eventually return it to CommandPool via cleanup. Violating this contract risks pool poisoning.</para>
         /// </summary>
-        /// <param name="extraDelay">Extra ticks of lead for this command. A ServerDriven server drops an input
-        /// further ahead than an honest client can be plus <c>ServerNetworkService.FutureInputSlackTicks</c>
-        /// (256 by default), so keep this below that slack or raise it on the server.</param>
+        /// <param name="extraDelay">Extra ticks of lead for this command. A ServerDriven server and a peer-to-peer
+        /// host drop an input further ahead than an honest client can be plus their <c>FutureInputSlackTicks</c>
+        /// (<c>ServerNetworkService</c> or <c>KlothoNetworkService</c>, 256 by default), so keep this below that
+        /// slack or raise it on the server or host.</param>
         public void InputCommand(ICommand command, int extraDelay = 0)
         {
             // Target tick reflecting input delay. extraDelay adds per-command lead margin
@@ -1833,6 +1845,20 @@ namespace xpTURN.Klotho.Core
                     _logger?.KDebug($"[KlothoEngine] cmd.Tick monotonic clamp: computed={targetTick}, clamped={clamped}");
 #endif
                     targetTick = clamped;
+                }
+
+                // Peer-to-peer: the host keeps at most MaxReliableCommandsPerTick reliable commands per tick from
+                // a guest. The clamp above and the late-join floor pile commands from several frames on one tick,
+                // so a reliable command that finds its tick full goes to the next tick that has room.
+                if (command is IReliableCommand spreadReliable && _networkService is KlothoNetworkService p2pService)
+                {
+                    int reliableCap = p2pService.MaxReliableCommandsPerTick;
+                    // A full state clears this peer's own reliable commands from its buffer while the host keeps them,
+                    // so the count of those already sent for a tick is kept apart and counts too.
+                    while (Math.Max(_inputBuffer.CountSystemCommands(targetTick, LocalPlayerId), SentReliableAt(targetTick)) >= reliableCap)
+                        targetTick++;
+                    if (!_inputBuffer.IsReliableDuplicate(LocalPlayerId, spreadReliable.SequenceNumber))
+                        _sentReliablePerTick[targetTick] = SentReliableAt(targetTick) + 1;
                 }
 
                 // Forward gap fill — when RecommendedExtraDelay increases mid-match, cmd.Tick jumps
@@ -1908,6 +1934,14 @@ namespace xpTURN.Klotho.Core
             }
 
             // P2P broadcasts over the network.
+            // A host's retry of a reliable command it already holds is not sent: every peer that saw the original
+            // drops it, and a peer that joined late has no high-water for the host and would run it alone.
+            if (_networkService.IsHost && command is IReliableCommand hostReliable
+                && _inputBuffer.IsReliableDuplicate(LocalPlayerId, hostReliable.SequenceNumber))
+            {
+                CommandPool.Return(command);
+                return;
+            }
             _networkService.SendCommand(command);
         }
 
@@ -2665,6 +2699,15 @@ namespace xpTURN.Klotho.Core
                 // MaxRollbackTicks+10..20 always wraps), corrupting rollback event diffs and
                 // destroying pending Synced events. Pending-Synced loss on slot reuse is now
                 // surfaced by WarnIfReclaimingPendingSynced at the reuse point.
+
+                _sentReliableTicksToRemove.Clear();
+                foreach (var key in _sentReliablePerTick.Keys)
+                {
+                    if (key < cleanupTick)
+                        _sentReliableTicksToRemove.Add(key);
+                }
+                for (int i = 0; i < _sentReliableTicksToRemove.Count; i++)
+                    _sentReliablePerTick.Remove(_sentReliableTicksToRemove[i]);
 
                 // Collect keys to remove in a cached list to avoid GC, then remove them all at once.
                 _hashKeysToRemoveCache.Clear();

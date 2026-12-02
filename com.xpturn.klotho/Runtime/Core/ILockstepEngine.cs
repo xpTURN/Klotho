@@ -310,6 +310,11 @@ namespace xpTURN.Klotho.Core
         /// the pool. The factory must return the same <see cref="ICommand.CommandTypeId"/> on every
         /// invocation — used to filter wire reject events.
         /// </para>
+        /// <para>
+        /// In peer-to-peer play a reliable command (<c>IReliableCommand</c>) whose tick already holds
+        /// <c>KlothoNetworkService.MaxReliableCommandsPerTick</c> of the local player's reliable commands is placed
+        /// on the next tick, and each retry carries the sequence number of the first send.
+        /// </para>
         /// </summary>
         IReliableCommandHandle IssueOnce(Func<ICommand> commandFactory, ReliabilityPolicy policy = null);
 

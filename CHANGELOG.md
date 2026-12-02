@@ -1,5 +1,130 @@
 # Changelog
 
+## [0.16.4] - 2026-12-02
+
+### Security — a peer-to-peer host bounds a guest's commands and takes from a guest only what a guest sends
+
+- **What was wrong.**
+  - A peer-to-peer host stored a guest's command for any future tick and relayed it to every other guest. One
+    guest could grow the memory of the host and of every other guest without bound — 200,000 far-future
+    commands held about 115 MB on each — and the input buffer's per-tick cleanup scanned them all on every
+    tick. This is the gap 0.16.2 left open under "Not yet covered".
+  - Reliable commands are kept by sequence number, not by slot, so a guest could send any number of them for
+    one tick. The host kept and relayed every one, and they would all run on that tick on every peer. A reliable
+    command whose sequence number the host had already seen was relayed again each time it came, though every
+    peer holding the original dropped it — 1,000 copies of one were relayed 1,000 times.
+  - A peer-to-peer host acted on messages only a host sends when a guest sent them. One `SyncComplete` in the
+    lobby replaced the host's own player id and shared clock: the host's ready then went to another player, so
+    the match never started, and a shifted clock had every guest start early. A guest's
+    `RecommendedExtraDelayUpdate` raised the host's input delay by up to `MaxRollbackTicks / 2` ticks until the
+    host's next push, and a guest's `SyncRequest` got a reply.
+  - A peer-to-peer host took a guest's `SyncHash` and `ResyncFailureReport` for whichever player it named. A
+    guest could raise a desync and a rollback in another player's name, move the host's sync anchor to a future
+    tick with a hash in the host's name, and leave state behind for any number of made-up players; a peer that
+    was not a player, such as a spectator, could push the recovery ladder. Hashes for far-future ticks piled
+    up — 200,000 held about 6 MB and took a test tick from 0.02 to 2 ms, since the cleanup scanned them all on
+    every tick.
+  - A spectator's `FullStateRequest` skipped the per-peer cooldown a player's is under, so the host sent the
+    full state for every one.
+- **What changed.**
+  - A peer-to-peer host drops a guest's command for a tick more than
+    `MaxRollbackTicks + MaxRollbackTicks / 2 + InputDelayTicks + FutureInputSlackTicks + LateJoinDelayTicks`
+    past its current tick — the window a server-driven server uses since 0.16.2, plus the session's late-join
+    delay — without storing or relaying it, and the guest stays connected. Peer-to-peer play has no structural
+    bound to rest on: prediction does not stop at a fixed distance from the verified tick, and a guest that is
+    sending input does not wait for a stalled host, so it moves one tick further ahead for each tick the host
+    misses. A late joiner's first commands are placed on its join tick, which leads the host by the late-join
+    delay (less two ticks in our tests). With the defaults the window is 345 ticks, and an honest guest stayed
+    within 28 of the host in our tests. The new
+    `KlothoNetworkService.FutureInputSlackTicks` (256 by default) covers a command's own extra delay and a
+    host stall of several seconds; raise it if a game delays commands by more. The first drop from each guest
+    is logged.
+  - A peer-to-peer host keeps at most `KlothoNetworkService.MaxReliableCommandsPerTick` (64 by default)
+    reliable commands from one guest for one tick, and disconnects a guest that sends past it. Commands from
+    several frames can share a tick — while the recommended extra delay comes down, after a command issued with
+    an extra delay, or before a late joiner's join tick — so a guest moves a reliable command that finds its
+    tick holding that many of its own to the next tick, by its own `MaxReliableCommandsPerTick`; set the same
+    value on every peer. With three `IssueOnce` calls a frame while the delay fell from 25 to 0, 14 of 78
+    commands ran one tick later. A resync empties a guest's input buffer but not the host's, so a guest also
+    counts the reliable commands it has already sent for a tick.
+  - The host drops a reliable command whose sequence number it has already seen for that player, without
+    relaying it, and the guest stays connected; an honest retry is one.
+  - A host that disconnects a guest for a command — a malformed one, one in another player's name, an
+    authority-only one, or one past the reliable cap — logs and disconnects once, and ignores the guest's later
+    commands until the disconnect arrives. LiteNetLib keeps handing over what it had already received from
+    that guest until its next poll — 5,567 of 10,000 commands sent at once in our test — and the host logged
+    and disconnected again for each. These warnings end with `— disconnect`.
+  - A peer-to-peer host drops the fourteen message types only a host sends — `SyncRequest`, `SyncComplete`,
+    `RecommendedExtraDelayUpdate`, `GameStart`, `MatchAbort`, the four roster notifications, `FullState`,
+    `ReconnectAccept`, `ReconnectReject`, `LateJoinAccept` and `SpectatorInput` — when a guest sends one, and
+    the guest stays connected. An honest guest never sends them.
+  - It drops a guest's `SyncHash` or `ResyncFailureReport` that names a player other than the sender's or
+    comes from a peer that is not a player, and a `SyncHash` for a tick past the same window as commands; an
+    honest guest hashes only verified ticks, well inside it. The first of these drops from each peer is logged.
+  - A spectator's `FullStateRequest` is under the same per-peer cooldown as a player's, 2 seconds. A spectator
+    asks once, when it is accepted.
+  - `KlothoNetworkService.FutureInputSlackTicks`, `MaxReliableCommandsPerTick`, `DefaultFutureInputSlackTicks`
+    and `DefaultMaxReliableCommandsPerTick` are new.
+  - Not yet covered: a peer that comes back through a cold-start reconnect — a new process — numbers its
+    reliable commands from 0 again, while the host remembers the last number it used, so the host drops its
+    new ones until the numbers pass that. That needs the next number carried in the reconnect and follows
+    separately.
+
+### Fixed
+
+- **A peer-to-peer retry of a reliable command carries its first sequence number.** An `IssueOnce` handle that
+  is not resolved within `RetryIntervalTicks` (20) sends again. On the peer-to-peer slot path the retry built
+  the command from the factory without setting its sequence number, so it carried whatever number the pooled
+  instance last held — commands received from other peers are decoded into pooled instances too. A number
+  above the player's last one was stored and run on every peer as a new command, so the command ran twice,
+  and it raised that player's last-seen sequence everywhere: the player's next reliable commands were dropped
+  on every peer, the sender's own included, until its sequence passed that number. In a test, after another
+  guest issued twelve reliable commands, a retry carried 11. A retry now carries the sequence number of the
+  first send, as the server-driven resubmit after a resync does.
+- **A peer that joined late no longer runs a duplicate reliable command alone.** Its buffer has no last-seen
+  sequence for the players already in the match, so a duplicate the host relayed — one the host and the other
+  guests dropped — was stored and run only there, and that peer's state diverged. Honest retries were such
+  duplicates. The host no longer relays them (see Security), and a peer-to-peer host no longer sends its own
+  retries, which a late joiner ran the same way.
+- **A peer that resynced no longer runs its own retry alone.** A full state empties the input buffer, and with
+  it every player's last-seen sequence. The tracker retries an unresolved `IssueOnce` handle as soon as a
+  resync completes, so the resynced peer stored and ran its own retry — a duplicate the host dropped — and
+  could diverge again after every resync while the handle stayed unresolved. A peer that applies a full state
+  now keeps each player's highest sequence number from before the full-state tick; the commands at that tick
+  and after come back through the catchup, as before.
+- **A corrective reset no longer runs an unresolved reliable command a second time.** After the host's
+  corrective reset, every peer stored the next retry of a command that had run before the reset, so it ran
+  twice on every peer. The kept sequence numbers now drop it.
+
+### Tests
+
+- **Each change is under test.** Forty new dotnet tests, thirty of which fail on 0.16.3. A guest's command one
+  tick past the window is neither stored nor relayed, 20,000 past it leave the host and the other guest with
+  no more ticks than before, a dropped command keeps its sender connected and is counted and logged once, and
+  65 reliable commands for one tick disconnect the sender with 64 kept on the host and the other guest. Three
+  reliable commands a frame while a guest's delay falls from 25 to 0, or after a command issued 30 ticks
+  ahead, keep the guest connected with no tick past the cap; 1,000 copies of one reliable command are stored
+  and relayed once; a retry carries the first sequence number even when the pooled instance held a later one,
+  and the next reliable command is stored on every peer; and a duplicate is not relayed to a late joiner. A
+  guest disconnected for 1,000 reliable commands for one tick or 100 commands in another player's name is
+  logged and disconnected once, its later commands are not read until the disconnect arrives, its id is
+  guarded again after it, and a command within the late-join delay is kept while one past the window is
+  dropped; the drop counters the tests read are there. A late joiner does not store the host's retry, a guest
+  that resynced does not store its own retry, a guest whose buffer a resync empties still keeps each tick
+  under the cap, and a guest's retry reaches the host and is dropped there as a duplicate while the host's
+  first send still reaches the guests. A guest's `SyncComplete` in the lobby, `RecommendedExtraDelayUpdate`
+  and `SyncRequest` change nothing on the host, a hash naming another player raises no desync and one naming
+  the host leaves the sync anchor where it was, 20,000 hashes past the window leave the host's hash table as
+  it was, resync-failure reports naming another player or from a peer that is not a player are dropped, a
+  spectator's 100 full-state requests are answered once, and these drops are counted and logged once per
+  guest. The rest pin what must not change: a command at the edge of the window is stored and relayed, honest
+  guests at the largest recommended delays lose nothing, a forged header with a far-future tick still
+  disconnects, 64 reliable commands for one tick are all kept, a reliable command the catchup brings back
+  after a full state is kept, every peer's state hash agrees after commands move to the next tick, one
+  reliable command a frame keeps its tick, a retry of a command that is not reliable is unchanged, a guest's
+  ping, full-state request, own hash and own resync-failure report are handled as before, and a guest still
+  applies the host's delay push.
+
 ## [0.16.3] - 2026-12-01
 
 ### Fixed — the Godot determinism check can be compared with the console baseline again

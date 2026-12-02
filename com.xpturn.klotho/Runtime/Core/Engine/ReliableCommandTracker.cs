@@ -77,10 +77,10 @@ namespace xpTURN.Klotho.Core
             if (cmd is IReliableCommand reliable)
             {
                 reliable.SequenceNumber = NextSequence(playerId);
+                handle.AssignedSeq = reliable.SequenceNumber;
                 if (_engine.SubmitReliable(cmd))
                 {
                     handle.ReliableChannel = true;
-                    handle.AssignedSeq = reliable.SequenceNumber;
                     _handles[playerId] = handle;
                     _logger?.KInformation($"[KlothoEngine][Reliable] Submit: playerId={playerId}, cmdType={cmd.GetType().Name}, seq={reliable.SequenceNumber}");
                     return handle;
@@ -144,6 +144,10 @@ namespace xpTURN.Klotho.Core
                 }
 
                 var cmd = handle.Factory();
+                // A retry is the same command: it carries the first sequence number, which receivers that hold
+                // the original drop. A pooled instance would otherwise carry a sequence number left on it.
+                if (cmd is IReliableCommand retried)
+                    retried.SequenceNumber = handle.AssignedSeq;
                 _engine.InputCommand(cmd, extraDelay: handle.CurrentExtraDelay);
                 handle.LastAttemptTick = currentTick;
                 handle.OutstandingTargetTick = currentTick + inputDelay + handle.CurrentExtraDelay;
@@ -258,8 +262,9 @@ namespace xpTURN.Klotho.Core
         // ack) or wire dedup-ack. Legacy slot handles (ReliableChannel == false) keep the retry loop.
         internal bool ReliableChannel = false;
 
-        // The per-player sequence number assigned at issue. Reused on resync re-submit so the authority
-        // dedups (playerId, sequence) against a still-live original. -1 until a reliable-channel submit.
+        // The per-player sequence number assigned at issue. Reused on a slot-path retry and on resync re-submit
+        // so receivers dedup (playerId, sequence) against a still-live original. -1 for a command that is not
+        // IReliableCommand.
         internal int AssignedSeq = -1;
 
         public bool WouldCollideAt(int pollTick)

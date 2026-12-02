@@ -257,6 +257,52 @@ namespace xpTURN.Klotho.Input
             UpdateBounds(tick);
         }
 
+        // True when AddSystemCommand would drop a reliable command with this sequence number as a duplicate.
+        internal bool IsReliableDuplicate(int playerId, int sequenceNumber)
+            => _reliableSeqHighWater.TryGetValue(playerId, out int hw) && sequenceNumber <= hw;
+
+        // Each player's high-water among the reliable commands before `tick`: one below the lowest sequence
+        // number held at `tick` or later, which a full state applied at `tick` gets back through the catchup;
+        // the current high-water when none is held.
+        internal void SnapshotReliableHighWaterBefore(int tick, Dictionary<int, int> into)
+        {
+            into.Clear();
+            foreach (var kv in _reliableSeqHighWater)
+                into[kv.Key] = kv.Value;
+            foreach (var kv in _systemCommands)
+            {
+                if (kv.Key < tick)
+                    continue;
+                var list = kv.Value;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i] is IReliableCommand rel && into.TryGetValue(list[i].PlayerId, out int hw)
+                        && rel.SequenceNumber - 1 < hw)
+                        into[list[i].PlayerId] = rel.SequenceNumber - 1;
+                }
+            }
+        }
+
+        internal void RestoreReliableHighWater(Dictionary<int, int> from)
+        {
+            foreach (var kv in from)
+            {
+                if (kv.Value >= 0)
+                    _reliableSeqHighWater[kv.Key] = kv.Value;
+            }
+        }
+
+        internal int CountSystemCommands(int tick, int playerId)
+        {
+            if (!_systemCommands.TryGetValue(tick, out var list))
+                return 0;
+            int count = 0;
+            for (int i = 0; i < list.Count; i++)
+                if (list[i].PlayerId == playerId)
+                    count++;
+            return count;
+        }
+
         private void UpdateBounds(int tick)
         {
             if (tick < _oldestTick)
