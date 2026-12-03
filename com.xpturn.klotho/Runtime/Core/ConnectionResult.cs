@@ -29,6 +29,12 @@ namespace xpTURN.Klotho.Core
         public long SessionMagic { get; set; }
 
         /// <summary>
+        /// This player's reconnect token. The SyncCompleteMessage / LateJoinAccept value (Normal / LateJoin) or the
+        /// credentials' value (Reconnect) is forwarded as-is; a reconnect request must carry it.
+        /// </summary>
+        public long ReconnectToken { get; set; }
+
+        /// <summary>
         /// Clock synchronization — SharedClock epoch.
         /// </summary>
         public long SharedEpoch { get; set; }

@@ -304,8 +304,8 @@ namespace xpTURN.Klotho.Core
             // they ran with _timeSyncEnabled false forever and never self-throttled, an
             // asymmetry vs start-join guests. Enable it
             // here, the P2P-only merge point of both seed paths. Ordering: after the state is
-            // seeded (EnableTimeSync clears _remoteTicks; _activePlayerIds was restored by
-            // ApplyFullState above, so the throttle has live inputs once catchup feeds them).
+            // seeded (EnableTimeSync clears _remoteTicks; _activePlayerIds was seeded by Initialize
+            // from the live player list, so the throttle has live inputs once catchup feeds them).
             EnableTimeSync();
 
             _logger?.KInformation($"[KlothoEngine][P2P] Late Join FullState received, starting catchup: tick={tick}");

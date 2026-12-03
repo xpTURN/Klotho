@@ -1,5 +1,146 @@
 # Changelog
 
+## [0.17.0] - 2026-12-04
+
+### Security — a reconnect is taken only from the player it names
+
+- **What was wrong.**
+  - A server-driven server and a peer-to-peer host took a reconnect request on the room's session magic, a
+    disconnected player's id and the reconnect window, and on the device id only when the join had bound one.
+    Every player in the room has the magic, and so does a peer that only reached the handshake: it is sent in
+    `SyncRequest`, before the join's identity is validated. Such a peer could reconnect as a disconnected player
+    and take its place, and the real player was refused as an invalid player when it came back. The identity
+    validator does not run on a reconnect, so a lobby ticket did not cover this. Reported by @Muteless in #21.
+  - A peer-to-peer host took such a request for a guest the quorum-miss watchdog had presumed dropped, whose
+    connection was still alive, and disconnected the real guest.
+  - The answer told who was disconnected: a request for a connected player was refused as an invalid player, one
+    for a disconnected player was taken or refused for its device, and one past the window was refused as timed
+    out.
+  - A request naming player 0 with the right magic was matched to an empty slot of the disconnected-player
+    pool. It was refused as timed out and took one off the disconnected count, so a player who was disconnected
+    then stayed in the room, disconnected, after its reconnect window ran out.
+- **What changed.**
+  - The authority gives each player a random 64-bit reconnect token when it joins — in `SyncComplete` or
+    `LateJoinAccept` — and sends it only to that player's connection; no roster, notification or relay carries
+    it. A reconnect request carries it in `ReconnectRequestMessage.ReconnectToken`.
+  - The authority checks the token right after the magic. A request without the named player's token is
+    refused as `InvalidPlayer` whatever state that player is in, and changes nothing. It is logged once, as a
+    warning without the token.
+  - The token stays the same for the rest of the match, across reconnects: a player whose reconnect accept was
+    lost on the way comes back with the same token. A player id given again before the match gets a new token.
+  - `PersistedReconnectCredentials.ReconnectToken` and `ConnectionResult.ReconnectToken` are new. The client
+    services save the token with the other credentials, and `KlothoConnection.Reconnect` presents it.
+- **Compatibility.**
+  - **Wire format change — the server and every client must run the same build.** `SyncComplete`,
+    `LateJoinAccept` and `ReconnectRequest` carry the token at the end; `ReconnectAccept` does not change.
+    With the server updated first, a client of an earlier build still joins and plays, but its reconnect
+    requests are not read and it is disconnected; the game sees `TimedOut` after `ReconnectTimeoutMs`. A client
+    updated first cannot join a server of an earlier build.
+  - Credentials saved by an earlier build carry no token, so a cold-start reconnect with them is refused as
+    `InvalidPlayer`.
+  - The built-in `PlayerPrefsReconnectCredentialsStore` and `GodotReconnectCredentialsStore` save the whole
+    object. A store of your own that copies the fields one by one must copy `ReconnectToken` too.
+
+### Fixed
+
+- **A peer-to-peer guest that a full state carries past a join waits for the joiner.** A corrective reset or a
+  resync puts a guest at the host's state and tick. A guest that was still behind the tick a late joiner's
+  `PlayerJoinCommand` runs at never ran it, so its roster — the players whose inputs it waits for and predicts —
+  stayed without the joiner, with no error. It verified ticks without the joiner's inputs and predicted none for
+  it, so a joiner input that reached it after it had run that tick caused no rollback there while every other peer
+  rolled back. In our test, with the joiner sending inputs that differ and its link eight frames or more slow, the
+  host and that guest desynced dozens of times and the guest kept requesting resyncs.
+  - A peer-to-peer peer that applies a corrective reset or a resync now rebuilds its roster from the state it
+    restored: the players that have a participant slot (`SessionParticipantComponent`) in it and that the session
+    still lists. A late joiner stays in its own roster from its full state's tick on, as before.
+  - This covers `EcsSimulation`. A simulation of your own that implements `ISimulation` directly keeps its roster
+    through a full state, as before. The participant slots are the engine's: a game that removes one takes that
+    player out of the roster of every peer that applies a full state.
+  - The wire format does not change; the change is on the peer that applies the full state, so a guest needs this
+    build.
+- **A peer-to-peer guest that reconnects within a session comes back with the session's roster.** A disconnected
+  guest runs no tick. When it reconnected it took the host's player list and full state and kept the roster it had
+  when the link dropped. A late joiner that joined in between was missing from it, as above. A player that left
+  for good in between — its reconnect timeout ran out — stayed in it: its inputs never came, and the reconnected
+  guest's verified tick stopped with no desync, resync request or error. In our test it stood at tick 32 while the
+  host verified tick 333.
+  - The full state a reconnected guest applies now rebuilds its roster the same way: the joiner is in it, the
+    player that left is not, and the guest keeps verifying.
+- **A sync hash from before a peer-to-peer corrective reset is no longer counted as a desync.** Peers send their
+  state hash at every sync-check tick, unreliably. A corrective reset drops the hashes a peer holds for the reset
+  tick and later, but a hash a guest computed before the reset could still reach the host after it: for a check
+  tick at or after the reset tick, when the guest ran ahead of the host, or for an earlier one, where the
+  divergence that led to the reset showed. The host compared it with its own hash and counted a desync the reset
+  had already repaired: an error in the log and a rollback or, when the check tick was at or before the reset
+  tick, its desync-recovery target back at tick 0 — a real desync before the next matching check then skipped the
+  rollback rung.
+  - A peer that applies a corrective reset now ignores the remote hashes of the ticks a hash from before the reset
+    can be for: on the host, up to the tick before the reset tick or the last tick it had sent its own input for,
+    whichever is later; on a guest, up to the tick before the reset tick. Hashes of later ticks are compared as
+    before, and the first check tick after the window raises the desync-recovery target.
+  - A divergence that begins right after the reset is still reported. When a check tick falls inside the host's
+    window, the guest reports it at that tick and the host at the next check tick.
+  - The wire format does not change. Our tests reproduce the host's side; a guest ignores a host hash from before
+    the reset by the same rule.
+- **The first input a guest sends after a corrective reset moved it back is the same on every peer.** A corrective
+  reset puts a guest that ran ahead of the host back at the host's tick, while the last tick it sent an input for
+  stays where it was. Its next input was placed at that last tick, which already held one. Over an empty input it
+  was run by rollback, and a peer that had verified the tick first did not always follow: in our test, with the
+  guest's link eight frames or more slow, every peer reported a false desync when that tick was a sync-check tick,
+  and a spectator kept the empty input when it was the second tick of a two-tick batch. Over a pressed input it
+  was dropped on every peer.
+  - That first input now goes to the tick after the last one the guest sent an input for, a tick no peer holds an
+    input of that guest for yet. A guest the reset did not move back, and the host, are not affected.
+  - The inputs a guest sends before it is past that tick again still go to one tick, as before — now the tick
+    after — and the first of them is the one that runs. A guest that sends an input every tick through that
+    stretch can get one fewer of them run.
+  - The wire format does not change; the change is on the guest's side.
+
+### Tests
+
+- **Reconnect tokens.** Thirty-four new dotnet tests; eleven are written against the API of 0.16.6, and nine of
+  them fail on it. On the server-driven server, a request without the named player's token — from a new connection
+  with the magic, or with another player's token — is refused as an invalid player for a player who is
+  disconnected, past the window, bound to a device, connected or not in the room, and leaves the slot as it was,
+  the timeout still removing a player past the window; one naming player 0, with or without a disconnected player,
+  is refused and counts nothing. The token a player who left before the match was given does not reconnect the next
+  player given its id. A player reconnects with the token it was given at join after an honest reconnect, after a
+  lost accept within the session and after a lost full state on a cold start, and its saved credentials keep it; a
+  player that joins through `KlothoConnection` gets its token and the service built from the result holds it; a
+  late joiner gets its token directly and through `KlothoConnection` and reconnects with it; credentials without a
+  token are refused, and the service built from a cold-start result saves the same token. No other player or
+  spectator ever receives a player's token, a refused request is logged once and no log line carries a token, a
+  reconnect request or `SyncComplete` of the previous layout is not read, and the three messages round-trip the
+  token while `ReconnectAccept` keeps its size. On the peer-to-peer host the same request is refused for a
+  disconnected guest, for a guest presumed dropped whose connection stays up, and for player 0; a guest's
+  in-session reconnect carries its token and keeps it, a guest whose accepted connection dropped unread comes back
+  with the same token, a late joiner through `KlothoConnection` reconnects with its token, no guest receives
+  another's token, and the token of a guest who left before the match does not reconnect the next guest given its
+  id. The existing hand-built reconnect requests, the `SyncComplete` golden bytes and the harness's cold reconnect
+  carry the token, and the Brawler test that a reconnect does not run the identity validator now checks it on an
+  accepted reconnect.
+
+- **Peer-to-peer roster after a full state, and sync hashes and the first input after a corrective reset.** Thirty
+  new dotnet tests; of the twenty-three that drive a session, seventeen fail with the engine and network service
+  of 0.16.6. A guest that a corrective reset or a resync carried past a join has the joiner in its roster, also
+  after a rollback to the reset tick, and does not desync on the joiner's late inputs, with every peer hashing the
+  commands it runs. A reset at or before a join tick the guests had already run takes the joiner out of their
+  rosters until the join runs again, and leaves a late joiner in its own. A guest that reconnects within a session
+  across a join has the joiner in its roster; across another player's leave it has the leaver out and keeps
+  verifying. A reset after a leave keeps the leaver out of every roster, and a state that tracks no participants
+  leaves the roster as it is. A guest's hash from before the reset is no desync on the host, for a check tick at,
+  after or before the reset tick; a divergence that starts after the reset is reported by the guest at the first
+  check tick and by the host at the next; the first check tick after the reset is compared and raises the
+  desync-recovery target; and a service that has left the room keeps a hash for those ticks again. The first input
+  after a reset that moved a guest back goes to the tick after its last sent one — with a sync-check tick as that
+  last tick, where no peer desyncs; with a batch end, where the spectator runs it too; and with a pressed input
+  already there, where both run and the inputs after them return to their own ticks — and after a reset that moved
+  nobody back it goes to its own tick. An empty input the game sends first stays at the last sent tick and leaves
+  the tick after to the first pressed one. Seven tests cover `EcsSimulation`: its participants are none before a
+  join, one per slot in slot order, a player that left included, and the same after a full-state round trip; and
+  an engine without a network service keeps its roster through a corrective reset or a resync full state that
+  holds participants.
+
 ## [0.16.6] - 2026-12-03
 
 ### Fixed

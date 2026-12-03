@@ -213,6 +213,7 @@ namespace xpTURN.Klotho.Core
                 var req = new ReconnectRequestMessage
                 {
                     SessionMagic = _reconnectCreds.SessionMagic,
+                    ReconnectToken = _reconnectCreds.ReconnectToken,
                     PlayerId = _reconnectCreds.LocalPlayerId,
                     DeviceId = _reconnectCreds.DeviceId ?? string.Empty,
                 };
@@ -342,6 +343,7 @@ namespace xpTURN.Klotho.Core
                 Transport = _transport,
                 LocalPlayerId = msg.PlayerId,
                 SessionMagic = msg.Magic,
+                ReconnectToken = msg.ReconnectToken,
                 SharedEpoch = msg.SharedEpoch,
                 ClockOffset = msg.ClockOffset,
                 RecommendedExtraDelay = msg.RecommendedExtraDelay,
@@ -433,6 +435,7 @@ namespace xpTURN.Klotho.Core
                 Transport = _transport,
                 LocalPlayerId = _pendingLateJoin.PlayerId,
                 SessionMagic = _pendingLateJoin.Magic,
+                ReconnectToken = _pendingLateJoin.ReconnectToken,
                 SharedEpoch = _pendingLateJoin.SharedEpoch,
                 ClockOffset = _pendingLateJoin.ClockOffset,
                 SimulationConfig = _pendingSimConfig.ToSimulationConfig(),
@@ -452,6 +455,7 @@ namespace xpTURN.Klotho.Core
                 Transport = _transport,
                 LocalPlayerId = _pendingReconnect.PlayerId,
                 SessionMagic = _reconnectCreds.SessionMagic,
+                ReconnectToken = _reconnectCreds.ReconnectToken,
                 SharedEpoch = _pendingReconnect.SharedEpoch,
                 ClockOffset = _pendingReconnect.ClockOffset,
                 SimulationConfig = _pendingSimConfig.ToSimulationConfig(),

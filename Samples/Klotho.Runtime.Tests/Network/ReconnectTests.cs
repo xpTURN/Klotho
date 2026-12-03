@@ -108,6 +108,21 @@ namespace xpTURN.Klotho.Network.Tests
             _clientTransport.Send(0, serializer.Serialize(msg), DeliveryMethod.Reliable);
         }
 
+        private long GetReconnectToken(int playerId)
+        {
+            var field = typeof(KlothoNetworkService).GetField("_reconnectTokens",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var tokens = (Dictionary<int, long>)field.GetValue(_hostService);
+            return tokens.TryGetValue(playerId, out long token) ? token : 0;
+        }
+
+        private long GetClientReconnectToken()
+        {
+            var field = typeof(KlothoNetworkService).GetField("_reconnectToken",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            return (long)field.GetValue(_clientService);
+        }
+
         private long GetSessionMagic()
         {
             var field = typeof(KlothoNetworkService).GetField("_sessionMagic",
@@ -237,7 +252,8 @@ namespace xpTURN.Klotho.Network.Tests
             var reconnectReq = new ReconnectRequestMessage
             {
                 SessionMagic = GetSessionMagic(),
-                PlayerId = 1
+                PlayerId = 1,
+                ReconnectToken = GetReconnectToken(1)
             };
             newClientTransport.Send(0, serializer.Serialize(reconnectReq), DeliveryMethod.ReliableOrdered);
             _hostService.Update();
@@ -267,7 +283,8 @@ namespace xpTURN.Klotho.Network.Tests
             var reconnectReq = new ReconnectRequestMessage
             {
                 SessionMagic = GetSessionMagic(),
-                PlayerId = 1
+                PlayerId = 1,
+                ReconnectToken = GetReconnectToken(1)
             };
             newClientTransport.Send(0, serializer.Serialize(reconnectReq), DeliveryMethod.ReliableOrdered);
             _hostService.Update();
@@ -314,6 +331,40 @@ namespace xpTURN.Klotho.Network.Tests
                 "armed client's first message must be ReconnectRequest");
             Assert.IsFalse(hostReceived.Exists(m => m is PlayerJoinMessage),
                 "armed client must never send PlayerJoin");
+        }
+
+        [Test]
+        public void Reconnect_ArmedClient_CarriesItsToken_AndKeepsIt()
+        {
+            var store = new xpTURN.Klotho.Tests.Network.InMemoryReconnectCredentialsStore();
+            _clientService.SetReconnectCredentialsStore(store, "1.0");
+            StartPlaying();
+            long token = GetReconnectToken(1);
+            Assert.AreNotEqual(0L, token, "precondition: the host gave the guest a token");
+            Assert.AreEqual(token, GetClientReconnectToken(), "precondition: the guest holds the token the host gave it");
+            Assert.IsNotNull(store.Load(), "precondition: the guest saved its credentials");
+            Assert.AreEqual(token, store.Load().ReconnectToken, "the saved credentials carry the guest's token");
+
+            _clientTransport.Disconnect();
+            _hostService.Update();
+            Assert.AreEqual(1, GetDisconnectedPlayerCount());
+
+            ReconnectRequestMessage request = null;
+            Action<int, byte[], int> capture = (peerId, data, len) =>
+            {
+                if (new MessageSerializer().Deserialize(data, len) is ReconnectRequestMessage r)
+                    request = r;
+            };
+            _hostTransport.OnDataReceived += capture;
+            PumpMessages();
+            _hostTransport.OnDataReceived -= capture;
+
+            Assert.IsNotNull(request, "the guest sent a reconnect request");
+            Assert.AreEqual(token, request.ReconnectToken, "the request carries the guest's token");
+            Assert.AreEqual(0, GetDisconnectedPlayerCount(), "the host takes the guest's reconnect");
+            Assert.AreEqual(PlayerConnectionState.Connected, FindPlayerById(_hostService.Players, 1).ConnectionState);
+            Assert.AreEqual(token, GetClientReconnectToken(), "the guest still holds its token");
+            Assert.AreEqual(token, store.Load().ReconnectToken, "the saved credentials still carry the guest's token");
         }
 
         /// <summary>
@@ -363,6 +414,7 @@ namespace xpTURN.Klotho.Network.Tests
             {
                 SessionMagic = GetSessionMagic(),
                 PlayerId = 1,
+                ReconnectToken = GetReconnectToken(1),
                 DeviceId = "dev-A"
             };
             newClientTransport.Send(0, serializer.Serialize(reconnectReq), DeliveryMethod.ReliableOrdered);
@@ -393,6 +445,7 @@ namespace xpTURN.Klotho.Network.Tests
             {
                 SessionMagic = GetSessionMagic(),
                 PlayerId = 1,
+                ReconnectToken = GetReconnectToken(1),
                 DeviceId = "dev-B" // wrong device
             };
             newClientTransport.Send(0, serializer.Serialize(reconnectReq), DeliveryMethod.ReliableOrdered);
@@ -462,7 +515,8 @@ namespace xpTURN.Klotho.Network.Tests
             var reconnectReq = new ReconnectRequestMessage
             {
                 SessionMagic = GetSessionMagic(),
-                PlayerId = 1
+                PlayerId = 1,
+                ReconnectToken = GetReconnectToken(1)
             };
             newClientTransport.Send(0, serializer.Serialize(reconnectReq), DeliveryMethod.ReliableOrdered);
             _hostService.Update();
@@ -498,7 +552,8 @@ namespace xpTURN.Klotho.Network.Tests
             var reconnectReq = new ReconnectRequestMessage
             {
                 SessionMagic = 99999, // Invalid Magic
-                PlayerId = 1
+                PlayerId = 1,
+                ReconnectToken = GetReconnectToken(1)
             };
             newClientTransport.Send(0, serializer.Serialize(reconnectReq), DeliveryMethod.ReliableOrdered);
             _hostService.Update();
@@ -525,12 +580,56 @@ namespace xpTURN.Klotho.Network.Tests
             var reconnectReq = new ReconnectRequestMessage
             {
                 SessionMagic = GetSessionMagic(),
-                PlayerId = 99 // Non-existent PlayerId
+                PlayerId = 99, // Non-existent PlayerId
+                ReconnectToken = GetReconnectToken(99)
             };
             newClientTransport.Send(0, serializer.Serialize(reconnectReq), DeliveryMethod.ReliableOrdered);
             _hostService.Update();
 
             Assert.IsNull(reconnectedPlayer, "Wrong PlayerId should be rejected");
+        }
+
+        // An empty slot of the disconnected-player pool has player id 0, the host's own id.
+        [Test]
+        public void Reconnect_PlayerZero_RejectedAsInvalidPlayer_AndTheGuestStillTimesOut()
+        {
+            StartPlaying();
+
+            _clientTransport.Disconnect();
+            _hostService.Update();
+            Assert.AreEqual(1, GetDisconnectedPlayerCount());
+
+            var newClientTransport = new TestTransport();
+            newClientTransport.Connect("localhost", 7777);
+            var reconnectReq = new ReconnectRequestMessage
+            {
+                SessionMagic = GetSessionMagic(),
+                PlayerId = 0
+            };
+            newClientTransport.Send(0, new MessageSerializer().Serialize(reconnectReq), DeliveryMethod.ReliableOrdered);
+            _hostService.Update();
+
+            byte? rejectReason = null;
+            newClientTransport.OnDataReceived += (peer, data, length) =>
+            {
+                if (new MessageSerializer().Deserialize(data, length) is ReconnectRejectMessage reject)
+                    rejectReason = reject.Reason;
+            };
+            newClientTransport.PollEvents();
+
+            Assert.AreEqual((byte)ReconnectRejectReason.InvalidPlayer, rejectReason, "player 0 is refused as an invalid player");
+            Assert.AreEqual(1, GetDisconnectedPlayerCount(), "the guest's slot is still counted");
+
+            var poolField = typeof(KlothoNetworkService).GetField("_disconnectedPlayerInfoPool",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            foreach (DisconnectedPlayerInfo info in (Array)poolField.GetValue(_hostService))
+                if (info.IsActive && info.PlayerId == 1)
+                    info.DisconnectTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 61000;
+
+            _hostService.Update();
+
+            Assert.IsNull(FindPlayerById(_hostService.Players, 1), "the host's timeout check removes the guest");
+            Assert.AreEqual(0, GetDisconnectedPlayerCount());
         }
 
         #endregion
@@ -593,7 +692,8 @@ namespace xpTURN.Klotho.Network.Tests
             var reconnectReq = new ReconnectRequestMessage
             {
                 SessionMagic = GetSessionMagic(),
-                PlayerId = 1
+                PlayerId = 1,
+                ReconnectToken = GetReconnectToken(1)
             };
             newClientTransport.Send(0, serializer.Serialize(reconnectReq), DeliveryMethod.ReliableOrdered);
             _hostService.Update();
@@ -646,7 +746,8 @@ namespace xpTURN.Klotho.Network.Tests
             var reconnectReq = new ReconnectRequestMessage
             {
                 SessionMagic = GetSessionMagic(),
-                PlayerId = 1
+                PlayerId = 1,
+                ReconnectToken = GetReconnectToken(1)
             };
             newClientTransport.Send(0, serializer.Serialize(reconnectReq), DeliveryMethod.ReliableOrdered);
             _hostService.Update();
@@ -755,7 +856,8 @@ namespace xpTURN.Klotho.Network.Tests
             var original = new ReconnectRequestMessage
             {
                 SessionMagic = 12345,
-                PlayerId = 7
+                PlayerId = 7,
+                ReconnectToken = 0x0102030405060708L
             };
 
             var buf = new byte[original.GetSerializedSize()];
@@ -767,6 +869,58 @@ namespace xpTURN.Klotho.Network.Tests
 
             Assert.AreEqual(original.SessionMagic, deserialized.SessionMagic);
             Assert.AreEqual(original.PlayerId, deserialized.PlayerId);
+            Assert.AreEqual(0x0102030405060708L, deserialized.ReconnectToken);
+        }
+
+        [Test]
+        public void SyncCompleteMessage_ReconnectToken_SerializeRoundtrip()
+        {
+            var original = new SyncCompleteMessage
+            {
+                Magic = 12345,
+                PlayerId = 2,
+                ReconnectToken = 0x0102030405060708L
+            };
+
+            var buf = new byte[original.GetSerializedSize()];
+            var writer = new SpanWriter(buf);
+            original.Serialize(ref writer);
+            var deserialized = new SyncCompleteMessage();
+            var reader = new SpanReader(new ReadOnlySpan<byte>(buf, 0, writer.Position));
+            deserialized.Deserialize(ref reader);
+
+            Assert.AreEqual(original.Magic, deserialized.Magic);
+            Assert.AreEqual(original.PlayerId, deserialized.PlayerId);
+            Assert.AreEqual(0x0102030405060708L, deserialized.ReconnectToken);
+        }
+
+        [Test]
+        public void LateJoinAcceptMessage_ReconnectToken_SerializeRoundtrip()
+        {
+            var original = new LateJoinAcceptMessage
+            {
+                PlayerId = 3,
+                Magic = 12345,
+                ReconnectToken = 0x0102030405060708L
+            };
+
+            var buf = new byte[original.GetSerializedSize()];
+            var writer = new SpanWriter(buf);
+            original.Serialize(ref writer);
+            var deserialized = new LateJoinAcceptMessage();
+            var reader = new SpanReader(new ReadOnlySpan<byte>(buf, 0, writer.Position));
+            deserialized.Deserialize(ref reader);
+
+            Assert.AreEqual(original.PlayerId, deserialized.PlayerId);
+            Assert.AreEqual(original.Magic, deserialized.Magic);
+            Assert.AreEqual(0x0102030405060708L, deserialized.ReconnectToken);
+        }
+
+        // The reconnect accept carries no token: a player keeps the token it was given at join.
+        [Test]
+        public void ReconnectAcceptMessage_SerializedSize_Unchanged()
+        {
+            Assert.AreEqual(110, new MessageSerializer().Serialize(new ReconnectAcceptMessage()).Length);
         }
 
         [Test]

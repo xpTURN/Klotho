@@ -109,6 +109,13 @@ namespace xpTURN.Klotho.Network
 
         // Session
         private long _sessionMagic;
+        private readonly Dictionary<int, long> _reconnectTokens = new Dictionary<int, long>();
+        private long IssueReconnectToken(int playerId)
+        {
+            long token = SessionMagicFactory.Generate();
+            _reconnectTokens[playerId] = token;
+            return token;
+        }
         private SharedTimeClock _sharedClock;
         private SessionPhase _phase;
         private int _localTick;
@@ -557,6 +564,7 @@ namespace xpTURN.Klotho.Network
             _maxPlayersPerRoom = maxPlayers;
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             _sessionMagic = SessionMagicFactory.Generate();
+            _reconnectTokens.Clear();
             _sharedClock = new SharedTimeClock(now, 0);
 
             // Explicit reset (the Phase setter also handles Lobby — kept as defensive redundancy).
@@ -611,6 +619,7 @@ namespace xpTURN.Klotho.Network
             _forgedReadyWarnedPeers.Clear();
             _inputCollector.Reset();
             _sessionMagic = 0;
+            _reconnectTokens.Clear();
             _gameStartTime = 0;
             _disconnectedPlayerCount = 0;
 
@@ -2260,6 +2269,7 @@ namespace xpTURN.Klotho.Network
                 SharedEpoch = _sharedClock.SharedEpoch,
                 ClockOffset = avgOffset,
                 RecommendedExtraDelay = seedExtraDelay,
+                ReconnectToken = IssueReconnectToken(newPlayerId),
             };
             // Attach the pre-game roster snapshot (including the just-added newPlayer) so the joining
             // client builds its full player list immediately. KlothoConnection forwards these into

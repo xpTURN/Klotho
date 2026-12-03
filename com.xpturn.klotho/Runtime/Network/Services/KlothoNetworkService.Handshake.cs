@@ -151,6 +151,7 @@ namespace xpTURN.Klotho.Network
             }
 
             LocalPlayerId = msg.PlayerId;
+            _reconnectToken = msg.ReconnectToken;
             _sharedClock = new SharedTimeClock(msg.SharedEpoch, msg.ClockOffset);
             _lateJoinState = LateJoinState.None;
             Phase = SessionPhase.Synchronized;
@@ -236,6 +237,7 @@ namespace xpTURN.Klotho.Network
                 SharedEpoch = _sharedClock.SharedEpoch,
                 ClockOffset = avgOffset,
                 RecommendedExtraDelay = 0,
+                ReconnectToken = IssueReconnectToken(newPlayerId),
             };
             // Attach the pre-game roster snapshot (including the just-added newPlayer) so the joining
             // guest builds its full player list immediately. KlothoConnection forwards these into

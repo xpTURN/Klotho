@@ -603,6 +603,7 @@ namespace xpTURN.Klotho.Network
         private void SendReconnectRequest()
         {
             _reconnectRequestCache.SessionMagic = _sessionMagic;
+            _reconnectRequestCache.ReconnectToken = _reconnectToken;
             _reconnectRequestCache.PlayerId = LocalPlayerId;
             _reconnectRequestCache.DeviceId = GetDeviceId();
             _logger?.KInformation($"[KlothoNetworkService] Sending ReconnectRequestMessage (playerId={_reconnectRequestCache.PlayerId}, deviceId='{_reconnectRequestCache.DeviceId}')");
@@ -802,6 +803,15 @@ namespace xpTURN.Klotho.Network
             if (msg.SessionMagic != _sessionMagic)
             {
                 SendReconnectReject(peerId, 1); // Invalid magic
+                return;
+            }
+
+            // 1.5. Validate the player's reconnect token, before any player state: a request without it gets the
+            // same answer whatever the named slot's state, and changes nothing.
+            if (!_reconnectTokens.TryGetValue(msg.PlayerId, out long expectedToken) || msg.ReconnectToken != expectedToken)
+            {
+                _logger?.KWarning($"[KlothoNetworkService] Reconnect rejected: token mismatch (peerId={peerId}, playerId={msg.PlayerId})");
+                SendReconnectReject(peerId, 2); // Invalid player
                 return;
             }
 

@@ -52,5 +52,10 @@ namespace xpTURN.Klotho.Network
         public byte[] RosterEntitlementData;
         [KlothoOrder]
         public List<int> RosterEntitlementLengths = new List<int>();
+
+        // The joining player's reconnect token, which its reconnect requests must carry. Sent only to that
+        // player's connection, never in the roster. Trailing.
+        [KlothoOrder]
+        public long ReconnectToken;
     }
 }

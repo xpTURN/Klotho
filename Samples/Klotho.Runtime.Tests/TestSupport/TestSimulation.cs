@@ -6,7 +6,7 @@ using xpTURN.Klotho.Input;
 
 namespace xpTURN.Klotho.Helper.Tests
 {
-    internal class TestSimulation : ISimulation
+    internal class TestSimulation : ISimulation, IParticipantSource
     {
         private int _playerCount;
         public int CurrentTick { get; private set; }
@@ -45,6 +45,39 @@ namespace xpTURN.Klotho.Helper.Tests
             = new Dictionary<int, (bool, int)>();
         private readonly TestMatchEndPayload _matchEndPayload = new TestMatchEndPayload();
 
+        /// <summary>
+        /// When true, the state holds the players that have taken part, as EcsSimulation's participant slots do: the
+        /// ones seeded at the start plus every join that has run. They ride in the full state, roll back per tick and
+        /// stay when a player leaves. When false (default), the state and its size are as before.
+        /// </summary>
+        public bool TrackParticipants { get; set; }
+
+        private readonly List<int> _participants = new List<int>();
+        private readonly Dictionary<int, int[]> _participantSnapshots = new Dictionary<int, int[]>();
+
+        public IReadOnlyList<int> Participants => _participants;
+
+        /// <summary>The players at the start. The engine seeds these slots itself only for EcsSimulation.</summary>
+        public void SeedParticipants(IEnumerable<int> playerIds)
+        {
+            _participants.Clear();
+            _participants.AddRange(playerIds);
+        }
+
+        bool IParticipantSource.TryCollectParticipantIds(List<int> into)
+        {
+            if (!TrackParticipants)
+                return false;
+            into.AddRange(_participants);
+            return true;
+        }
+
+        /// <summary>
+        /// Makes this simulation's state differ from its peers', as a real divergence does: the hash moves, stays
+        /// moved over the following ticks, and a full state from a peer puts it right. Needs UseDeterministicHash.
+        /// </summary>
+        public void DivergeState() => _deterministicState ^= 0x5A5A5A5AL;
+
         public bool IsMatchEndedState => MatchEnded;
 
         public IMatchEndEvent GetActiveMatchEnd()
@@ -75,6 +108,8 @@ namespace xpTURN.Klotho.Helper.Tests
             if (UseDeterministicHash)
                 _stateSnapshots[CurrentTick] = _deterministicState;
             _matchEndSnapshots[CurrentTick] = (MatchEnded, MatchWinnerId);
+            if (TrackParticipants)
+                _participantSnapshots[CurrentTick] = _participants.ToArray();
 
             CurrentTick++;
             TickCallCount++;
@@ -94,6 +129,8 @@ namespace xpTURN.Klotho.Helper.Tests
                 if (commands[i] is PlayerJoinCommand joinCmd)
                 {
                     _playerCount++;
+                    if (TrackParticipants && !_participants.Contains(joinCmd.JoinedPlayerId))
+                        _participants.Add(joinCmd.JoinedPlayerId);
                     OnPlayerJoined(joinCmd.JoinedPlayerId, CurrentTick);
                 }
             }
@@ -132,6 +169,11 @@ namespace xpTURN.Klotho.Helper.Tests
                 (MatchEnded, MatchWinnerId) = me;
             else
                 (MatchEnded, MatchWinnerId) = (false, -1);
+            if (TrackParticipants && _participantSnapshots.TryGetValue(targetTick, out var participants))
+            {
+                _participants.Clear();
+                _participants.AddRange(participants);
+            }
         }
 
         public long GetStateHash() => UseDeterministicHash ? _deterministicState : StateHash;
@@ -161,6 +203,8 @@ namespace xpTURN.Klotho.Helper.Tests
         {
             if (UseDeterministicHash)
                 _stateSnapshots[CurrentTick] = _deterministicState;
+            if (TrackParticipants)
+                _participantSnapshots[CurrentTick] = _participants.ToArray();
         }
 
         public void Reset()
@@ -172,6 +216,8 @@ namespace xpTURN.Klotho.Helper.Tests
             MatchEnded = false;
             MatchWinnerId = -1;
             _matchEndSnapshots.Clear();
+            _participants.Clear();
+            _participantSnapshots.Clear();
         }
 
         public void RestoreFromFullState(byte[] stateData)
@@ -188,6 +234,14 @@ namespace xpTURN.Klotho.Helper.Tests
             // exposed via GetNearestRollbackTick (mirrors EcsSimulation's ring clear on restore).
             _stateSnapshots.Clear();
             _matchEndSnapshots.Clear();
+            if (TrackParticipants && stateData != null && stateData.Length >= 17)
+            {
+                int count = BitConverter.ToInt32(stateData, 13);
+                _participants.Clear();
+                for (int i = 0; i < count; i++)
+                    _participants.Add(BitConverter.ToInt32(stateData, 17 + i * 4));
+                _participantSnapshots.Clear();
+            }
         }
 
         public byte[] SerializeFullState()
@@ -197,6 +251,19 @@ namespace xpTURN.Klotho.Helper.Tests
             // Default snapshot stays 8 bytes (state hash only). The match-end footer ([8] ended,
             // [9..13) winner) is appended ONLY when ended, so it round-trips into a resync without
             // changing the baseline snapshot size; RestoreFromFullState reads it when present.
+            // With participants tracked the layout is fixed: the match-end footer is always there, then
+            // [13..17) the participant count and four bytes per participant.
+            if (TrackParticipants)
+            {
+                var tracked = new byte[17 + _participants.Count * 4];
+                BitConverter.GetBytes(stateWord).CopyTo(tracked, 0);
+                tracked[8] = (byte)(MatchEnded ? 1 : 0);
+                BitConverter.GetBytes(MatchWinnerId).CopyTo(tracked, 9);
+                BitConverter.GetBytes(_participants.Count).CopyTo(tracked, 13);
+                for (int i = 0; i < _participants.Count; i++)
+                    BitConverter.GetBytes(_participants[i]).CopyTo(tracked, 17 + i * 4);
+                return tracked;
+            }
             if (!MatchEnded)
                 return BitConverter.GetBytes(stateWord);
             var buf = new byte[13];

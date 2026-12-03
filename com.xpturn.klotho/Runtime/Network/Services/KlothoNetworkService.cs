@@ -245,6 +245,14 @@ namespace xpTURN.Klotho.Network
         private readonly ReactiveExtraDelayReportMessage _reactiveExtraDelayCache = new ReactiveExtraDelayReportMessage();
 
         private long _sessionMagic;
+        private long _reconnectToken;
+        private readonly Dictionary<int, long> _reconnectTokens = new Dictionary<int, long>();
+        private long IssueReconnectToken(int playerId)
+        {
+            long token = SessionMagicFactory.Generate();
+            _reconnectTokens[playerId] = token;
+            return token;
+        }
         private SharedTimeClock _sharedClock;
         public SharedTimeClock SharedClock => _sharedClock;
         private SessionPhase _phase;
@@ -764,6 +772,7 @@ namespace xpTURN.Klotho.Network
                 RemoteAddress = _transport.RemoteAddress,
                 RemotePort = _transport.RemotePort,
                 SessionMagic = _sessionMagic,
+                ReconnectToken = _reconnectToken,
                 LocalPlayerId = LocalPlayerId,
                 SavedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 ReconnectTimeoutMs = _sessionConfig.ReconnectTimeoutMs,
@@ -792,6 +801,7 @@ namespace xpTURN.Klotho.Network
             IsHost = false;
             LocalPlayerId = result.LocalPlayerId;
             _sessionMagic = result.SessionMagic;
+            _reconnectToken = result.ReconnectToken;
             _sharedClock = new SharedTimeClock(result.SharedEpoch, result.ClockOffset);
 
             // Build the lobby roster from the SyncComplete snapshot forwarded via ConnectionResult on a
@@ -844,6 +854,7 @@ namespace xpTURN.Klotho.Network
             LocalPlayerId = 0;
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             _sessionMagic = SessionMagicFactory.Generate();
+            _reconnectTokens.Clear();
             _sharedClock = new SharedTimeClock(now, 0);
 
             // Explicit reset before Phase = Synchronized (the Phase setter does NOT reset on Synchronized,
@@ -926,7 +937,10 @@ namespace xpTURN.Klotho.Network
             _peerTickets.Clear();
             _peerSyncStates.Clear();
             _syncHashes.Clear();
+            _ignoreRemoteSyncHashesThroughTick = -1;
             _sessionMagic = 0;
+            _reconnectToken = 0;
+            _reconnectTokens.Clear();
             _gameStartTime = 0;
 
             // Explicit reset (the Phase setter also handles Disconnected — kept as defensive redundancy).
@@ -1346,6 +1360,19 @@ namespace xpTURN.Klotho.Network
             }
             for (int i = 0; i < _hashKeysToRemoveCache.Count; i++)
                 _syncHashes.Remove(_hashKeysToRemoveCache[i]);
+        }
+
+        // Remote hashes for this tick and earlier are neither kept nor compared. -1 keeps them all.
+        private int _ignoreRemoteSyncHashesThroughTick = -1;
+
+        /// <summary>
+        /// Called when a corrective reset has been applied. A remote hash for <paramref name="tick"/> or earlier may
+        /// have been computed before the reset, which has settled those ticks, so from here on such a hash is
+        /// dropped on arrival. The next corrective reset sets a new tick.
+        /// </summary>
+        internal void IgnoreRemoteSyncHashesThrough(int tick)
+        {
+            _ignoreRemoteSyncHashesThroughTick = tick;
         }
 
         public void InvalidateSyncHashes(int fromTick)
@@ -1852,6 +1879,10 @@ namespace xpTURN.Klotho.Network
                     return;
                 }
             }
+
+            // The last corrective reset settled this tick, and the hash may be from before it.
+            if (msg.Tick <= _ignoreRemoteSyncHashesThroughTick)
+                return;
 
             _syncHashes[(msg.Tick, msg.PlayerId)] = (msg.Hash, msg.CommandHash);
 

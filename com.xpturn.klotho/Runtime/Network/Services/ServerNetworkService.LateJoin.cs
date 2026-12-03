@@ -129,6 +129,7 @@ namespace xpTURN.Klotho.Network
                 EndGraceMs = _sessionConfig.EndGraceMs,
                 ClientShutdownGraceMs = _sessionConfig.ClientShutdownGraceMs,
                 RecommendedExtraDelay = lateJoinSeedExtraDelay,
+                ReconnectToken = IssueReconnectToken(newPlayerId),
             };
             // Seed push baseline so the first mid-match recompute does not redundantly push the same value.
             _lastPushedExtraDelay[peerId] = lateJoinSeedExtraDelay;

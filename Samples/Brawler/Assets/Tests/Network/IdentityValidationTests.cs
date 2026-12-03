@@ -111,6 +111,8 @@ namespace xpTURN.Klotho.Network.Tests
         private static readonly FieldInfo _sdDisconnectedCount = _sdType.GetField("_disconnectedPlayerCount", BindingFlags.NonPublic | BindingFlags.Instance);
         private static readonly MethodInfo _sdRentDisconnected = _sdType.GetMethod("RentDisconnectedInfo", BindingFlags.NonPublic | BindingFlags.Instance);
         private static readonly MethodInfo _sdHandleReconnect = _sdType.GetMethod("HandleReconnectRequest", BindingFlags.NonPublic | BindingFlags.Instance);
+        private static readonly FieldInfo _sdReconnectTokens = _sdType.GetField("_reconnectTokens", BindingFlags.NonPublic | BindingFlags.Instance);
+        private static readonly FieldInfo _sdPeerToPlayer = _sdType.GetField("_peerToPlayer", BindingFlags.NonPublic | BindingFlags.Instance);
 
         private static readonly Type _p2pType = typeof(KlothoNetworkService);
         private static readonly MethodInfo _p2pCompletePeerSync = _p2pType.GetMethod("CompletePeerSync", BindingFlags.NonPublic | BindingFlags.Instance);
@@ -604,13 +606,17 @@ namespace xpTURN.Klotho.Network.Tests
             infoType.GetField("DisconnectTimeMs").SetValue(info, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             infoType.GetField("DeviceId").SetValue(info, string.Empty);
             _sdDisconnectedCount.SetValue(_sd, 1);
+            const long token = 0x0102030405060708L;
+            ((Dictionary<int, long>)_sdReconnectTokens.GetValue(_sd))[playerId] = token;
 
             long magic = (long)_sdSessionMagic.GetValue(_sd);
-            var req = new ReconnectRequestMessage { SessionMagic = magic, PlayerId = playerId, DeviceId = string.Empty };
+            var req = new ReconnectRequestMessage { SessionMagic = magic, PlayerId = playerId, DeviceId = string.Empty, ReconnectToken = token };
 
             try { _sdHandleReconnect.Invoke(_sd, new object[] { 42, req }); }
             catch (TargetInvocationException) { /* ReconnectAccept/FullState tail may throw without engine */ }
 
+            Assert.AreEqual(0, (int)_sdDisconnectedCount.GetValue(_sd), "the reconnect is accepted");
+            Assert.AreEqual(playerId, ((Dictionary<int, int>)_sdPeerToPlayer.GetValue(_sd))[42], "the reconnecting peer is bound to its player");
             Assert.AreEqual(0, mock.BeginCount, "reconnect must NOT invoke the validator (D20 no-revalidation)");
             var restored = (IPlayerInfo)players[0];
             Assert.AreEqual("Restored", restored.DisplayName, "identity preserved across reconnect");

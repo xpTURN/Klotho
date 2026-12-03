@@ -1321,6 +1321,10 @@ The cooldown (`CorrectiveResetCooldownMs`, default 5000ms) prevents broadcast st
 
 A corrective reset keeps every peer's inputs at the reset tick and later and drops only those before it — each is the peer's own or one the host holds and relays, so the peers keep agreeing — and a catch-up or a spectator the host is already serving resumes at the reset tick. Every other full state clears the receiver's input buffer, and the catch-up that follows it brings back what the host holds.
 
+A peer that applies a corrective reset or a resync full state — a guest that reconnects within a session applies the latter — rebuilds its roster, the players whose inputs it waits for and predicts, from the state it restored: the players that have an engine-owned `SessionParticipantComponent` slot in it and that the session still lists. A join the peer had not run is then in its roster and a player that left while it was away is not. This reads an `EcsSimulation`; with any other `ISimulation` the roster stays as it was.
+
+After a corrective reset a peer ignores the remote sync hashes of the ticks a hash from before the reset can be for: on the host up to the tick before the reset tick or the last tick it had sent its own input for, whichever is later, and on a guest up to the tick before the reset tick. A guest the reset moved back sends its first non-empty input for the tick after the last one it had sent an input for, a tick no peer holds an input of that guest for yet.
+
 ### 9.4.3 Chain Stall Watchdog (peer-local)
 
 ```text
@@ -1427,12 +1431,16 @@ Every SPECTATOR_INPUT_INTERVAL ticks:
 A player disconnected during Playing can reconnect.
 
 ```
-Guest ──► ReconnectRequest(70)
+Guest ──► ReconnectRequest(70) [SessionMagic, PlayerId, DeviceId, ReconnectToken]
 Host  ──► ReconnectAccept(71) + FullState
        or ReconnectReject(72) (timeout / session expired)
 ```
 
 While awaiting reconnect, the host fills that player's input with empty commands (`OnDisconnectedInputNeeded`).
+
+- Reconnect token — the authority (the server-driven server or the peer-to-peer host) gives each player a random 64-bit token when the player joins, in `SyncComplete` (52) or `LateJoinAccept` (73), and sends it only to that player's connection; no roster, notification or relay carries it. The token stays the same for the rest of the match, across reconnects, and is dropped when the room closes. A player id given again before the match gets a new token.
+- Checks, in order — the session magic (`InvalidMagic`), the named player's token, the disconnected slot, the reconnect window (`TimedOut`) and a bound device id (`DeviceMismatch`). A request without the named player's token is refused as `InvalidPlayer` whatever state that player is in, and changes nothing. The authority logs one warning for it, without the token value.
+- Cold start — `PersistedReconnectCredentials.ReconnectToken` carries the token and `KlothoConnection.Reconnect` presents it. `ConnectionResult.ReconnectToken` holds it after a join, a late join or a reconnect.
 
 #### Late Join Protocol
 
@@ -1517,7 +1525,7 @@ A redeem-returned code outside 6~11 is clamped to 9 (`IdentityRejected`) — a t
 
 **Propagation** — the authoritative `Account` / `DisplayName` ride the existing roster path as a unified `RosterEntry` (`PlayerId / ConnectionState / ReadyState / Account / DisplayName`), which **replaces** the former index-parallel lists on `SyncComplete` (52), `LateJoinAccept` (73), `ReconnectAccept` (71), `SpectatorAccept` (61) and the in-memory `ConnectionResult`. Per-join notifications `PlayerJoinNotification` / `LateJoinNotification` (75) carry scalar `Account` / `DisplayName`. The name fields are encoded as `FixedString64` (62 UTF-8 bytes); a longer value is truncated at a char boundary by `RosterEntry.ToFixedName` with a build warning + dev assert (not expected — the validators reject an empty or >62-byte account at the source).
 
-**Reconnect** — identity is **not** re-validated on reconnect (the nonce is one-time and the ticket may have expired). The authority caches `{account, displayName}` keyed by session slot at first validation and restores it after the reconnect auth gate (`SessionMagic`) passes; the cache is evicted at session end.
+**Reconnect** — identity is **not** re-validated on reconnect (the nonce is one-time and the ticket may have expired). The authority caches `{account, displayName}` keyed by session slot at first validation and restores it after the reconnect auth gate (`SessionMagic` and the player's reconnect token — see Reconnect Protocol) passes; the cache is evicted at session end.
 
 **Lobby protocol (Game Service Layer, recommended)** — the core does not implement this; the reference validators follow it:
 

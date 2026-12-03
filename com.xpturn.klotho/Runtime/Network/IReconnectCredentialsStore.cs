@@ -12,6 +12,7 @@ namespace xpTURN.Klotho.Network
         public string RemoteAddress;
         public int RemotePort;
         public long SessionMagic;
+        public long ReconnectToken;
         public int LocalPlayerId;
         public long SavedAtUnixMs;
         public int ReconnectTimeoutMs;

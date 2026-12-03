@@ -25,6 +25,15 @@ namespace xpTURN.Klotho.Network
                 return;
             }
 
+            // 1.5. Validate the player's reconnect token, before any player state: a request without it gets the
+            // same answer whatever the named slot's state, and changes nothing.
+            if (!_reconnectTokens.TryGetValue(msg.PlayerId, out long expectedToken) || msg.ReconnectToken != expectedToken)
+            {
+                _logger?.KWarning($"[ServerNetworkService] Reconnect rejected: token mismatch (peerId={peerId}, playerId={msg.PlayerId})");
+                SendReconnectReject(peerId, 2);
+                return;
+            }
+
             // 2. Validate PlayerId
             var info = FindDisconnectedInfo(msg.PlayerId);
             if (info == null)

@@ -13,7 +13,7 @@ namespace xpTURN.Klotho.ECS
     /// ISimulation implementation — owns Frame + SystemRunner.
     /// Can be injected via the ISimulation interface without modifying KlothoEngine code.
     /// </summary>
-    public class EcsSimulation : ISimulation
+    public class EcsSimulation : ISimulation, IParticipantSource
     {
         private IKLogger _logger;
         private readonly FrameLayout _layout;
@@ -743,5 +743,15 @@ namespace xpTURN.Klotho.ECS
         /// Direct ECS Frame access (for testing/debugging)
         /// </summary>
         public Frame Frame => _frame;
+
+        // The participant slots are dense-packed, so ComponentsSpan[0..Count) are the live ones.
+        bool IParticipantSource.TryCollectParticipantIds(List<int> into)
+        {
+            var slots = _frame.GetStorage<SessionParticipantComponent>();
+            var components = slots.ComponentsSpan;
+            for (int i = 0; i < slots.Count; i++)
+                into.Add(components[i].PlayerId);
+            return true;
+        }
     }
 }

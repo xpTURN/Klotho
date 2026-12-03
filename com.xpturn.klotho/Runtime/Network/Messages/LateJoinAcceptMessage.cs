@@ -73,5 +73,9 @@ namespace xpTURN.Klotho.Network
         // Declared LAST so wire offsets stay stable.
         [KlothoOrder] public byte[] RosterEntitlementData;
         [KlothoOrder] public List<int> RosterEntitlementLengths = new List<int>();
+
+        // The joiner's reconnect token, which its reconnect requests must carry. Sent only to the joiner, never
+        // in the roster. Declared LAST so wire offsets stay stable.
+        [KlothoOrder] public long ReconnectToken;
     }
 }

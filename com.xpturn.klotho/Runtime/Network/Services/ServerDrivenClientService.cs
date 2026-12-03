@@ -39,6 +39,7 @@ namespace xpTURN.Klotho.Network
 
         // Session
         private long _sessionMagic;
+        private long _reconnectToken;
         private SharedTimeClock _sharedClock;
         private int _roomId = -1;
         private SessionPhase _phase;
@@ -195,6 +196,7 @@ namespace xpTURN.Klotho.Network
                 RemoteAddress = _transport.RemoteAddress,
                 RemotePort = _transport.RemotePort,
                 SessionMagic = _sessionMagic,
+                ReconnectToken = _reconnectToken,
                 LocalPlayerId = _localPlayerId,
                 SavedAtUnixMs = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 ReconnectTimeoutMs = _sessionConfig.ReconnectTimeoutMs,
@@ -224,6 +226,7 @@ namespace xpTURN.Klotho.Network
             // Apply handshake result directly
             _localPlayerId = result.LocalPlayerId;
             _sessionMagic = result.SessionMagic;
+            _reconnectToken = result.ReconnectToken;
             _roomId = roomId;
             _sharedClock = new SharedTimeClock(result.SharedEpoch, result.ClockOffset);
 
@@ -430,6 +433,7 @@ namespace xpTURN.Klotho.Network
             RaiseAllPlayersReadyIfChanged(prevAllReady);
             DrainUnackedInputs();
             _sessionMagic = 0;
+            _reconnectToken = 0;
             _gameStartTime = 0;
             _localPlayerId = 0;
             Phase = SessionPhase.Disconnected;
@@ -843,6 +847,7 @@ namespace xpTURN.Klotho.Network
                 return;
 
             _localPlayerId = msg.PlayerId;
+            _reconnectToken = msg.ReconnectToken;
             _sharedClock = new SharedTimeClock(msg.SharedEpoch, msg.ClockOffset);
             ApplyOrPendExtraDelay(msg.RecommendedExtraDelay, ExtraDelaySource.Sync);
             Phase = SessionPhase.Synchronized;
@@ -974,6 +979,7 @@ namespace xpTURN.Klotho.Network
         private void HandleLateJoinAccept(LateJoinAcceptMessage msg)
         {
             _localPlayerId = msg.PlayerId;
+            _reconnectToken = msg.ReconnectToken;
             _sharedClock = new SharedTimeClock(msg.SharedEpoch, msg.ClockOffset);
             _randomSeed = msg.RandomSeed;
 
@@ -1375,6 +1381,7 @@ namespace xpTURN.Klotho.Network
             var msg = new ReconnectRequestMessage
             {
                 SessionMagic = _sessionMagic,
+                ReconnectToken = _reconnectToken,
                 PlayerId = _localPlayerId,
                 DeviceId = GetDeviceId(),
             };

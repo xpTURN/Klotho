@@ -178,6 +178,7 @@ namespace xpTURN.Klotho.Network
                 return;
 
             LocalPlayerId = msg.PlayerId;
+            _reconnectToken = msg.ReconnectToken;
             _sharedClock = new SharedTimeClock(msg.SharedEpoch, msg.ClockOffset);
             // P2P carries identity via a separate Notification, so the LateJoin handler ignores roster
             // names and IsReady stays false (preserves prior behavior). Pass the
@@ -301,6 +302,7 @@ namespace xpTURN.Klotho.Network
                 PlayerId = newPlayerId,
                 CurrentTick = _engine.CurrentTick,
                 Magic = _sessionMagic,
+                ReconnectToken = IssueReconnectToken(newPlayerId),
                 SharedEpoch = _sharedClock.SharedEpoch,
                 ClockOffset = avgOffset,
                 PlayerCount = _players.Count,

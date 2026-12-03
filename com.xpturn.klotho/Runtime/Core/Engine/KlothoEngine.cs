@@ -108,6 +108,10 @@ namespace xpTURN.Klotho.Core
         // Sentinel int.MinValue: no prev cmd. First cmd trivially passes (targetTick > int.MinValue + 1).
         private int _lastSentCmdTick = int.MinValue;
 
+        // _lastSentCmdTick as it was when this peer last applied a corrective reset, or -1. While the two are
+        // equal nothing has been sent since the reset.
+        private int _sentTickAtCorrectiveReset = -1;
+
         // Late-join spawn floor. A late-joining guest's own cmd.Tick must not precede its joinTick —
         // the PlayerJoinCommand at joinTick creates the participant slot and fires OnPlayerJoinedWorld,
         // which seeds join-time deterministic state (e.g. loadout seeds). A command landing earlier
@@ -1841,7 +1845,19 @@ namespace xpTURN.Klotho.Core
                 // Applied after fault injection to keep production-ordering invariant in fault tests.
                 // Strict-less-than: same-tick multiple cmds are legal in lockstep, so equal targetTick passes through.
                 bool clampEngaged = targetTick < _lastSentCmdTick;
-                if (clampEngaged)
+                if (_sentTickAtCorrectiveReset >= 0 && _sentTickAtCorrectiveReset == _lastSentCmdTick
+                    && targetTick <= _lastSentCmdTick && !(command is EmptyCommand))
+                {
+                    // The first input since a corrective reset moved this peer back behind what it had sent. The
+                    // last sent tick already holds this player's command on every peer, an empty one where nothing
+                    // was pressed, so the input goes to the tick after it, which no peer holds yet.
+                    int afterLastSent = _lastSentCmdTick + 1;
+#if DEBUG || UNITY_EDITOR
+                    _logger?.KDebug($"[KlothoEngine] cmd.Tick after a corrective reset moved this peer back: computed={targetTick}, sent={afterLastSent}");
+#endif
+                    targetTick = afterLastSent;
+                }
+                else if (clampEngaged)
                 {
                     int clamped = _lastSentCmdTick;
 #if DEBUG || UNITY_EDITOR

@@ -163,6 +163,9 @@ namespace xpTURN.Klotho.Core
             TruncateReplayForStateJump(ApplyReason.CorrectiveReset, preResetTotalTicks, CurrentTick);
             ResetInputsAfterFullState(CurrentTick, correctiveReset: true);
             ResetTransientSyncStateAfterFullState(CurrentTick);
+            // A guest verifies a tick only with the host's input for it, so the last tick the host has sent an
+            // input for is the last one a guest can have hashed before this reset reaches it.
+            (_networkService as KlothoNetworkService)?.IgnoreRemoteSyncHashesThrough(Math.Max(CurrentTick - 1, _lastSentCmdTick));
             _lastMatchedSyncTick = CurrentTick;
             _prevMatchedSyncTick = 0;
             ClearPerPeerDesyncState();
@@ -396,6 +399,13 @@ namespace xpTURN.Klotho.Core
             // window (found via Sweep RelaySealDropCount).
             _networkService?.SetLocalTick(CurrentTick);
 
+            // Peer-to-peer: the roster follows the state a corrective reset or a resync has brought.
+            if (_simConfig.Mode != NetworkMode.ServerDriven
+                && (reason == ApplyReason.CorrectiveReset || reason == ApplyReason.ResyncRequest)
+                && _networkService != null
+                && _simulation is IParticipantSource participantSource)
+                RebuildRosterFromState(participantSource);
+
             // 4. Save new snapshot
             SaveSnapshot(CurrentTick);
 
@@ -518,6 +528,64 @@ namespace xpTURN.Klotho.Core
             return derivativeRebuildFailed
                 ? FullStateApplyResult.DerivativeRebuildFailed
                 : FullStateApplyResult.Applied;
+        }
+
+        private readonly List<int> _participantScratch = new List<int>();
+        private readonly List<int> _rosterScratch = new List<int>();
+
+        /// <summary>
+        /// The roster after a corrective reset or a resync has replaced the state: the players the state holds as
+        /// participants that the network service still lists. The state holds a join from its tick on, whether or not
+        /// this peer had run that tick, and the service's list is what drops a player that has left, whose participant
+        /// entry stays. The local player stays in the roster whatever the state holds, as a late joiner is in its own
+        /// roster before its join tick. Players already in the roster keep their order and the others follow in the
+        /// state's order. A state that holds no participant leaves the roster as it is.
+        /// </summary>
+        private void RebuildRosterFromState(IParticipantSource source)
+        {
+            _participantScratch.Clear();
+            if (!source.TryCollectParticipantIds(_participantScratch) || _participantScratch.Count == 0)
+                return;
+
+            var players = _networkService.Players;
+            _rosterScratch.Clear();
+            for (int i = 0; i < _activePlayerIds.Count; i++)
+            {
+                int id = _activePlayerIds[i];
+                if (id == LocalPlayerId || (_participantScratch.Contains(id) && IsListedPlayer(players, id)))
+                    _rosterScratch.Add(id);
+            }
+            for (int i = 0; i < _participantScratch.Count; i++)
+            {
+                int id = _participantScratch[i];
+                if (!_rosterScratch.Contains(id) && IsListedPlayer(players, id))
+                    _rosterScratch.Add(id);
+            }
+
+            bool changed = _rosterScratch.Count != _activePlayerIds.Count;
+            for (int i = 0; !changed && i < _rosterScratch.Count; i++)
+                changed = _rosterScratch[i] != _activePlayerIds[i];
+            if (!changed)
+                return;
+
+            // The guests rebuild their rosters to match the host's, so the host's own is expected to come out unchanged.
+            if (_networkService.IsHost)
+                _logger?.KWarning($"[KlothoEngine][Roster] Host roster differs from the restored state: rosterCount={_activePlayerIds.Count}, rebuiltCount={_rosterScratch.Count}, participants={_participantScratch.Count}, tick={CurrentTick}");
+            else
+                _logger?.KInformation($"[KlothoEngine][Roster] Rebuilt from the restored state: rosterCount={_activePlayerIds.Count}, rebuiltCount={_rosterScratch.Count}, participants={_participantScratch.Count}, tick={CurrentTick}");
+
+            _activePlayerIds.Clear();
+            _activePlayerIds.AddRange(_rosterScratch);
+        }
+
+        private static bool IsListedPlayer(IReadOnlyList<IPlayerInfo> players, int playerId)
+        {
+            for (int i = 0; i < players.Count; i++)
+            {
+                if (players[i].PlayerId == playerId)
+                    return true;
+            }
+            return false;
         }
 
         /// <summary>
@@ -890,6 +958,15 @@ namespace xpTURN.Klotho.Core
             // tick does not become a known-good rollback target for HandleNetworkDesync.
             ResetInputsAfterFullState(tick, isCorrectiveReset);
             ResetTransientSyncStateAfterFullState(tick);
+
+            if (isCorrectiveReset)
+            {
+                // A guest hears hashes from the host alone, and the host had verified nothing from the reset tick on.
+                (_networkService as KlothoNetworkService)?.IgnoreRemoteSyncHashesThrough(tick - 1);
+                // Inputs already sent stay where they were sent. InputCommand reads this to tell the first input
+                // after the reset from those.
+                _sentTickAtCorrectiveReset = _lastSentCmdTick;
+            }
 
             if (hashMatched)
             {
