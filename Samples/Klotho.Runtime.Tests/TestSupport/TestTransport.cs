@@ -21,6 +21,8 @@ namespace xpTURN.Klotho.Helper.Tests
         private List<(long releaseAtMs, int peerId, byte[] data)> _delayedMessages = new List<(long, int, byte[])>();
         private static bool _rttLogged;
 #endif
+        private static int _frame;
+        private readonly List<(int releaseFrame, int peerId, byte[] data)> _latencyHeld = new List<(int, int, byte[])>();
         private bool _isHost;
         private bool _isConnected;
         private int _peerId;
@@ -52,6 +54,19 @@ namespace xpTURN.Klotho.Helper.Tests
         /// guests is skipped.
         /// </summary>
         public bool ForwardGuestBroadcasts { get; set; } = true;
+
+        /// <summary>
+        /// Latency of this guest's link to the host, in frames (AdvanceFrame). A message that crosses the link is
+        /// delivered by the first PollEvents at least that many frames after it was sent: the host's messages to
+        /// this guest, this guest's messages to the host, and a guest-to-guest copy by the latency of both links.
+        /// Messages keep their order on each link.
+        /// </summary>
+        public int LinkLatencyFrames { get; set; }
+
+        /// <summary>
+        /// Starts the next frame of the link-latency clock.
+        /// </summary>
+        public static void AdvanceFrame() => _frame++;
 
         /// <summary>
         /// Number of times Send has been called (test instrumentation).
@@ -160,6 +175,21 @@ namespace xpTURN.Klotho.Helper.Tests
                     _delayedMessages.RemoveRange(write, _delayedMessages.Count - write);
             }
 #endif
+            if (_latencyHeld.Count > 0)
+            {
+                // Released ahead of the messages that arrived without latency: they were sent earlier.
+                int write = 0;
+                for (int read = 0; read < _latencyHeld.Count; read++)
+                {
+                    var entry = _latencyHeld[read];
+                    if (entry.releaseFrame <= _frame)
+                        OnDataReceived?.Invoke(entry.peerId, entry.data, entry.data.Length);
+                    else
+                        _latencyHeld[write++] = entry;
+                }
+                if (write != _latencyHeld.Count)
+                    _latencyHeld.RemoveRange(write, _latencyHeld.Count - write);
+            }
             while (_incomingMessages.Count > 0)
             {
                 var (peerId, data) = _incomingMessages.Dequeue();
@@ -269,14 +299,25 @@ namespace xpTURN.Klotho.Helper.Tests
                 return;
             }
 #endif
-            _incomingMessages.Enqueue((fromPeerId, data));
+            Enqueue(fromPeerId, data);
+        }
+
+        private void Enqueue(int fromPeerId, byte[] data)
+        {
+            int latency = LinkLatencyFrames;
+            if (fromPeerId != 0 && _peers.TryGetValue(fromPeerId, out var sender))
+                latency += sender.LinkLatencyFrames;
+            if (latency > 0)
+                _latencyHeld.Add((_frame + latency, fromPeerId, data));
+            else
+                _incomingMessages.Enqueue((fromPeerId, data));
         }
 
         private void ReceiveAndBroadcast(int fromPeerId, byte[] data)
         {
             // Host also receives
             if (!_blockedPeers.Contains(fromPeerId) && !_blockedPeers.Contains(_peerId))
-                _incomingMessages.Enqueue((fromPeerId, data));
+                Enqueue(fromPeerId, data);
 
             // Forward to other clients (excluding sender)
             if (!ForwardGuestBroadcasts)
@@ -315,8 +356,9 @@ namespace xpTURN.Klotho.Helper.Tests
         /// </summary>
         public int DrainIncomingMessages()
         {
-            int count = _incomingMessages.Count;
+            int count = _incomingMessages.Count + _latencyHeld.Count;
             _incomingMessages.Clear();
+            _latencyHeld.Clear();
             return count;
         }
 
@@ -339,6 +381,7 @@ namespace xpTURN.Klotho.Helper.Tests
             _peers.Clear();
             _nextPeerId = 1;
             _blockedPeers.Clear();
+            _frame = 0;
 #if KLOTHO_FAULT_INJECTION
             _rttLogged = false;
 #endif

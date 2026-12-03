@@ -921,6 +921,8 @@ namespace xpTURN.Klotho.Network
             // Other players' input for tick T is broadcast at host tick (T - InputDelay -
             // host_extraDelay); the reconnect peer must catch up that window or its chain
             // stalls at JoinTick + 1 waiting for those inputs.
+            // Commands the host holds past that tick were sent before the peer came back too, so the
+            // catchup itself ends at the newest held tick (CatchupEndTick).
             int inputDelay = _engine?.InputDelay ?? 0;
             int recommendedExtraDelay = _engine?.RecommendedExtraDelay ?? 0;
             int joinTick = currentTick + inputDelay + recommendedExtraDelay;
@@ -930,6 +932,7 @@ namespace xpTURN.Klotho.Network
                 PlayerId = msg.PlayerId,
                 LastSentTick = currentTick - 1,
                 JoinTick = joinTick,
+                CatchupEndTick = CatchupEndTickFor(joinTick),
                 IsReconnect = true,
             };
 

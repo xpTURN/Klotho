@@ -1425,8 +1425,10 @@ namespace xpTURN.Klotho.Network
         }
 
         // A decoded command of a kind its path does not carry: a framework system command (PlayerJoin) is
-        // server-authored, and a reliable command belongs on ReliableCommandSubmit, where the entitlement gate
-        // and the sequence dedup apply. An honest client sends neither, so the sender is disconnected.
+        // server-authored, a reliable command belongs on ReliableCommandSubmit, where the entitlement gate
+        // and the sequence dedup apply, and ReliableCommandSubmit carries reliable commands only — a slot
+        // command there would run beside the player's slot input on the server while a client keeps one of
+        // the two. An honest client sends none of these, so the sender is disconnected.
         private void DisconnectForCommandNotAccepted(int peerId, string source, ICommand command)
         {
             _logger?.KWarning($"[ServerNetworkService] Command not accepted ({source}) from peerId={peerId}: {command.GetType().Name} — disconnect");
@@ -1500,7 +1502,7 @@ namespace xpTURN.Klotho.Network
                 DisconnectForMalformedCommand(peerId, "ReliableCommandSubmit", cmdSpan, error);
                 return;
             }
-            if (command is ISystemCommand && !(command is IReliableCommand))
+            if (!(command is IReliableCommand rel))
             {
                 DisconnectForCommandNotAccepted(peerId, "ReliableCommandSubmit", command);
                 return;
@@ -1528,7 +1530,7 @@ namespace xpTURN.Klotho.Network
                 }
             }
 
-            int seq = command is IReliableCommand rel ? rel.SequenceNumber : 0;
+            int seq = rel.SequenceNumber;
             if (!_inputCollector.TryAcceptReliable(peerId, msg.PlayerId, seq, command, out bool overflow))
             {
                 CommandPool.Return(command);

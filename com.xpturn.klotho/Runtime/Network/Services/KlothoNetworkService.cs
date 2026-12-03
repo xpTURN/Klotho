@@ -89,6 +89,13 @@ namespace xpTURN.Klotho.Network
         public int JoinTick;
 
         /// <summary>
+        /// The catch-up is complete once the host has sent the peer its verified input through this tick. Never
+        /// before JoinTick; a reconnect or a late join ends at the newest tick the host held a command for when
+        /// it served the full state.
+        /// </summary>
+        public int CatchupEndTick;
+
+        /// <summary>
         /// Cold-start Reconnect uses the same catchup mechanism as LateJoin, but with two differences —
         /// (a) PlayerJoinCommand is NOT inserted (existing PlayerId), (b) JoinTick = _engine.CurrentTick (immediate).
         /// </summary>
@@ -1786,7 +1793,7 @@ namespace xpTURN.Klotho.Network
             // DO NOT remove _lateJoinCatchups on first command receipt. Guest's first command
             // (Spawn at JoinTick) arrives within ~ms, well before guest has caught up via input
             // batches. Removal is now done in HandleFrameVerifiedForCatchup once
-            // info.LastSentTick >= info.JoinTick — i.e., once host has actually delivered enough
+            // info.LastSentTick >= info.CatchupEndTick — i.e., once host has actually delivered enough
             // input for guest to self-sustain.
 
             // Our own command received via the network has already been processed locally — avoid duplicates

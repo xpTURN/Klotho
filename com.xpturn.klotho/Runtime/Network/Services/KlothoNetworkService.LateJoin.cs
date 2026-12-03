@@ -355,6 +355,9 @@ namespace xpTURN.Klotho.Network
                 // KlothoNetworkService.FullStateResync.cs) which enforce the same contract.
                 LastSentTick = _engine.CurrentTick - 1,
                 JoinTick = joinTick,
+                // The existing players' input reaches past the join tick when their lead is longer than
+                // LateJoinDelayTicks, and it was sent before the joiner connected.
+                CatchupEndTick = CatchupEndTickFor(joinTick),
             };
 
             // 6. Send the LateJoinNotification BEFORE the PlayerJoinCommand. The notification carries the

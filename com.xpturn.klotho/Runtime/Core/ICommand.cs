@@ -49,7 +49,11 @@ namespace xpTURN.Klotho.Core
     public interface ISystemCommand : ICommand
     {
         /// <summary>
-        /// Deterministic ordering key for system commands at the same tick.
+        /// Deterministic ordering key for system commands at the same tick — the first key of
+        /// OrderKey → CommandTypeId → PlayerId → SequenceNumber (see CommandOrdering). Several
+        /// players' commands on one tick run in that order. On a ServerDriven server a player's own
+        /// <see cref="IReliableCommand"/>s still run in the order the player issued them: one that
+        /// would sort before the player's command already placed on a tick is placed on the next tick.
         /// </summary>
         int OrderKey { get; }
     }
@@ -62,6 +66,11 @@ namespace xpTURN.Klotho.Core
     /// Distinct from framework system commands (e.g. PlayerJoin) by the per-player monotonic
     /// <see cref="SequenceNumber"/>, which serves as the authority-side dedup key and the
     /// final tie-breaker in the deterministic ordering chain (see CommandOrdering).
+    /// On a ServerDriven server one player's reliable commands run in the order the player issued
+    /// them, even when their ordering keys say otherwise: the server places a command that would sort
+    /// before the player's command already placed on a tick — and the player's commands after it — on
+    /// the next tick. Peer-to-peer gives no such guarantee: a player's reliable commands that share a
+    /// tick run in ordering-key order.
     /// </summary>
     public interface IReliableCommand : ISystemCommand
     {

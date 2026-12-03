@@ -98,17 +98,29 @@ namespace xpTURN.Klotho.Network
             // at the host's CurrentTick (above, via OnFullStateRequested), NOT msg.RequestTick — so
             // the catchup starts there: LastSentTick = CurrentTick-1. IsReconnect=true skips the
             // PlayerJoinCommand insertion (the peer is an existing player).
+            //
+            // The host has also sent out or relayed commands for later ticks — a player whose lead is
+            // longer than the host's, a late joiner's pre-join empty input, a pending PlayerJoinCommand —
+            // and the guest cleared those too. They follow the full state in one batch, so the guest holds
+            // them before it predicts those ticks; the verified batches repeat them and the guest keeps
+            // the first. A peer whose earlier catchup is still registered may be running confirmed ticks
+            // only and would take that batch as confirmed: its catchup runs to the newest held tick instead.
             if (_engine != null && _peerToPlayer.TryGetValue(peerId, out int resyncPlayerId))
             {
                 int currentTick = _engine.CurrentTick;
+                int joinTick = currentTick + _engine.InputDelay + _engine.RecommendedExtraDelay;
+                bool catchupRegistered = _lateJoinCatchups.ContainsKey(peerId);
                 _lateJoinCatchups[peerId] = new LateJoinCatchupInfo
                 {
                     PeerId = peerId,
                     PlayerId = resyncPlayerId,
                     LastSentTick = currentTick - 1,
-                    JoinTick = currentTick + _engine.InputDelay + _engine.RecommendedExtraDelay,
+                    JoinTick = joinTick,
+                    CatchupEndTick = catchupRegistered ? CatchupEndTickFor(joinTick) : joinTick,
                     IsReconnect = true,
                 };
+                if (!catchupRegistered)
+                    SendHeldInputs(peerId, currentTick);
             }
         }
 

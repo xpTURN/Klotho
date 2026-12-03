@@ -442,9 +442,14 @@ namespace xpTURN.Klotho.Network
             // Drain pending reliable commands onto this (executed) tick — authoritative placement.
             // Stamp command.PlayerId from the peer-validated inbox key (the client-supplied payload
             // PlayerId is untrusted/zero and must not be relied on) and command.Tick = tick so the
-            // client buffers them at the commit tick and replay/broadcast key them correctly. Drain
-            // order is irrelevant: the engine re-sorts the returned batch with the deterministic
-            // ordering key chain (CommandOrdering) before sim/record.
+            // client buffers them at the commit tick and replay/broadcast key them correctly. The
+            // engine re-sorts the returned batch with the deterministic ordering key chain
+            // (CommandOrdering) before sim/record, and a client drops a reliable command whose sequence
+            // number is not above the last one it took from that player, in that sorted order. So a
+            // player's commands placed on one tick must sort in sequence order: the drain stops at the
+            // first command that would sort before the one placed last, and that command and the ones
+            // after it wait for the next tick (sequence order kept — skipping it would let a later
+            // sequence through first). The first command of a tick is always placed.
             foreach (int playerId in _activePlayerIds)
             {
                 // Hold this player's inbox until its placement floor (late-join: joinTick) — the
@@ -458,15 +463,24 @@ namespace xpTURN.Klotho.Network
                 }
                 if (!_reliableInbox.TryGetValue(playerId, out var queue))
                     continue;
+                ICommand lastPlaced = null;
                 while (queue.Count > 0)
                 {
-                    var rel = queue.Dequeue();
-                    if (rel is CommandBase cb)
-                    {
+                    var rel = queue.Peek();
+                    // PlayerId is a key of the comparison, so it is stamped before comparing.
+                    var cb = rel as CommandBase;
+                    if (cb != null)
                         cb.PlayerId = playerId;
-                        cb.Tick = tick;
+                    if (lastPlaced != null && CommandOrdering.Compare(rel, lastPlaced) < 0)
+                    {
+                        _logger?.KDebug($"[InputCollector][Reliable] Deferred: tick={tick}, pid={playerId}, cmd={rel.GetType().Name}, seq={(rel as IReliableCommand)?.SequenceNumber ?? -1}, pending={queue.Count}");
+                        break;
                     }
+                    queue.Dequeue();
+                    if (cb != null)
+                        cb.Tick = tick;
                     _resultCache.Add(rel);
+                    lastPlaced = rel;
                     _logger?.KDebug($"[InputCollector][Reliable] Placed: tick={tick}, pid={playerId}, cmd={rel.GetType().Name}");
                 }
             }

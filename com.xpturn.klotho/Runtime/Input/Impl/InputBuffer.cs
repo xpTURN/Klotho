@@ -252,6 +252,17 @@ namespace xpTURN.Klotho.Input
                 list = new List<ICommand>();
                 _systemCommands[tick] = list;
             }
+            else if (command is PlayerJoinCommand join)
+            {
+                // A player joins once. A peer-to-peer host sends a late joiner's join to every peer and again in the
+                // catch-up of any peer whose catch-up reaches the join tick, so a peer can take it twice; the second
+                // is dropped (arrival is caller-owned, as for a reliable duplicate).
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i] is PlayerJoinCommand held && held.JoinedPlayerId == join.JoinedPlayerId)
+                        return;
+                }
+            }
             list.Add(command);
 
             UpdateBounds(tick);

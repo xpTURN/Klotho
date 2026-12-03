@@ -1,6 +1,7 @@
 using System;
 using xpTURN.Klotho.Logging;
 using System.Buffers;
+using System.Collections.Generic;
 
 using xpTURN.Klotho.Input;
 using xpTURN.Klotho.Network;
@@ -162,6 +163,7 @@ namespace xpTURN.Klotho.Core
             for (int tick = fromTick; tick <= toTick; tick++)
             {
                 var commands = _inputBuffer.GetCommandList(tick);
+                OrderSystemCommandsByPlayerAndSequence(commands);
                 writer.WriteInt32(commands.Count);
                 for (int i = 0; i < commands.Count; i++)
                     commands[i].Serialize(ref writer);
@@ -171,6 +173,40 @@ namespace xpTURN.Klotho.Core
             dataLength = writer.Position;
             return true;
         }
+
+        // A peer that takes this batch keeps a player's reliable command only when its sequence number is above the
+        // last one it took from that player, so each tick's system commands are written by player and sequence
+        // number. The peer sorts them again for execution.
+        private static void OrderSystemCommandsByPlayerAndSequence(List<ICommand> commands)
+        {
+            int start = 0;
+            while (start < commands.Count && !(commands[start] is ISystemCommand))
+                start++;
+            for (int i = start + 1; i < commands.Count; i++)
+            {
+                var cmd = commands[i];
+                int j = i - 1;
+                while (j >= start && CompareByPlayerAndSequence(commands[j], cmd) > 0)
+                {
+                    commands[j + 1] = commands[j];
+                    j--;
+                }
+                commands[j + 1] = cmd;
+            }
+        }
+
+        private static int CompareByPlayerAndSequence(ICommand a, ICommand b)
+        {
+            int c = a.PlayerId.CompareTo(b.PlayerId);
+            if (c != 0) return c;
+            c = SequenceOrMin(a).CompareTo(SequenceOrMin(b));
+            if (c != 0) return c;
+            c = a.CommandTypeId.CompareTo(b.CommandTypeId);
+            if (c != 0) return c;
+            return ((ISystemCommand)a).OrderKey.CompareTo(((ISystemCommand)b).OrderKey);
+        }
+
+        private static int SequenceOrMin(ICommand cmd) => cmd is IReliableCommand rel ? rel.SequenceNumber : int.MinValue;
 
         public void ReceiveConfirmedCommand(ICommand command)
         {

@@ -50,6 +50,8 @@ namespace xpTURN.Klotho.Helper.Tests
             .GetField("_lateJoinState", BindingFlags.NonPublic | BindingFlags.Instance);
         private static readonly FieldInfo _activePlayerIdsField = typeof(KlothoEngine)
             .GetField("_activePlayerIds", BindingFlags.NonPublic | BindingFlags.Instance);
+        private static readonly FieldInfo _sessionMagicField = typeof(KlothoNetworkService)
+            .GetField("_sessionMagic", BindingFlags.NonPublic | BindingFlags.Instance);
 
         public TestPeer Host => _host;
         public IReadOnlyList<TestPeer> Guests => _guests;
@@ -145,6 +147,7 @@ namespace xpTURN.Klotho.Helper.Tests
 
         public void Tick(float deltaTime = 0.025f)
         {
+            TestTransport.AdvanceFrame();
             // CatchingUp peers: Engine.Update internally calls NetworkService.Update — skip
             // Disconnected peers: auto-reconnect triggers on Update — skip
             if (!IsCatchingUp(_host))
@@ -349,6 +352,137 @@ namespace xpTURN.Klotho.Helper.Tests
                 FullStateData = fullStateData,
                 FullStateHash = fullStateHash,
             });
+        }
+
+        // A late joiner built the way KlothoSession builds one from a KlothoConnection: the connection completes on
+        // the host's full state, and the peer then subscribes its transport and seeds its roster, engine and full
+        // state in one step. insideConnectionCallback builds it inside the connection's completion callback, while
+        // the transport is still delivering that poll's messages, instead of after the poll returns. The caller
+        // owns the transport, so it can listen to everything the peer receives.
+        public TestPeer ConnectLateJoinGuest(TestTransport transport, bool insideConnectionCallback, bool deterministicHash)
+        {
+            Assert.AreEqual(SessionPhase.Playing, _host.Phase, "Host must be Playing for late join");
+
+            TestPeer peer = null;
+            ConnectionResult completed = null;
+            string failure = null;
+
+            void Build(ConnectionResult result)
+            {
+                var built = new TestPeer
+                {
+                    Transport = transport,
+                    NetworkService = new KlothoNetworkService(),
+                    Engine = new KlothoEngine(_simulationConfig, _sessionConfigFactory()),
+                    Simulation = new TestSimulation { UseDeterministicHash = deterministicHash },
+                };
+                built.NetworkService.InitializeFromConnection(result, _commandFactory, _logger);
+                built.NetworkService.SeedLateJoinPlayers(result.LateJoinPayload);
+                built.Engine.Initialize(built.Simulation, built.NetworkService, _logger);
+                built.Engine.SetCommandFactory(_commandFactory);
+                built.NetworkService.SubscribeEngine(built.Engine);
+                built.Engine.SeedLateJoinFullState(result.LateJoinPayload);
+                built.Simulation.AlignTick(built.Engine.CurrentTick);
+                peer = built;
+            }
+
+            var connection = KlothoConnection.Connect(transport, "localhost", 7777,
+                onCompleted: result =>
+                {
+                    if (insideConnectionCallback)
+                        Build(result);
+                    else
+                        completed = result;
+                },
+                onFailed: ex => failure = ex.Message,
+                logger: _logger);
+            for (int i = 0; i < 60 && peer == null && completed == null && failure == null; i++)
+            {
+                _host.NetworkService.Update();
+                foreach (var guest in _guests)
+                {
+                    if (guest.Transport.IsConnected)
+                        guest.NetworkService.Update();
+                }
+                connection.Update();
+            }
+            Assert.IsNull(failure, "the late-join connection failed");
+            if (completed != null)
+                Build(completed);
+            Assert.IsNotNull(peer, "the late-join connection did not complete");
+
+            _guests.Add(peer);
+            return peer;
+        }
+
+        // A disconnected guest that comes back the way KlothoSession rebuilds one from a KlothoConnection: a new
+        // connection presents the guest's reconnect credentials and completes on the host's accept and full state,
+        // and a new peer then subscribes its transport and seeds its roster, engine and full state in one step.
+        // insideConnectionCallback has the same meaning as in ConnectLateJoinGuest. The new peer takes the old
+        // one's place in Guests.
+        public TestPeer ColdReconnectGuest(TestPeer disconnected, TestTransport transport, bool insideConnectionCallback, bool deterministicHash)
+        {
+            Assert.IsFalse(disconnected.Transport.IsConnected, "the guest must be disconnected to reconnect");
+
+            var credentials = new PersistedReconnectCredentials
+            {
+                RemoteAddress = "localhost",
+                RemotePort = 7777,
+                SessionMagic = (long)_sessionMagicField.GetValue(disconnected.NetworkService),
+                LocalPlayerId = disconnected.LocalPlayerId,
+                ReconnectTimeoutMs = _sessionConfigFactory().ReconnectTimeoutMs,
+            };
+
+            TestPeer peer = null;
+            ConnectionResult completed = null;
+            string failure = null;
+
+            void Build(ConnectionResult result)
+            {
+                var built = new TestPeer
+                {
+                    Transport = transport,
+                    NetworkService = new KlothoNetworkService(),
+                    Engine = new KlothoEngine(_simulationConfig, _sessionConfigFactory()),
+                    Simulation = new TestSimulation { UseDeterministicHash = deterministicHash },
+                };
+                built.NetworkService.InitializeFromConnection(result, _commandFactory, _logger);
+                built.NetworkService.SeedReconnectPlayers(result.ReconnectPayload);
+                built.Engine.Initialize(built.Simulation, built.NetworkService, _logger);
+                built.Engine.SetCommandFactory(_commandFactory);
+                built.NetworkService.SubscribeEngine(built.Engine);
+                built.Engine.SeedReconnectFullState(result.ReconnectPayload);
+                built.Simulation.AlignTick(built.Engine.CurrentTick);
+                peer = built;
+            }
+
+            var connection = KlothoConnection.Reconnect(transport, credentials,
+                onCompleted: result =>
+                {
+                    if (insideConnectionCallback)
+                        Build(result);
+                    else
+                        completed = result;
+                },
+                onFailed: ex => failure = ex.Message,
+                logger: _logger);
+            for (int i = 0; i < 60 && peer == null && completed == null && failure == null; i++)
+            {
+                _host.NetworkService.Update();
+                foreach (var guest in _guests)
+                {
+                    if (guest.Transport.IsConnected)
+                        guest.NetworkService.Update();
+                }
+                connection.Update();
+            }
+            Assert.IsNull(failure, "the reconnect failed");
+            if (completed != null)
+                Build(completed);
+            Assert.IsNotNull(peer, "the reconnect did not complete");
+
+            _guests[_guests.IndexOf(disconnected)] = peer;
+            return peer;
         }
 
         // ── Assertion helpers ──

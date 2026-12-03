@@ -551,6 +551,7 @@ namespace xpTURN.Klotho.Network
         // Reliable command submit — tick-less, reliably-ordered. No _unackedInputs queue: the transport
         // guarantees delivery, and the command tracker re-submits across a reconnect to cover in-flight
         // loss. The server assigns the execution tick on arrival (its reliable inbox in ServerInputCollector).
+        // Only an IReliableCommand is accepted: the server disconnects a client that submits any other kind.
         public void SendReliableCommand(ICommand command)
         {
             int cmdSize = command.GetSerializedSize();

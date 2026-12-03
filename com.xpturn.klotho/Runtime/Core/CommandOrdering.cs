@@ -16,6 +16,12 @@ namespace xpTURN.Klotho.Core
     /// SCOPE: this compares two system/reliable commands only. The player-vs-system phase
     /// ("players first") and player-vs-player (PlayerId) ordering remain in each sort site as a
     /// separate invariant.
+    ///
+    /// A ServerDriven client takes a tick's confirmed commands in this order and drops a reliable
+    /// command whose SequenceNumber is not above the last one it took from that player. The server
+    /// therefore places a player's reliable commands so that the ones sharing a tick sort in sequence
+    /// order (ServerInputCollector.CollectTickInputs): a command that would sort before the one placed
+    /// last waits for the next tick.
     /// </summary>
     public static class CommandOrdering
     {

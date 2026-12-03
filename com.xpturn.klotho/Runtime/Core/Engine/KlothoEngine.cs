@@ -1713,6 +1713,9 @@ namespace xpTURN.Klotho.Core
 
         internal bool IsReliableDuplicate(int playerId, int sequenceNumber) => _inputBuffer.IsReliableDuplicate(playerId, sequenceNumber);
 
+        // The latest tick the input buffer holds a command for.
+        internal int NewestBufferedTick => _inputBuffer.NewestTick;
+
         private int SentReliableAt(int tick) => _sentReliablePerTick.TryGetValue(tick, out int n) ? n : 0;
 
         public void EscalateExtraDelay(int step, int max)

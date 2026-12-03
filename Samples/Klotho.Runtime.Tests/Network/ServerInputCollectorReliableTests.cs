@@ -129,5 +129,149 @@ namespace xpTURN.Klotho.Tests.Network
             Assert.IsTrue(c.TryAcceptReliable(0, 0, 0, new FakeReliable { SequenceNumber = 0 }), "sequence 0 is new again");
             Assert.AreEqual(1, Pending(c, 6, 0));
         }
+
+        // ── a player's commands whose ordering keys sort against their sequence ──
+        // A client takes a tick's commands in ordering-key order and drops a reliable command whose sequence is not
+        // above the last one it took from that player. A player's command that would sort before the one placed last
+        // on a tick waits for the next tick, and so do the player's commands after it.
+
+        private sealed class OrderedFake : CommandBase, IReliableCommand
+        {
+            private readonly int _typeId;
+            private readonly int _orderKey;
+
+            public OrderedFake(int typeId, int orderKey)
+            {
+                _typeId = typeId;
+                _orderKey = orderKey;
+            }
+
+            public override int CommandTypeId => _typeId;
+            public int OrderKey => _orderKey;
+            public int SequenceNumber { get; set; }
+            protected override void SerializeData(ref SpanWriter writer) { }
+            protected override void DeserializeData(ref SpanReader reader) { }
+        }
+
+        // X sorts before Y by type id, Y before Z by OrderKey.
+        private static OrderedFake X(int seq) => new OrderedFake(4241, 0) { SequenceNumber = seq };
+        private static OrderedFake Y(int seq) => new OrderedFake(4243, 0) { SequenceNumber = seq };
+        private static OrderedFake Z(int seq) => new OrderedFake(4244, 1) { SequenceNumber = seq };
+
+        private const int Player = 1;
+
+        private static ServerInputCollector Holding(params OrderedFake[] commands)
+        {
+            var c = NewCollector(peerId: 0, playerId: Player);
+            foreach (var cmd in commands)
+                Assert.IsTrue(c.TryAcceptReliable(0, Player, cmd.SequenceNumber, cmd));
+            return c;
+        }
+
+        // The player's reliable commands placed on the tick, in placement order.
+        private static List<ICommand> Placed(ServerInputCollector c, int tick, int playerId = Player)
+        {
+            var placed = new List<ICommand>();
+            foreach (var cmd in c.CollectTickInputs(tick))
+                if (cmd is IReliableCommand && cmd.PlayerId == playerId)
+                    placed.Add(cmd);
+            return placed;
+        }
+
+        [Test]
+        public void ACommandSortingBeforeThePlacedOne_WaitsForTheNextTick()
+        {
+            var y0 = Y(0);
+            var x1 = X(1);
+            var c = Holding(y0, x1);
+
+            CollectionAssert.AreEqual(new ICommand[] { y0 }, Placed(c, 10));
+            CollectionAssert.AreEqual(new ICommand[] { x1 }, Placed(c, 11));
+            Assert.AreEqual(11, x1.Tick, "the deferred command is stamped with the tick it is placed on");
+        }
+
+        [Test]
+        public void ACommandSortingAfterTheOneThatWaits_WaitsWithIt()
+        {
+            var y0 = Y(0);
+            var x1 = X(1);
+            var z2 = Z(2);
+            var c = Holding(y0, x1, z2);
+
+            CollectionAssert.AreEqual(new ICommand[] { y0 }, Placed(c, 10), "the later sequence is not placed ahead of the one that waits");
+            CollectionAssert.AreEqual(new ICommand[] { x1, z2 }, Placed(c, 11));
+        }
+
+        [Test]
+        public void ACommandWhoseOrderKeySortsBeforeThePlacedOne_WaitsForTheNextTick()
+        {
+            var z0 = Z(0);
+            var y1 = Y(1);
+            var c = Holding(z0, y1);
+
+            CollectionAssert.AreEqual(new ICommand[] { z0 }, Placed(c, 10));
+            CollectionAssert.AreEqual(new ICommand[] { y1 }, Placed(c, 11));
+        }
+
+        [Test]
+        public void CommandsSortingInSequenceOrder_ShareATick()
+        {
+            var x0 = X(0);
+            var y1 = Y(1);
+            var z2 = Z(2);
+            var c = Holding(x0, y1, z2);
+
+            CollectionAssert.AreEqual(new ICommand[] { x0, y1, z2 }, Placed(c, 10));
+        }
+
+        // The payload PlayerId is the client's and is not trusted; the player id the collector stamps is 1 here.
+        [Test]
+        public void CommandsOfOneTypeInSequenceOrder_ShareATick_WhateverPlayerIdTheyCarry()
+        {
+            var c = NewCollector(peerId: 0, playerId: Player);
+            for (int seq = 0; seq < 64; seq++)
+                Assert.IsTrue(c.TryAcceptReliable(0, Player, seq, new OrderedFake(4243, 0) { PlayerId = 0, SequenceNumber = seq }));
+
+            Assert.AreEqual(64, Placed(c, 10).Count);
+            Assert.AreEqual(0, Placed(c, 11).Count);
+        }
+
+        [Test]
+        public void CommandsHeldByThePlacementFloor_KeepTheirSequenceOrder()
+        {
+            var y0 = Y(0);
+            var x1 = X(1);
+            var c = Holding(y0, x1);
+            c.SetReliablePlacementFloor(Player, 12);
+
+            Assert.AreEqual(0, Placed(c, 10).Count);
+            Assert.AreEqual(0, Placed(c, 11).Count);
+            CollectionAssert.AreEqual(new ICommand[] { y0 }, Placed(c, 12));
+            CollectionAssert.AreEqual(new ICommand[] { x1 }, Placed(c, 13));
+        }
+
+        [Test]
+        public void APlayerWhoseCommandWaits_DoesNotHoldBackAnotherPlayer()
+        {
+            var c = new ServerInputCollector();
+            c.Configure(new Dictionary<int, int> { { 0, 1 }, { 1, 2 } });
+            c.AddPlayer(1);
+            c.AddPlayer(2);
+            var y0 = Y(0);
+            var x1 = X(1);
+            var other0 = Y(0);
+            var other1 = Y(1);
+            Assert.IsTrue(c.TryAcceptReliable(0, 1, 0, y0));
+            Assert.IsTrue(c.TryAcceptReliable(0, 1, 1, x1));
+            Assert.IsTrue(c.TryAcceptReliable(1, 2, 0, other0));
+            Assert.IsTrue(c.TryAcceptReliable(1, 2, 1, other1));
+
+            var tick10 = c.CollectTickInputs(10);
+            CollectionAssert.Contains(tick10, y0);
+            CollectionAssert.DoesNotContain(tick10, x1);
+            CollectionAssert.Contains(tick10, other0);
+            CollectionAssert.Contains(tick10, other1);
+            CollectionAssert.Contains(c.CollectTickInputs(11), x1);
+        }
     }
 }

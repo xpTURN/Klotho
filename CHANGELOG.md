@@ -1,5 +1,130 @@
 # Changelog
 
+## [0.16.5] - 2026-12-03
+
+### Security — a server-driven server takes only reliable commands through `ReliableCommandSubmit`
+
+- **What was wrong.**
+  - On `ReliableCommandSubmit` a server-driven server refused only a system command that is not a reliable
+    command, such as `PlayerJoin`. A command that is not a system command at all — an `EmptyCommand` or a
+    game's slot command — passed, was taken with sequence number 0 and placed on the next tick beside the
+    player's own slot input. The server ran both. A client keeps one command per player in a tick's slot, so it
+    ran one of them, warned `Command lookup mismatch`, and its state could differ from the server's — in our
+    test every client desynced, the sender included. Reported by @Muteless in #19.
+  - The sequence number 0 such a command was taken with became the player's last one on the server, so the
+    player's first real reliable command, which carries 0, was dropped as a duplicate.
+- **What changed.**
+  - The server disconnects a client that submits, through `ReliableCommandSubmit`, a command that is not an
+    `IReliableCommand` — as it already did for a system command there, and as its per-tick input does for a
+    command that belongs on `ReliableCommandSubmit`. An honest client submits nothing else there: `IssueOnce`
+    is the only engine path to it.
+  - The XML documentation of `IServerDrivenNetworkService.SendReliableCommand` says so.
+- **Compatibility.** The wire format does not change, and only the server needs this build. Game code that
+  calls `SendReliableCommand` directly with a command that is not an `IReliableCommand` is now disconnected:
+  send it through `InputCommand`, or make it an `IReliableCommand` and issue it through `IssueOnce`.
+
+### Fixed
+
+- **A player's reliable commands that share a server-driven tick all run on every client.** A server-driven
+  server placed the reliable commands a player submitted between two of its ticks on the next tick, and a
+  tick's commands run in ordering-key order — `OrderKey`, then `CommandTypeId`, then player, then
+  `SequenceNumber`. A client drops a reliable command whose sequence number is not above the last one it took
+  from that player, in that order. So when a later command sorted before an earlier one — by a lower
+  `OrderKey` or type id — every client dropped the earlier one, which the server had run: it warned
+  `Command lookup mismatch`, and its state could differ from the server's. Two `IssueOnce` calls in one frame
+  were enough — in the Brawler sample, placing a building and then using a consumable — and so were commands
+  a lost packet held back, commands that arrived while the server stalled, and commands held for a late
+  joiner's join tick. Reported by @Muteless in #20.
+  - The server now places a player's commands on a tick only while each sorts after the one placed before it.
+    The first that would sort before it, and the player's commands after it, wait for the next tick. A
+    player's reliable commands therefore run in the order the player issued them, possibly over more than one
+    tick: two issued in one frame against their sort order run a tick apart. Other players' commands are not
+    held back, and each deferral is logged at debug level. The wire format and the ordering do not change,
+    and only the server needs this build.
+  - Peer-to-peer gives no such guarantee: a player's reliable commands that share a tick run in ordering-key
+    order there.
+- **A peer-to-peer late joiner, reconnected or resynced guest, or spectator keeps all of a player's reliable
+  commands.** A peer-to-peer host sends a late joiner, a reconnected guest and a resynced guest the ticks they
+  missed, and a spectator every tick, as batches that held each tick's commands in ordering-key order. The peer
+  drops a reliable command whose sequence number is not above the last one it took from that player, in that
+  order. So when two of a player's reliable commands shared a tick and the later sorted before the earlier — by
+  a lower `OrderKey` or type id — that peer dropped the earlier one, which the players had run, and its state
+  could differ from theirs: a guest desynced, and a spectator, which sends no state hash, diverged without a
+  warning.
+  - The host now writes each tick's system commands by player and sequence number, and the peer sorts them
+    again before running them. The wire format and the order commands run in do not change, and only the host
+    needs this build.
+- **A peer-to-peer late joiner holds its `PlayerJoinCommand` once.** A peer-to-peer host sends a late joiner's
+  `PlayerJoinCommand` to every peer, the late joiner included, and again in the late joiner's catch-up, which
+  runs up to the join tick. A late joiner that took both — as when the session is created inside the
+  connection's completion callback — held the command twice on its join tick and ran it twice, and so did a
+  resynced guest whose catch-up reached another player's join tick, as with a short `LateJoinDelayTicks`. The
+  engine's own join handling — the roster, the participant slot and `OnPlayerJoinedWorld` — ran once
+  regardless, but a game command system that reacts to `PlayerJoinCommand` ran twice on that peer, and its
+  state could differ from the other peers'.
+  - A peer now keeps one `PlayerJoinCommand` per joining player on a tick and drops a second. The wire format
+    does not change; the change is on the receiving side, so every peer needs this build.
+- **A peer-to-peer guest that resyncs or reconnects, and a late joiner, keep verifying.** A peer-to-peer host
+  follows a full state with a catch-up: the inputs of the ticks from there on, sent as the host verifies them.
+  The catch-up of a resync and of a reconnect ended at the host's own input lead — its tick plus
+  `InputDelayTicks` plus its extra delay — and a late joiner's at its join tick. The commands the host had
+  already sent out for later ticks were not in it, and the peer did not hold them: a resync clears the guest's
+  input buffer, and a reconnecting or late-joining peer was not connected when they went out. The peer's
+  verified tick then stopped for good where the catch-up ended, with no error, while the peer kept predicting:
+  - after a resync or a reconnect while another player's input lead was longer than the host's — an extra
+    delay two ticks above the host's was enough, which is what a late joiner and a reconnected guest are given
+    while the host stays at 0 when the round-trip time measures as 0 ms;
+  - after a resync or a reconnect within `LateJoinDelayTicks` of a late join, whose pre-join empty input and
+    `PlayerJoinCommand` lay past the catch-up. A guest that resynced before the join tick also never ran the
+    join, and the new player was missing from its roster;
+  - after a late joiner's own resync before its join tick;
+  - after a late join into a session whose input lead is longer than `LateJoinDelayTicks` — with the defaults,
+    an extra delay of eight ticks or more on every player.
+  - The host now sends a resynced guest every command it holds from the full state's tick on, verified or not,
+    in one batch right behind the full state, so the guest holds a pending `PlayerJoinCommand` before it runs
+    the join tick. A peer whose earlier catch-up is still running gets verified ticks only, through the
+    newest tick the host holds a command for.
+  - The catch-up of a reconnect and of a late join now runs through the newest tick the host held a command
+    for when it served the full state. The join tick does not change.
+  - One case stays open. A guest that reconnects before another player's join tick, over a link with a few
+    ticks of latency, can predict past the join tick before the catch-up brings the join; it keeps verifying,
+    and runs the join only when a desync recovery rolls it back. Before this build that guest stopped verifying.
+  - The wire format does not change, and only the host needs this build.
+
+### Tests
+
+- **Each change is under test.** Forty-six new dotnet tests; thirty-seven fail on 0.16.4. End to end, with
+  every node hashing the commands it runs: a client that submits an `EmptyCommand` or a slot command through
+  `ReliableCommandSubmit` is disconnected while the other client keeps receiving verified ticks, and no client
+  desyncs; five pairs of reliable commands whose second sorts before its first all run with no client
+  desynced; and two `IssueOnce` calls in one frame — the second sorting before the first by type id, or by
+  `OrderKey` — run in the order they were issued, with no client desynced. On the server's collector: a
+  command sorting before the one placed waits for the next tick, a later command sorting after it waits with
+  it rather than going ahead, the same holds across `OrderKey`s and under a late joiner's placement floor, and
+  another player's commands are not held back. The rest pin what must not change: commands that sort in
+  sequence order share a tick, and 64 commands of one type share a tick whatever player id they carry.
+- **Peer-to-peer catch-up and spectating.** A host's batch writes a player's two reliable commands in sequence
+  order when they sort against it, by type id or by `OrderKey`. A resynced guest, a late joiner, a reconnected
+  guest and a spectator each keep both commands and run their tick with the host's command list, and the
+  resynced and reconnected guests do not desync. A late joiner runs every caught-up tick with the host's command
+  list, its join tick and a tick that three players' reliable commands share included.
+- **Peer-to-peer join commands.** A buffer keeps one join of a player on a tick, reports the second stored, and
+  keeps joins of two players on a tick and of one player on two ticks. A late joiner — joining through the
+  message handshake, or built from a connection inside its completion callback or after its poll — and a
+  resynced guest whose catch-up reaches another player's join tick each hold that join once and run the join tick
+  with the host's command list, and the late joiners built from a connection, hashing the commands they run, do
+  not desync.
+- **Peer-to-peer full state.** A guest that resyncs keeps verifying with the host when another player's
+  input lead, or its own, is two ticks longer than the host's, after another guest reconnected, and after a late
+  join; a guest that resyncs before a pending join tick holds the join once, runs it once and has the host's
+  roster, on a link without latency and on one three frames slow. A reconnected guest — through the message
+  handshake, and rebuilt from a connection inside its completion callback or after its poll — keeps verifying
+  past a longer lead, and the guest rebuilt from a connection past a pending join, which it runs once. A late
+  joiner keeps verifying when the players' lead reaches past its join tick, and one that resyncs before its
+  join tick runs its join once. The rest pin what must not change: the join tick stays `LateJoinDelayTicks`
+  ahead, resyncs and reconnects with no longer lead keep verifying, and a peer in catch-up mode that requests a
+  full state never verifies a tick the host has not verified.
+
 ## [0.16.4] - 2026-12-02
 
 ### Security — a peer-to-peer host bounds a guest's commands and takes from a guest only what a guest sends

@@ -10,10 +10,27 @@ using xpTURN.Klotho.Helper.Tests;
 
 namespace xpTURN.Klotho.Network.Tests
 {
+    // Reliable commands that sort around InboundProbeReliableCommand (9405, OrderKey 0): this one before it by
+    // type id, the next one after both by OrderKey.
+    [KlothoSerializable(9400)]
+    public partial class EarlierTypeReliableCommand : CommandBase, IReliableCommand
+    {
+        [KlothoOrder(0)] public int SequenceNumber { get; set; }
+        public int OrderKey => 0;
+    }
+
+    [KlothoSerializable(9406)]
+    public partial class HigherKeyReliableCommand : CommandBase, IReliableCommand
+    {
+        [KlothoOrder(0)] public int SequenceNumber { get; set; }
+        public int OrderKey => 1;
+    }
+
     /// <summary>
     /// Server-driven, end to end: a server and two real clients over TestTransport, through the handshake into
     /// Playing. A client that sends a command kind its path does not carry is disconnected and the other client
     /// never sees the command; an honest reliable command still runs, and still goes through the entitlement gate.
+    /// A player's reliable commands run in the order the player issued them, on the server and on every client.
     /// The fixture helpers follow the Brawler EditMode ServerDrivenIntegrationTests.
     /// </summary>
     [TestFixture]
@@ -48,6 +65,8 @@ namespace xpTURN.Klotho.Network.Tests
         private CommandFactory _commandFactory;
         private Peer _server;
         private readonly List<Peer> _clients = new List<Peer>();
+        // Every node's simulation hashes the commands it runs, so a command one client drops desyncs it.
+        private bool _commandHash;
 
         [SetUp]
         public void SetUp()
@@ -58,6 +77,7 @@ namespace xpTURN.Klotho.Network.Tests
             _commandFactory = new CommandFactory();
             _clients.Clear();
             _server = null;
+            _commandHash = false;
         }
 
         [TearDown]
@@ -67,7 +87,7 @@ namespace xpTURN.Klotho.Network.Tests
 
         private void CreateServer(int maxPlayers = 4, int minPlayers = 2, int countdownMs = 0)
         {
-            var peer = new Peer { Transport = new TestTransport(), Simulation = new TestSimulation() };
+            var peer = new Peer { Transport = new TestTransport(), Simulation = new TestSimulation { UseDeterministicHash = _commandHash } };
             var service = new ServerNetworkService();
             service.Initialize(peer.Transport, _commandFactory, _log);
             peer.NetworkService = service;
@@ -92,7 +112,7 @@ namespace xpTURN.Klotho.Network.Tests
 
         private Peer AddClient()
         {
-            var peer = new Peer { Transport = new TestTransport(), Simulation = new TestSimulation() };
+            var peer = new Peer { Transport = new TestTransport(), Simulation = new TestSimulation { UseDeterministicHash = _commandHash } };
             var service = new ServerDrivenClientService();
             service.Initialize(peer.Transport, _commandFactory, _log);
             peer.NetworkService = service;
@@ -187,8 +207,9 @@ namespace xpTURN.Klotho.Network.Tests
             return log;
         }
 
-        private (Peer sender, Peer other, VerifiedLog otherSees) Playing()
+        private (Peer sender, Peer other, VerifiedLog otherSees) Playing(bool commandHash = false)
         {
+            _commandHash = commandHash;
             CreateServer();
             var sender = AddClient();
             var other = AddClient();
@@ -204,6 +225,14 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.Greater(otherSees.LastTick, sentAtTick + 10, "the other client keeps receiving verified ticks");
             CollectionAssert.DoesNotContain(Roster(_server.Engine), Ghost, "no ghost in the server's roster");
             CollectionAssert.DoesNotContain(Roster(other.Engine), Ghost, "no ghost in the other client's roster");
+        }
+
+        // A client that resimulates a confirmed tick with fewer commands than the server ran warns of the lookup
+        // mismatch; under the command hash its state hash then differs from the server's.
+        private void AssertNoClientDesynced()
+        {
+            Assert.IsFalse(_log.Contains(KLogLevel.Warning, "Command lookup mismatch"), "no client runs fewer commands than the server");
+            Assert.IsFalse(_log.Contains(KLogLevel.Error, "Determinism failure"), "no client desyncs");
         }
 
         // ── a client sends a command kind its path does not carry ──
@@ -249,6 +278,49 @@ namespace xpTURN.Klotho.Network.Tests
             AssertSenderCutOff_OthersUnaffected(sender, other, otherSees, drops, sentAt);
             Assert.IsFalse(otherSees.Contains(typeof(InboundProbeReliableCommand), sender.LocalPlayerId),
                 "the gated command never runs");
+        }
+
+        // A slot command on ReliableCommandSubmit would run on the server beside the player's slot input of that tick,
+        // while a client keeps one command per player slot.
+        [Test]
+        public void Client_EmptyCommandThroughReliableSubmit_IsDisconnected()
+        {
+            var (sender, other, otherSees) = Playing();
+            int drops = _server.Transport.DisconnectPeerCallCount, sentAt = _server.Engine.CurrentTick;
+
+            ((ServerDrivenClientService)sender.NetworkService).SendReliableCommand(
+                new EmptyCommand { PlayerId = sender.LocalPlayerId });
+            Tick(40);
+
+            AssertSenderCutOff_OthersUnaffected(sender, other, otherSees, drops, sentAt);
+        }
+
+        [Test]
+        public void Client_GameSlotCommandThroughReliableSubmit_IsDisconnected()
+        {
+            var (sender, other, otherSees) = Playing();
+            int drops = _server.Transport.DisconnectPeerCallCount, sentAt = _server.Engine.CurrentTick;
+
+            ((ServerDrivenClientService)sender.NetworkService).SendReliableCommand(
+                new StopCommand { PlayerId = sender.LocalPlayerId });
+            Tick(40);
+
+            AssertSenderCutOff_OthersUnaffected(sender, other, otherSees, drops, sentAt);
+            Assert.IsFalse(otherSees.Contains(typeof(StopCommand), sender.LocalPlayerId), "the slot command never runs");
+        }
+
+        [Test]
+        public void Client_SlotCommandThroughReliableSubmit_DesyncsNoClient()
+        {
+            var (sender, _, otherSees) = Playing(commandHash: true);
+            int sentAt = _server.Engine.CurrentTick;
+
+            ((ServerDrivenClientService)sender.NetworkService).SendReliableCommand(
+                new EmptyCommand { PlayerId = sender.LocalPlayerId });
+            Tick(40);
+
+            Assert.Greater(otherSees.LastTick, sentAt + 10, "the other client keeps receiving verified ticks");
+            AssertNoClientDesynced();
         }
 
         // ── an honest reliable command ──
@@ -621,6 +693,79 @@ namespace xpTURN.Klotho.Network.Tests
 
             Tick(40);
             Assert.IsTrue(bSees.Contains(typeof(InboundProbeReliableCommand), a.LocalPlayerId), "the command runs");
+        }
+
+        // ── a player's reliable commands whose ordering keys sort against their sequence ──
+        // A client takes a tick's commands in ordering-key order and drops a reliable command whose sequence is not
+        // above the last one it took from that player. The server therefore places a command that would sort before
+        // the player's command already placed on a tick on the next tick: every command runs, in the order the
+        // player issued them, and no client desyncs.
+
+        private static int CountOf(VerifiedLog log, Type type, int playerId)
+        {
+            int count = 0;
+            foreach (var entry in log.Entries)
+                if (entry.Type == type && entry.PlayerId == playerId)
+                    count++;
+            return count;
+        }
+
+        private static int TickOf(VerifiedLog log, Type type, int playerId)
+            => log.Entries.Find(e => e.Type == type && e.PlayerId == playerId).Tick;
+
+        [Test]
+        public void ReliablePairsSortingAgainstTheirSequence_AllRun_AndNoClientDesyncs()
+        {
+            var (sender, _, otherSees) = Playing(commandHash: true);
+            int senderId = sender.LocalPlayerId;
+            int drops = _server.Transport.DisconnectPeerCallCount;
+            var service = (ServerDrivenClientService)sender.NetworkService;
+
+            for (int k = 0; k < 5; k++)
+            {
+                service.SendReliableCommand(new InboundProbeReliableCommand { PlayerId = senderId, SequenceNumber = 2 * k });
+                service.SendReliableCommand(new EarlierTypeReliableCommand { PlayerId = senderId, SequenceNumber = 2 * k + 1 });
+            }
+            Tick(40);
+
+            Assert.AreEqual(0, _server.Transport.DisconnectPeerCallCount - drops, "honest reliable commands do not disconnect");
+            Assert.AreEqual(5, CountOf(otherSees, typeof(InboundProbeReliableCommand), senderId), "the server runs every command");
+            Assert.AreEqual(5, CountOf(otherSees, typeof(EarlierTypeReliableCommand), senderId), "the server runs every command");
+            AssertNoClientDesynced();
+        }
+
+        [Test]
+        public void TwoIssueOnceCallsSortingAgainstTheirOrder_RunInIssueOrder_AndNoClientDesyncs()
+        {
+            var (sender, _, otherSees) = Playing(commandHash: true);
+            int senderId = sender.LocalPlayerId;
+
+            sender.Engine.IssueOnce(() => new InboundProbeReliableCommand());
+            sender.Engine.IssueOnce(() => new EarlierTypeReliableCommand());
+            Tick(40);
+
+            Assert.IsTrue(otherSees.Contains(typeof(InboundProbeReliableCommand), senderId), "the command issued first runs");
+            Assert.IsTrue(otherSees.Contains(typeof(EarlierTypeReliableCommand), senderId), "the command issued second runs");
+            Assert.Less(TickOf(otherSees, typeof(InboundProbeReliableCommand), senderId),
+                TickOf(otherSees, typeof(EarlierTypeReliableCommand), senderId), "the command issued first runs first");
+            AssertNoClientDesynced();
+        }
+
+        [Test]
+        public void TwoIssueOnceCallsWhoseOrderKeysSortAgainstTheirOrder_RunInIssueOrder_AndNoClientDesyncs()
+        {
+            var (sender, _, otherSees) = Playing(commandHash: true);
+            int senderId = sender.LocalPlayerId;
+
+            sender.Engine.IssueOnce(() => new HigherKeyReliableCommand());
+            sender.Engine.IssueOnce(() => new InboundProbeReliableCommand());
+            Tick(40);
+
+            Assert.IsTrue(otherSees.Contains(typeof(HigherKeyReliableCommand), senderId), "the command issued first runs");
+            Assert.IsTrue(otherSees.Contains(typeof(InboundProbeReliableCommand), senderId), "the command issued second runs");
+            Assert.Less(TickOf(otherSees, typeof(HigherKeyReliableCommand), senderId),
+                TickOf(otherSees, typeof(InboundProbeReliableCommand), senderId), "the command issued first runs first");
+            AssertNoClientDesynced();
         }
 
         // ── a ready after the match started ──

@@ -63,6 +63,12 @@ namespace xpTURN.Klotho.Helper.Tests
 
         public void Initialize() { CurrentTick = 0; _deterministicState = 0; }
 
+        /// <summary>
+        /// The full state here carries no tick, so a fresh simulation that restores one is set to the tick it was
+        /// taken at; its snapshots are then keyed as the other peers' are.
+        /// </summary>
+        public void AlignTick(int tick) => CurrentTick = tick;
+
         public void Tick(List<ICommand> commands)
         {
             // Save state before Tick for rollback restoration

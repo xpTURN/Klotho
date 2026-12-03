@@ -31,6 +31,8 @@ namespace xpTURN.Klotho.Network
         /// <summary>
         /// Client → server: submit a reliable command, reliably-ordered and tick-less — the server
         /// assigns the execution tick on arrival. The server implementation is a no-op (never submits).
+        /// Only an <see cref="xpTURN.Klotho.Core.IReliableCommand"/> may be submitted: the server
+        /// disconnects a client that submits any other kind of command.
         /// </summary>
         void SendReliableCommand(ICommand command);
 
