@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.16.6] - 2026-12-03
+
+### Fixed
+
+- **Every peer-to-peer peer keeps verifying after a corrective reset.** When a guest's resyncs fail, a
+  peer-to-peer host — on the recovery ladder's third rung — broadcasts its state at its current tick as a
+  corrective reset and applies it itself. Every peer, the host included, then cleared its input buffer. Each
+  player had already sent its inputs for the ticks from the reset tick up to its input lead, and no peer held
+  them any more, so every peer's verified tick stopped for good one tick before the reset, with no error, while
+  it kept predicting; no sync hash, failure report or abort followed. A `PlayerJoinCommand` the host held for a
+  later join tick was cleared too, and that join never ran.
+  - Every peer now keeps the inputs of the reset tick and later and drops only those before it, whose effect the
+    state holds. Each input a peer keeps is its own or one the host holds and relays, so the peers keep
+    agreeing, and an input already sent for one of those ticks stays the one every peer runs.
+  - A late joiner, a reconnected or resynced guest the host is still catching up, and a spectator now get their
+    ticks from the reset tick on, starting with the first batch the host sends after the reset. Before this
+    build the host no longer held the inputs of the tick it was to send them next, could never build their
+    batch, and they stopped as well.
+  - The wire format does not change. The host and every guest need this build: with only the host updated, the
+    host keeps verifying and the guests stop as before.
+- **A peer-to-peer late joiner keeps verifying after a desync recovery.** A late joiner starts from the host's
+  full state and runs the ticks it missed in catch-up mode. Its own inputs start at the tick that mode ends,
+  while its roster holds it from the full state's tick on. Until its first sync check matched, a desync recovery
+  rolled it back to the full state's tick, where it held no input of its own and none would come: its verified
+  tick stopped for good, with no error. In our test a late joiner saw such a desync when another guest resynced
+  over a link three frames slow, with every peer hashing the commands it runs.
+  - A desync recovery now rolls a peer-to-peer late joiner back no earlier than the tick its catch-up mode
+    ended; the ticks before it ran on verified inputs only, on top of the full state. A late joiner whose
+    catch-up mode ended at the full state's tick — its first batch reached it after its first update — was not
+    affected.
+  - A game that calls `RequestRollback` on a late joiner with a tick before that one can still stop it.
+  - The wire format does not change; the change is on the late joiner's side.
+
+### Tests
+
+- **Peer-to-peer corrective reset and late-joiner rollback.** Twenty-two new dotnet tests; twenty fail on
+  0.16.5. After a corrective reset the host and both guests keep verifying with no error: on a plain session,
+  where the guest resets its match once and requests no resync; over a link three frames slow; with a guest
+  whose input lead is two ticks longer than the host's; with the host, or a guest, three frames behind the
+  others; and with inputs that differ from frame to frame, hashed into the state, where no peer desyncs. A join
+  pending at the reset is held once by the host and run once by each guest, whose roster is the host's — also
+  by a resyncing guest while its catch-up and a late joiner's are still registered — and a spectator keeps up.
+  A reset reached through a guest's failed resync, and a second reset reached through failure reports, leave
+  every peer verifying. After a reset at an odd tick — the second tick of a two-tick input batch — the first
+  batch the host sends starts at the reset tick and no batch fails to serialize, with a spectator and with a
+  registered catch-up; after a reset at an even tick it is a whole batch from the reset tick. A late joiner
+  that sees a desync before its first sync check rolls back to the tick its catch-up mode ended and keeps
+  verifying, and its desync-recovery target is that tick. The rest pin what must not change: a late joiner on a
+  slow link ends catch-up mode at its full state's tick, keeps verifying after a rollback there, and its target
+  moves on with the first sync check that matches; and a late joiner with no known-good tick is given no
+  desync-recovery target when its catch-up mode ends.
+
 ## [0.16.5] - 2026-12-03
 
 ### Security — a server-driven server takes only reliable commands through `ReliableCommandSubmit`

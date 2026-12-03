@@ -1319,6 +1319,8 @@ ApplyFullState (ApplyReason.CorrectiveReset):
 
 The cooldown (`CorrectiveResetCooldownMs`, default 5000ms) prevents broadcast storms under persistent divergence. Guests receive `FullStateKind.CorrectiveReset` via `OnFullStateReceived` and apply with `ApplyReason.CorrectiveReset` (retreat allowed). `OnMatchReset` only fires when the post-restore hash matches the broadcast hash — on mismatch, the mid-match desync pipeline retries.
 
+A corrective reset keeps every peer's inputs at the reset tick and later and drops only those before it — each is the peer's own or one the host holds and relays, so the peers keep agreeing — and a catch-up or a spectator the host is already serving resumes at the reset tick. Every other full state clears the receiver's input buffer, and the catch-up that follows it brings back what the host holds.
+
 ### 9.4.3 Chain Stall Watchdog (peer-local)
 
 ```text

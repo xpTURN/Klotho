@@ -45,6 +45,17 @@ namespace xpTURN.Klotho.Network
                 StaticFingerprint = (_engine as KlothoEngine)?.GetLocalStaticFingerprint() ?? 0,
             };
             BroadcastMessagePooled(msg, DeliveryMethod.ReliableOrdered);
+
+            // A corrective reset keeps the inputs at `tick` and later on every peer and drops those before it, whose
+            // effect the state holds. A catchup or a spectator already being served resumes at `tick`: the host no
+            // longer holds the inputs before it, so a range starting there could never be built.
+            if (kind == FullStateKind.CorrectiveReset)
+            {
+                foreach (var kv in _lateJoinCatchups)
+                    kv.Value.LastSentTick = tick - 1;
+                for (int i = 0; i < _spectators.Count; i++)
+                    _spectators[i].LastSentTick = tick - 1;
+            }
         }
 
         public void SendFullStateResponse(int peerId, int tick, byte[] stateData, long stateHash)

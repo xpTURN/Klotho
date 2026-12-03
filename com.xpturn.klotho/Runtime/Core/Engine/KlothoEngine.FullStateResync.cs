@@ -161,6 +161,7 @@ namespace xpTURN.Klotho.Core
             int preResetTotalTicks = ComputeReplayTotalTicks();
             ApplyFullState(CurrentTick, _cachedFullState, _cachedFullStateHash, ApplyReason.CorrectiveReset);
             TruncateReplayForStateJump(ApplyReason.CorrectiveReset, preResetTotalTicks, CurrentTick);
+            ResetInputsAfterFullState(CurrentTick, correctiveReset: true);
             ResetTransientSyncStateAfterFullState(CurrentTick);
             _lastMatchedSyncTick = CurrentTick;
             _prevMatchedSyncTick = 0;
@@ -520,17 +521,36 @@ namespace xpTURN.Klotho.Core
         }
 
         /// <summary>
-        /// Shared transient-state reset after a full state has actually been applied
-        /// (HandleFullStateReceived post-processing and the corrective-reset self-apply mirror).
+        /// The input buffer after a full state has actually been applied, reset just before
+        /// <see cref="ResetTransientSyncStateAfterFullState"/> at the same two places.
+        /// A corrective reset keeps the inputs at <paramref name="tick"/> and later on every peer. Each of them is the
+        /// peer's own or one the host holds and relays, so the peers keep agreeing, and an input already sent for one
+        /// of those ticks stays where it was sent. Any other full state clears the buffer, and the catchup brings back
+        /// what the host holds.
         /// </summary>
-        private void ResetTransientSyncStateAfterFullState(int tick)
+        private void ResetInputsAfterFullState(int tick, bool correctiveReset)
         {
+            if (correctiveReset)
+            {
+                _inputBuffer.ClearBefore(tick);
+                return;
+            }
+
             // The catchup brings back the reliable commands held at `tick` and later, and the state holds the effect
             // of those before it. Each player's high-water for that earlier part survives the clear, so a retry of
             // one is dropped here as it is on the host.
             _inputBuffer.SnapshotReliableHighWaterBefore(tick, _reliableHighWaterScratch);
             _inputBuffer.Clear();
             _inputBuffer.RestoreReliableHighWater(_reliableHighWaterScratch);
+        }
+
+        /// <summary>
+        /// Shared transient-state reset after a full state has actually been applied
+        /// (HandleFullStateReceived post-processing and the corrective-reset self-apply mirror).
+        /// The input buffer is reset just before, by <see cref="ResetInputsAfterFullState"/>.
+        /// </summary>
+        private void ResetTransientSyncStateAfterFullState(int tick)
+        {
             _pendingCommands.Clear();
             // State-jump watermark, NOT a promotion — does not call RecordVerifiedTick.
             // For corrective reset / resync, recording has already been truncated (StopRecording) BEFORE
@@ -868,6 +888,7 @@ namespace xpTURN.Klotho.Core
             // P2P-only post-processing (new state is the baseline regardless of hash).
             // The matched-sync baseline only advances when the hash agrees so a mismatched
             // tick does not become a known-good rollback target for HandleNetworkDesync.
+            ResetInputsAfterFullState(tick, isCorrectiveReset);
             ResetTransientSyncStateAfterFullState(tick);
 
             if (hashMatched)

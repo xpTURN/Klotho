@@ -126,11 +126,13 @@ namespace xpTURN.Klotho.Core
                 return;
             }
 
-            int batchStart = _lastVerifiedTick - SPECTATOR_INPUT_INTERVAL + 1;
+            // The batch starts no earlier than the input buffer does: a corrective reset drops the inputs before its
+            // tick, and the first batch after it carries the ticks from there.
+            int batchStart = Math.Max(_lastVerifiedTick - SPECTATOR_INPUT_INTERVAL + 1, _inputBuffer.OldestTick);
             if (TrySerializeVerifiedInputRange(batchStart, _lastVerifiedTick, out byte[] buf, out int bytesWritten))
             {
                 _logger?.KTrace($"[KlothoEngine][Spectator] FireBatch OK: batchStart={batchStart}, batchEnd={_lastVerifiedTick}, bytes={bytesWritten}");
-                OnVerifiedInputBatchReady?.Invoke(batchStart, SPECTATOR_INPUT_INTERVAL, buf, bytesWritten);
+                OnVerifiedInputBatchReady?.Invoke(batchStart, _lastVerifiedTick - batchStart + 1, buf, bytesWritten);
                 _lastBatchedTick = _lastVerifiedTick;
                 ArrayPool<byte>.Shared.Return(buf);
             }

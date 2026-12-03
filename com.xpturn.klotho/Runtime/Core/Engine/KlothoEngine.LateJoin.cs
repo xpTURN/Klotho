@@ -97,6 +97,14 @@ namespace xpTURN.Klotho.Core
             {
                 _isCatchingUp = false;
 
+                // P2P: the ticks run here used confirmed inputs only, on top of the full state this peer started from,
+                // so this tick is as good a desync-recovery target as that state's — when this peer has one. It is
+                // also the first tick at which this peer holds its own command — a late joiner's own empty inputs
+                // start here — so a recovery rollback to an earlier tick would wait for a command of its own that
+                // never comes.
+                if (_simConfig.Mode != NetworkMode.ServerDriven && _lastMatchedSyncTick > 0 && _lastMatchedSyncTick < CurrentTick)
+                    _lastMatchedSyncTick = CurrentTick;
+
 #if DEBUG || UNITY_EDITOR
                 long catchupDurationMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - _catchupStartWallMs;
                 int ticksAdvanced = CurrentTick - _catchupStartTick;
