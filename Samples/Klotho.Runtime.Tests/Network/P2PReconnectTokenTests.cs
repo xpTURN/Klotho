@@ -319,5 +319,145 @@ namespace xpTURN.Klotho.Network.Tests
             AssertAccepted(replies, g2Id, "g2's second request with the same token");
             Assert.AreEqual(0, _harness.GetDisconnectedPlayerCount());
         }
+
+        // ── a guest past its reconnect window ──
+
+        private static void AssertRefusedAsTimedOut(List<INetworkMessage> replies, string what)
+        {
+            ReconnectRejectMessage reject = null;
+            foreach (var message in replies)
+            {
+                Assert.IsFalse(message is ReconnectAcceptMessage, $"{what}: the request was accepted");
+                if (message is ReconnectRejectMessage r)
+                    reject = r;
+            }
+            Assert.IsNotNull(reject, $"{what}: no reject came back");
+            Assert.AreEqual((byte)ReconnectRejectReason.TimedOut, reject.Reason,
+                $"{what}: refused as {(ReconnectRejectReason)reject.Reason}, not as timed out");
+        }
+
+        private static IPlayerInfo PlayerOf(TestPeer peer, int playerId)
+        {
+            foreach (var player in peer.NetworkService.Players)
+                if (player.PlayerId == playerId)
+                    return player;
+            return null;
+        }
+
+        private static PlayerConnectionState? StateOf(TestPeer peer, int playerId)
+            => PlayerOf(peer, playerId)?.ConnectionState;
+
+        // The guest's own request, with its token, reaches the host in the frame its window ran out, ahead of that
+        // frame's timeout check. It is refused as timed out, and the guest leaves in that frame as it does when no
+        // request comes: the host stops waiting for its input, verification goes on, and the quorum-miss watchdog
+        // (off at 0) has nobody to put back.
+        [TestCase(0, true)]
+        [TestCase(20, true)]
+        [TestCase(0, false)]
+        [TestCase(20, false)]
+        public void AGuestPastItsWindow_LeavesInThatFrame_AndVerificationGoesOn(int quorumMissDropTicks, bool ownRequest)
+        {
+            _harness.WithSimulationConfig(new SimulationConfig { QuorumMissDropTicks = quorumMissDropTicks });
+            _harness.CreateHost(4);
+            var g1 = _harness.AddGuest();
+            var g2 = _harness.AddGuest();
+            _harness.StartPlaying();
+            _harness.AdvanceAllToTick(30);
+            int g2Id = g2.LocalPlayerId;
+            long token = GuestToken(g2);
+            _harness.DisconnectPeer(g2);
+            _harness.AdvanceWithStalledPeer(45, g2Id);
+            Assert.IsNotNull(Slot(g2Id), "precondition: the host holds g2's slot");
+            Slot(g2Id).DisconnectTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 120_000;
+            int left = 0;
+            Host.NetworkService.OnPlayerLeft += player => { if (player.PlayerId == g2Id) left++; };
+
+            if (ownRequest)
+                AssertRefusedAsTimedOut(
+                    Request(new ReconnectRequestMessage { SessionMagic = GuestMagic(g2), PlayerId = g2Id, DeviceId = "", ReconnectToken = token }),
+                    "g2's own request past its window");
+            else
+                Host.NetworkService.Update();
+
+            Assert.AreEqual(1, left, "g2 leaves the room in that frame");
+            Assert.IsNull(PlayerOf(Host, g2Id), "the host no longer lists g2");
+            Assert.AreEqual(0, _harness.GetDisconnectedPlayerCount());
+
+            int target = Host.CurrentTick + 100;
+            _harness.AdvanceWithStalledPeer(target, g2Id);
+
+            Assert.GreaterOrEqual(Host.Engine.LastVerifiedTick, target - 5, "the host keeps verifying");
+            Assert.GreaterOrEqual(g1.Engine.LastVerifiedTick, target - 5, "g1 keeps verifying");
+            Assert.AreEqual(0, _harness.GetDisconnectedPlayerCount(), "no watchdog puts g2 back");
+            Assert.AreEqual(1, left);
+            Assert.IsNull(PlayerOf(g1, g2Id), "g1 no longer lists g2");
+        }
+
+        // ── the roster a reconnected guest is given ──
+
+        // The host's player id is 0, the same as an empty slot of the disconnected-player pool; the host is
+        // connected in the roster a reconnected guest is given.
+        [Test]
+        public void AGuestReconnectedInSession_SeesTheHostConnected()
+        {
+            _harness.CreateHost(4);
+            var g1 = _harness.AddGuest();
+            _harness.AddGuest();
+            _harness.StartPlaying();
+            _harness.AdvanceAllToTick(30);
+            _harness.DisconnectPeer(g1);
+            _harness.AdvanceWithStalledPeer(50, g1.LocalPlayerId);
+
+            _harness.ReconnectPeer(g1);
+            _harness.PumpMessages(20);
+            Assert.AreEqual(0, _harness.GetDisconnectedPlayerCount(), "precondition: g1 reconnected");
+
+            Assert.AreEqual(PlayerConnectionState.Connected, StateOf(g1, Host.LocalPlayerId), "g1 sees the host connected");
+
+            _harness.AdvanceAllToTick(Host.CurrentTick + 100);
+
+            Assert.AreEqual(PlayerConnectionState.Connected, StateOf(g1, Host.LocalPlayerId), "and still does 100 ticks later");
+        }
+
+        [Test]
+        public void AGuestReconnectedFromSavedCredentials_SeesTheHostConnected()
+        {
+            _harness.CreateHost(4);
+            var g1 = _harness.AddGuest();
+            _harness.AddGuest();
+            _harness.StartPlaying();
+            _harness.AdvanceAllToTick(30);
+            _harness.DisconnectPeer(g1);
+            _harness.AdvanceWithStalledPeer(50, g1.LocalPlayerId);
+
+            var restarted = _harness.ColdReconnectGuest(g1, new TestTransport(), insideConnectionCallback: false, deterministicHash: false);
+
+            Assert.AreEqual(PlayerConnectionState.Connected, StateOf(restarted, Host.LocalPlayerId), "the restarted guest sees the host connected");
+            Assert.AreEqual(PlayerConnectionState.Connected, StateOf(restarted, restarted.LocalPlayerId), "and itself connected");
+        }
+
+        // A guest still disconnected stays disconnected in the roster another reconnecting guest is given.
+        [Test]
+        public void AGuestReconnectedWhileAnotherIsDisconnected_SeesThatGuestDisconnected()
+        {
+            _harness.CreateHost(4);
+            var g1 = _harness.AddGuest();
+            var g2 = _harness.AddGuest();
+            _harness.AddGuest();
+            _harness.StartPlaying();
+            _harness.AdvanceAllToTick(30);
+            _harness.DisconnectPeer(g2);
+            _harness.AdvanceWithStalledPeer(45, g2.LocalPlayerId);
+            _harness.DisconnectPeer(g1);
+            _harness.AdvanceWithStalledPeer(60, g1.LocalPlayerId);
+            Assert.AreEqual(2, _harness.GetDisconnectedPlayerCount(), "precondition: the host holds both slots");
+
+            _harness.ReconnectPeer(g1);
+            _harness.PumpMessages(20);
+            Assert.AreEqual(1, _harness.GetDisconnectedPlayerCount(), "precondition: g1 reconnected and g2 did not");
+
+            Assert.AreEqual(PlayerConnectionState.Disconnected, StateOf(g1, g2.LocalPlayerId), "g1 sees g2 disconnected");
+            Assert.AreEqual(PlayerConnectionState.Connected, StateOf(g1, g1.LocalPlayerId), "g1 sees itself connected");
+        }
     }
 }

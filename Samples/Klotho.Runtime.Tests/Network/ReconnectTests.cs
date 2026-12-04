@@ -530,6 +530,69 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(0, GetDisconnectedPlayerCount());
         }
 
+        // The guest's own request, with its token, reaches the host in the update its window ran out, ahead of that
+        // update's timeout check. It is refused as timed out, and the guest leaves in that update as it does when
+        // no request comes.
+        [TestCase(true)]
+        [TestCase(false)]
+        public void Reconnect_PastTheWindow_TheGuestLeavesInThatUpdate_WhetherOrNotItsOwnRequestComesFirst(bool ownRequest)
+        {
+            StartPlaying();
+            long token = GetReconnectToken(1);
+
+            _clientTransport.Disconnect();
+            _hostService.Update();
+            Assert.AreEqual(1, GetDisconnectedPlayerCount(), "precondition: the host holds the guest's slot");
+
+            var poolField = typeof(KlothoNetworkService).GetField("_disconnectedPlayerInfoPool",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            foreach (DisconnectedPlayerInfo info in (Array)poolField.GetValue(_hostService))
+                if (info.IsActive && info.PlayerId == 1)
+                    info.DisconnectTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 61000;
+
+            IPlayerInfo leftPlayer = null;
+            _hostService.OnPlayerLeft += p => leftPlayer = p;
+
+            var newClientTransport = new TestTransport();
+            if (ownRequest)
+            {
+                newClientTransport.Connect("localhost", 7777);
+                var reconnectReq = new ReconnectRequestMessage
+                {
+                    SessionMagic = GetSessionMagic(),
+                    PlayerId = 1,
+                    ReconnectToken = token
+                };
+                newClientTransport.Send(0, new MessageSerializer().Serialize(reconnectReq), DeliveryMethod.ReliableOrdered);
+            }
+
+            _hostService.Update();
+
+            if (ownRequest)
+            {
+                byte? rejectReason = null;
+                bool accepted = false;
+                newClientTransport.OnDataReceived += (peer, data, length) =>
+                {
+                    var message = new MessageSerializer().Deserialize(data, length);
+                    if (message is ReconnectRejectMessage reject)
+                        rejectReason = reject.Reason;
+                    if (message is ReconnectAcceptMessage)
+                        accepted = true;
+                };
+                newClientTransport.PollEvents();
+
+                Assert.IsFalse(accepted, "the request was accepted");
+                Assert.AreEqual((byte)ReconnectRejectReason.TimedOut, rejectReason, "the guest's own request is refused as timed out");
+            }
+
+            Assert.IsNotNull(leftPlayer, "the guest leaves in that update");
+            Assert.AreEqual(1, leftPlayer.PlayerId);
+            Assert.IsNull(FindPlayerById(_hostService.Players, 1));
+            Assert.AreEqual(0, GetDisconnectedPlayerCount());
+            Assert.AreEqual(1, _hostService.PlayerCount, "Only Host should remain");
+        }
+
         #endregion
 
         #region 21. Invalid session reconnect attempt
@@ -630,6 +693,28 @@ namespace xpTURN.Klotho.Network.Tests
 
             Assert.IsNull(FindPlayerById(_hostService.Players, 1), "the host's timeout check removes the guest");
             Assert.AreEqual(0, GetDisconnectedPlayerCount());
+        }
+
+        // An empty slot of the disconnected-player pool has player id 0, which is the host's; looking a player up
+        // never returns one.
+        [Test]
+        public void FindDisconnectedInfo_NeverReturnsAnEmptySlot()
+        {
+            StartPlaying();
+            var find = typeof(KlothoNetworkService).GetMethod("FindDisconnectedInfo",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Assert.IsNotNull(find, "KlothoNetworkService.FindDisconnectedInfo not found");
+
+            Assert.IsNull(find.Invoke(_hostService, new object[] { 0 }), "player 0 with nobody disconnected");
+
+            _clientTransport.Disconnect();
+            _hostService.Update();
+            Assert.AreEqual(1, GetDisconnectedPlayerCount(), "precondition: the host holds the guest's slot");
+
+            Assert.IsNull(find.Invoke(_hostService, new object[] { 0 }), "player 0 with the guest disconnected");
+            var slot = (DisconnectedPlayerInfo)find.Invoke(_hostService, new object[] { 1 });
+            Assert.IsNotNull(slot, "the guest's own slot");
+            Assert.AreEqual(1, slot.PlayerId);
         }
 
         #endregion
@@ -755,6 +840,45 @@ namespace xpTURN.Klotho.Network.Tests
             var clientPlayer = FindPlayerById(_hostService.Players, 1);
             Assert.IsNotNull(clientPlayer, "Player 1 should still be in players list");
             Assert.AreEqual(PlayerConnectionState.Connected, clientPlayer.ConnectionState);
+        }
+
+        // The roster of a reconnect accept carries the host (player 0) and the reconnected guest as connected.
+        [Test]
+        public void ConnectionState_ReconnectAcceptRoster_CarriesTheHostAsConnected()
+        {
+            StartPlaying();
+
+            _clientTransport.Disconnect();
+            _hostService.Update();
+
+            var newClientTransport = new TestTransport();
+            newClientTransport.Connect("localhost", 7777);
+            var reconnectReq = new ReconnectRequestMessage
+            {
+                SessionMagic = GetSessionMagic(),
+                PlayerId = 1,
+                ReconnectToken = GetReconnectToken(1)
+            };
+            newClientTransport.Send(0, new MessageSerializer().Serialize(reconnectReq), DeliveryMethod.ReliableOrdered);
+            _hostService.Update();
+
+            var roster = new Dictionary<int, byte>();
+            bool accepted = false;
+            newClientTransport.OnDataReceived += (peer, data, length) =>
+            {
+                if (new MessageSerializer().Deserialize(data, length) is ReconnectAcceptMessage accept)
+                {
+                    accepted = true;
+                    foreach (var entry in accept.Roster)
+                        roster[entry.PlayerId] = entry.ConnectionState;
+                }
+            };
+            newClientTransport.PollEvents();
+
+            Assert.IsTrue(accepted, "the host accepts the reconnect");
+            Assert.AreEqual(2, roster.Count, "the roster lists the host and the guest");
+            Assert.AreEqual((byte)PlayerConnectionState.Connected, roster[0], "the host");
+            Assert.AreEqual((byte)PlayerConnectionState.Connected, roster[1], "the reconnected guest");
         }
 
         #endregion

@@ -46,8 +46,6 @@ namespace xpTURN.Klotho.Network
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             if (now - info.DisconnectTimeMs > _sessionConfig.ReconnectTimeoutMs)
             {
-                info.Reset();
-                _disconnectedPlayerCount--;
                 SendReconnectReject(peerId, 3);
                 return;
             }
@@ -170,7 +168,7 @@ namespace xpTURN.Klotho.Network
             if (_disconnectedPlayerPool == null) return null;
             for (int i = 0; i < _disconnectedPlayerPool.Length; i++)
             {
-                if (_disconnectedPlayerPool[i].PlayerId == playerId)
+                if (_disconnectedPlayerPool[i].IsActive && _disconnectedPlayerPool[i].PlayerId == playerId)
                     return _disconnectedPlayerPool[i];
             }
             return null;

@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.17.1] - 2026-12-04
+
+### Fixed
+
+- **A player past its reconnect window leaves the room even when its own reconnect request comes first.** A
+  server-driven server and a peer-to-peer host check every frame for disconnected players whose reconnect window
+  has run out, and take each out of the room. A reconnect request from the player itself that came in the frame
+  its window ran out, ahead of that check — an in-session reconnect retrying to the end of the player's own
+  window, or a cold start — was refused as timed out and also emptied the player's slot, so the check no longer
+  saw the player: it stayed in the room, disconnected, and its leave was never reported. Since 0.17.0 only the
+  player's own request, with its token, gets that far.
+  - On a server-driven server the match went on with the player listed as disconnected to the end, on the server
+    and on every client.
+  - On a peer-to-peer host the host stopped filling the player's inputs while still waiting for them, and every
+    peer's verified tick stopped. With the quorum-miss watchdog on, it presumed the player dropped after its
+    threshold (20 ticks by default) and the player left one reconnect window later; with it off, the chain-stall
+    watchdog ended the match (`ChainStallTimeout`).
+  - The request is still refused as `TimedOut`, and the player now leaves in that frame, as it does when no
+    request comes. The wire format does not change; the change is on the server or host.
+- **A peer-to-peer guest that reconnects sees the host as connected.** The roster a host sends with a reconnect
+  accept marked the host as disconnected: the host looked each player up among its disconnected-player slots,
+  and an empty slot has player id 0, the host's. A guest that reconnected — within the session or on a cold
+  start — then listed the host as disconnected in `Players` for the rest of the match; its engine was not
+  affected. Looking a player up no longer finds an empty slot, on the peer-to-peer host and on the server-driven
+  server, where no player has id 0. The wire format does not change; the change is on the host.
+
+### Tests
+
+- **Reconnect past the window, and the reconnect roster.** Fourteen new dotnet tests; nine fail on 0.17.0. On the
+  server-driven server and the peer-to-peer host a player past its window leaves the room in the frame its own
+  request comes, as in a frame without one; on the peer-to-peer host the other peers keep verifying with the
+  quorum-miss watchdog on or off, and the watchdog puts nobody back. A reconnect accept's roster carries the host
+  as connected; a guest reconnected within the session, also 100 ticks later, or from saved credentials sees the
+  host connected, and one reconnected within the session sees a guest still disconnected as disconnected. Looking
+  up player 0 among the disconnected-player slots finds nothing, with or without a disconnected player.
+
+### Docs
+
+- **`LateJoinDelaySafety`, `RttSanityMaxMs` and `MinStallAbortTicks` are listed with `SessionConfig`.** The
+  specification listed them among the `SimulationConfig` defaults and named `SimulationConfig.MinStallAbortTicks`
+  in the chain-stall watchdog; they are `SessionConfig` fields. The reconnect protocol now says what happens to a
+  player whose request comes past the window.
+
 ## [0.17.0] - 2026-12-04
 
 ### Security — a reconnect is taken only from the player it names

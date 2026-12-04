@@ -474,6 +474,70 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(0, _server.DisconnectedPlayerCount);
         }
 
+        // ── a player past its reconnect window ──
+
+        private static void AssertRefusedAsTimedOut(List<INetworkMessage> replies, string what)
+        {
+            ReconnectRejectMessage reject = null;
+            foreach (var message in replies)
+            {
+                Assert.IsFalse(message is ReconnectAcceptMessage, $"{what}: the request was accepted");
+                if (message is ReconnectRejectMessage r)
+                    reject = r;
+            }
+            Assert.IsNotNull(reject, $"{what}: no reject came back");
+            Assert.AreEqual((byte)ReconnectRejectReason.TimedOut, reject.Reason,
+                $"{what}: refused as {(ReconnectRejectReason)reject.Reason}, not as timed out");
+        }
+
+        // The player's own request, with its token, reaches the server in the frame its window ran out, ahead of
+        // that frame's timeout check. It is refused as timed out, and the player leaves the room in that frame as
+        // it does when no request comes.
+        [TestCase(true)]
+        [TestCase(false)]
+        public void APlayerPastItsWindow_LeavesTheRoomInThatFrame_WhetherOrNotItsOwnRequestComesFirst(bool ownRequest)
+        {
+            var (a, _, c, _) = FourPlaying();
+            int cId = c.PlayerId;
+            long token = Token(c);
+            Drop(c);
+            ExpireSlot(cId);
+            int left = 0;
+            _server.OnPlayerLeft += player => { if (player.PlayerId == cId) left++; };
+
+            if (ownRequest)
+                AssertRefusedAsTimedOut(RequestWithToken(cId, token).Replies, "C's own request past its window");
+            else
+                ServerUpdate();
+
+            Assert.IsNull(ServerPlayer(cId), "C leaves the room in that frame");
+            Assert.AreEqual(1, left, "the server reports C's leave once");
+            Assert.AreEqual(0, _server.DisconnectedPlayerCount);
+            Assert.AreEqual(3, _server.PlayerCount);
+
+            Tick(5);
+
+            foreach (var player in a.Service.Players)
+                Assert.AreNotEqual(cId, player.PlayerId, "A no longer lists C");
+            Assert.AreEqual(1, left);
+        }
+
+        // An empty slot of the disconnected-player pool has player id 0; looking a player up never returns one.
+        [Test]
+        public void LookingUpADisconnectedPlayer_NeverReturnsAnEmptySlot()
+        {
+            var (_, b, _, _) = FourPlaying();
+            var find = typeof(ServerNetworkService).GetMethod("FindDisconnectedInfo", Priv);
+            Assert.IsNotNull(find, "ServerNetworkService.FindDisconnectedInfo not found");
+
+            Assert.IsNull(find.Invoke(_server, new object[] { 0 }), "player 0 with nobody disconnected");
+
+            Drop(b);
+
+            Assert.IsNull(find.Invoke(_server, new object[] { 0 }), "player 0 with B disconnected");
+            Assert.AreSame(Slot(b.PlayerId), find.Invoke(_server, new object[] { b.PlayerId }), "B's own slot");
+        }
+
         // ── T2: another player's token ──
 
         [Test]

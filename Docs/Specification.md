@@ -312,10 +312,7 @@ Configuration is split into two layers.
 | SDInputLeadTicks | 0 | ticks | (SD) Initial client lead ticks at game start. **0 = auto (default 10)**. Reused on LateJoin/Reconnect. Additive with InputDelayTicks |
 | EnableErrorCorrection | false | bool | Arms the view-side rollback smoother (default off). Enable selectively in high-latency / multiplayer scenarios. **The flag alone does nothing** — the engine produces deltas only for entities the game marks with `ErrorCorrectionTargetComponent`, and only views on the predicted (CSP) render path apply them. See SimulationConfigGuide §1.1 |
 | InterpolationDelayTicks | 3 | ticks | View-layer snapshot interpolation delay. **Validated range [1, 4]** — `LastVerifiedTick - InterpolationDelayTicks` is the tick the render clock *converges on*, not a value it holds: the clock is additionally capped at `max(0, LastVerifiedTick - 1)` so both interpolation endpoints stay Verified, and a ±10-tick catch-up snap handles large hitches. A clamp-free render needs `frameMs ≤ (delay − 2) × TickIntervalMs`, which is why 1 and 2 clamp at any tick rate and a 16ms tick needs 4. Fixed value — no dynamic adjustment. See SimulationConfigGuide §1 |
-| LateJoinDelaySafety | 2 | ticks | Safety margin added to RTT-based extra-delay computation on Sync / LateJoin / Reconnect. Also used as the standalone fallback when avgRtt is invalid / out of the sane range |
-| RttSanityMaxMs | 240 | ms | Upper bound for accepting avgRtt as a sane measurement. Samples exceeding this fall back to `LateJoinDelaySafety` only |
 | QuorumMissDropTicks | 20 | ticks | (P2P) Quorum-miss watchdog threshold. If a remote peer's input is missing at `_lastVerifiedTick + 1` for at least this many ticks, the peer is presumed-dropped and reactive empty-fill activates before the transport-level DisconnectTimeout. 0 disables. Safe range 10~80 |
-| MinStallAbortTicks | 600 | ticks | (P2P) Chain-stall watchdog threshold (peer-local). Aborts the match via `AbortMatch(AbortReason.ChainStallTimeout)` when `CurrentTick - LastVerifiedTick` exceeds `max(SessionConfig.ReconnectTimeoutMs / TickIntervalMs + 100, MinStallAbortTicks)`. Default 600 = 30s @ 50ms TickInterval. Guards against `ReconnectTimeoutMs` misconfiguration shorter than recovery floor |
 | EventDispatchWarnMs | 5 | ms | Warning threshold for OnEvent* handler execution time (dev-diagnostic — see note below). 0 or less = disabled |
 | TickDriftWarnMultiplier | 2 | × | Tick-loop drift warning multiplier (warns if actual interval > TickIntervalMs × multiplier). 0 or less = disabled |
 | StageId | 0 | int | Match stage/content selector, set per-match by the authority and propagated to all peers. 0 = default single stage. The game maps it to stage assets; the engine only carries it |
@@ -360,6 +357,9 @@ These drive `DynamicInputDelayPolicy` (§9.6) and are server-authoritative.
 | AllowLateJoin | true | bool | Whether mid-game join is allowed |
 | ReconnectTimeoutMs | 60000 | ms | Reconnect timeout |
 | ReconnectMaxRetries | 3 | tries | Max reconnect attempts |
+| LateJoinDelaySafety | 2 | ticks | Safety margin added to RTT-based extra-delay computation on Sync / LateJoin / Reconnect. Also used as the standalone fallback when avgRtt is invalid / out of the sane range |
+| RttSanityMaxMs | 240 | ms | Upper bound for accepting avgRtt as a sane measurement. Samples exceeding this fall back to `LateJoinDelaySafety` only |
+| MinStallAbortTicks | 600 | ticks | (P2P) Chain-stall watchdog threshold (peer-local). Aborts the match via `AbortMatch(AbortReason.ChainStallTimeout)` when `CurrentTick - LastVerifiedTick` exceeds `max(SessionConfig.ReconnectTimeoutMs / TickIntervalMs + 100, MinStallAbortTicks)`. Default 600 = 30s @ 50ms TickInterval. Guards against `ReconnectTimeoutMs` misconfiguration shorter than recovery floor |
 | LateJoinDelayTicks | 10 | ticks | Late-join activation delay |
 | ResyncMaxRetries | 3 | tries | Max resync attempts |
 | DesyncThresholdForResync | 3 | count | Desync count that triggers resync |
@@ -1332,7 +1332,7 @@ Every Update():
 └─ CheckChainStallTimeout():
      ├─ if (Phase != Playing || engine ended) return
      ├─ lag = CurrentTick - LastVerifiedTick
-     ├─ threshold = max(SessionConfig.ReconnectTimeoutMs / TickIntervalMs + 100, SimulationConfig.MinStallAbortTicks)
+     ├─ threshold = max(SessionConfig.ReconnectTimeoutMs / TickIntervalMs + 100, SessionConfig.MinStallAbortTicks)
      ├─ if (lag < threshold) return
      └─ AbortMatch(AbortReason.ChainStallTimeout) → state = Aborted, OnMatchAborted raised
 ```
@@ -1439,7 +1439,7 @@ Host  ──► ReconnectAccept(71) + FullState
 While awaiting reconnect, the host fills that player's input with empty commands (`OnDisconnectedInputNeeded`).
 
 - Reconnect token — the authority (the server-driven server or the peer-to-peer host) gives each player a random 64-bit token when the player joins, in `SyncComplete` (52) or `LateJoinAccept` (73), and sends it only to that player's connection; no roster, notification or relay carries it. The token stays the same for the rest of the match, across reconnects, and is dropped when the room closes. A player id given again before the match gets a new token.
-- Checks, in order — the session magic (`InvalidMagic`), the named player's token, the disconnected slot, the reconnect window (`TimedOut`) and a bound device id (`DeviceMismatch`). A request without the named player's token is refused as `InvalidPlayer` whatever state that player is in, and changes nothing. The authority logs one warning for it, without the token value.
+- Checks, in order — the session magic (`InvalidMagic`), the named player's token, the disconnected slot, the reconnect window (`TimedOut`) and a bound device id (`DeviceMismatch`). A request without the named player's token is refused as `InvalidPlayer` whatever state that player is in, and changes nothing. The authority logs one warning for it, without the token value. A request past the window, refused as `TimedOut`, leaves the player to the authority's timeout check: the player leaves the room in that frame (`Left`), as a disconnected player past the window does when no request comes.
 - Cold start — `PersistedReconnectCredentials.ReconnectToken` carries the token and `KlothoConnection.Reconnect` presents it. `ConnectionResult.ReconnectToken` holds it after a join, a late join or a reconnect.
 
 #### Late Join Protocol
