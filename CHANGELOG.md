@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.17.2] - 2026-12-04
+
+### Fixed
+
+- **A peer-to-peer late joiner whose link fails before its first command keeps verifying after it reconnects.** A
+  late joiner sends its first command only once its catch-up has filled its own inputs up to its join tick. If its
+  link failed before then and it reconnected within the session, the reconnect's full state cleared its input
+  buffer, and nothing filled its own inputs again:
+  - the reconnect ended while it was still catching up, and the end of the catch-up skipped the fill;
+  - the catch-up ended while the link was down, and the fill was lost with the link;
+  - it came back after its join tick, and its first command went out further ahead than the host's fill for it
+    reached — also when the link failed after the catch-up, in a game that leaves idle ticks to the automatic
+    empty input.
+
+  Its verified tick then stopped while its current tick ran on, predicting, and the chain-stall watchdog ended its
+  match after its threshold (2500 ticks with the default settings). The other peers were not affected. After a full
+  state that clears its input buffer, a peer-to-peer guest that has not sent a command of its own now fills its
+  inputs from that tick with its next input, as a guest that has sent does from its last sent tick. It may send
+  again an empty input the host already holds for it; the host keeps the first. The wire format does not change;
+  the change is on the reconnecting peer.
+
+### Tests
+
+- **A late joiner reconnected before its first command.** Seventeen new dotnet tests; eight fail on 0.17.1. A late
+  joiner keeps verifying, with the peers in agreement, when it reconnects during its catch-up, after a catch-up
+  that ended while it was disconnected, or after its join tick — with empty inputs only, and with a command every
+  tick and the command hash on. Controls keep verifying as before: a late joiner reconnected before its join tick
+  after its catch-up, a guest reconnected while a late joiner catches up, the default join delay, a peer that had
+  sent its own commands, and a late joiner that asks for a resync itself before its first command.
+
 ## [0.17.1] - 2026-12-04
 
 ### Fixed

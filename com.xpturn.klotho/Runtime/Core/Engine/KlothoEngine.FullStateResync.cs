@@ -610,6 +610,8 @@ namespace xpTURN.Klotho.Core
             _inputBuffer.SnapshotReliableHighWaterBefore(tick, _reliableHighWaterScratch);
             _inputBuffer.Clear();
             _inputBuffer.RestoreReliableHighWater(_reliableHighWaterScratch);
+            if (_lastSentCmdTick < 0)
+                _lastSentCmdTick = tick - 1;
         }
 
         /// <summary>
