@@ -16,6 +16,10 @@ namespace xpTURN.Klotho.Network
         // catchup batch for the resync tick — verified chain stalls permanently.
         private bool _expectingResyncFullState;
 
+        // NewestHeldTick of the last full state this guest received. The engine reads it while it applies that full
+        // state and clears its inputs.
+        internal int FullStateNewestHeldTick { get; private set; }
+
         // ── Full state resync ─────────────────────────────────────
 
         public void SendFullStateRequest(int currentTick)
@@ -43,6 +47,7 @@ namespace xpTURN.Klotho.Network
                 StateData = stateData,
                 KindEnum = kind,
                 StaticFingerprint = (_engine as KlothoEngine)?.GetLocalStaticFingerprint() ?? 0,
+                NewestHeldTick = tick - 1,
             };
             BroadcastMessagePooled(msg, DeliveryMethod.ReliableOrdered);
 
@@ -62,12 +67,34 @@ namespace xpTURN.Klotho.Network
         {
             _logger?.KInformation($"[KlothoNetworkService][SendFullStateResponse] Full state response: peerId={peerId}, tick={tick}, stateSize={stateData?.Length ?? 0}, stateHash=0x{stateHash:X16}");
 
+            // The newest tick past the host's verified tick at which it holds the receiving player's command, or the
+            // verified tick when it holds none. An unsealed empty command does not count: it is the host's fill for a
+            // player away, or an empty one the player sent, and a real input of that player replaces it on every peer.
+            // A peer that asked for the resync itself sent all the host holds of it before the request, so this is no
+            // later than that peer's last sent tick and may lie below `tick` — the host has not verified those ticks
+            // and needs the peer's commands there. A receiver with no player gets tick - 1.
+            int newestHeldTick = tick - 1;
+            if (_engine is KlothoEngine engine && _peerToPlayer.TryGetValue(peerId, out int receivingPlayerId))
+            {
+                int verifiedTick = engine.LastVerifiedTick;
+                newestHeldTick = verifiedTick;
+                for (int t = engine.NewestBufferedTick; t > verifiedTick; t--)
+                {
+                    if (engine.HasCommand(t, receivingPlayerId) && !engine.HoldsUnsealedEmpty(t, receivingPlayerId))
+                    {
+                        newestHeldTick = t;
+                        break;
+                    }
+                }
+            }
+
             var msg = new FullStateResponseMessage
             {
                 Tick = tick,
                 StateHash = stateHash,
                 StateData = stateData,
                 StaticFingerprint = (_engine as KlothoEngine)?.GetLocalStaticFingerprint() ?? 0,
+                NewestHeldTick = newestHeldTick,
             };
             using (var serialized = _messageSerializer.SerializePooled(msg))
             {
@@ -140,6 +167,7 @@ namespace xpTURN.Klotho.Network
             if (IsHost) return;
 
             _logger?.KInformation($"[KlothoNetworkService] FullStateResponse received: tick={msg.Tick}, size={msg.StateData?.Length ?? 0}");
+            FullStateNewestHeldTick = msg.NewestHeldTick;
             OnFullStateReceived?.Invoke(msg.Tick, msg.StateData, msg.StateHash, msg.KindEnum);
 
             // AFTER the apply — see the same ordering (and the reasoning) in

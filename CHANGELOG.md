@@ -1,5 +1,58 @@
 # Changelog
 
+## [0.18.0] - 2026-12-05
+
+### Fixed
+
+- **A peer-to-peer late joiner that sent at its join tick and reconnects before it no longer desyncs the match.** A
+  late joiner's commands go to its join tick until that tick comes. If its link failed after it had sent one there
+  and it reconnected within the session before its join tick, the reconnect's full state cleared its input buffer,
+  and its next input went to its join tick again. The host and the other peers already held the earlier input there
+  and kept it; the late joiner ran the new one. When the two differed the peers desynced at its join tick and came
+  back only through resyncs. A resync the late joiner asked for itself before its join tick did the same.
+- **A peer-to-peer guest whose last commands are lost with its link keeps verifying after it reconnects.** A guest
+  that sends further ahead than the host — a raised extra delay — can lose the commands still on the way when its
+  link fails. After it reconnected within the session it went on from the last tick it had sent, so nothing filled
+  the ticks the host never got: the host's catch-up for it ends at the newest tick the host holds, and the
+  quorum-miss watchdog's fill reaches the host and the other peers but not the guest, which drops its own commands
+  when they come back to it. The host and the other peers stopped for the watchdog's threshold (20 ticks with the
+  default settings); the guest's verified tick stopped for good while its current tick ran on, predicting, and the
+  chain-stall watchdog ended its match after its threshold (2500 ticks with the default settings).
+
+  With a reconnect's or a resync's full state, a peer-to-peer host now sends the newest tick past its last verified
+  tick at which it holds the receiving player's command (`FullStateResponseMessage.NewestHeldTick`). An empty command
+  that a real input would replace — one the host filled in while the player was away, or one the player sent — does
+  not count. The peer, whose inputs the full state clears, goes on after that tick: it puts no input where the host
+  already holds one, not even an empty one, and it sends again the ticks after it that the host never got. Its first
+  input after the full state may land a tick later than before, as after a corrective reset.
+
+### Compatibility
+
+- **Wire format change — every peer, spectator and client must run the same build as the host or the server; mixed
+  builds are not supported.** `FullStateResponseMessage` carries `NewestHeldTick` at the end. A peer of an earlier
+  build reads a full state from a host of this build and goes on as before. A peer, spectator or client of this build
+  cannot read a full state from a host or a server-driven server of an earlier build: its late join, reconnect or
+  resync does not finish, a server-driven client never starts the match (it waits for the first full state), and a
+  peer-to-peer peer cannot apply the host's corrective resets.
+
+### Tests
+
+- **A full state that clears a peer's inputs.** Fifty-one new dotnet tests; on 0.17.4 twelve fail and the nine
+  that read the new field do not build. A late joiner that sent at its join tick holds the host's command there
+  after it reconnects before that tick, or asks for a resync itself before it, with no resync from any peer. A guest
+  whose last command was lost with its link keeps verifying, with no desync and no watchdog fill — in one run of 400
+  and one of 2700 frames, and across 64 runs of link latency, reconnect hold and extra delay, with a command every
+  tick and with none. Across the same 64 runs, a guest that presses nothing after it reconnects holds, at each tick
+  it verifies, the command the host holds there. A guest that reconnects while the host's extra delay is above its
+  own puts its first input on the tick it aims at and loses none. A late joiner whose commands reach the host late
+  keeps the host verifying after it asks for a resync itself. The host sends the newest tick it holds of the
+  receiving player with a reconnect's and a resync's full state — below the full-state tick too, and leaving out the
+  empty commands it filled in while the player was away — and the full-state tick − 1 to a spectator and with a
+  corrective reset; the message keeps the new field on the wire, and an earlier build's message is not read.
+  Controls keep verifying as before: late joiners whose join tick holds no other input, with no drop, and past their
+  join tick across 120 runs; guests whose lost commands are not past the host's catch-up, with no drop, and that ask
+  for a resync themselves.
+
 ## [0.17.4] - 2026-12-05
 
 ### Fixed

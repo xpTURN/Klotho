@@ -108,8 +108,9 @@ namespace xpTURN.Klotho.Core
         // Sentinel int.MinValue: no prev cmd. First cmd trivially passes (targetTick > int.MinValue + 1).
         private int _lastSentCmdTick = int.MinValue;
 
-        // _lastSentCmdTick as it was when this peer last applied a corrective reset, or -1. While the two are
-        // equal nothing has been sent since the reset.
+        // _lastSentCmdTick as it was when this peer last applied a corrective reset, or the newest tick at which the
+        // host held this peer's command when this peer last applied a full state that cleared its inputs, or -1. While
+        // the two are equal nothing has been sent since the reset.
         private int _sentTickAtCorrectiveReset = -1;
 
         // Late-join spawn floor. A late-joining guest's own cmd.Tick must not precede its joinTick —
@@ -1728,6 +1729,10 @@ namespace xpTURN.Klotho.Core
         // The latest tick the input buffer holds a command for.
         internal int NewestBufferedTick => _inputBuffer.NewestTick;
 
+        // An unsealed empty command at (tick, playerId), which a real input of that player replaces on arrival.
+        internal bool HoldsUnsealedEmpty(int tick, int playerId)
+            => _inputBuffer.GetCommand(tick, playerId) is EmptyCommand && !_inputBuffer.IsSealed(tick, playerId);
+
         private int SentReliableAt(int tick) => _sentReliablePerTick.TryGetValue(tick, out int n) ? n : 0;
 
         public void EscalateExtraDelay(int step, int max)
@@ -1855,14 +1860,19 @@ namespace xpTURN.Klotho.Core
                 int sentTick = Math.Max(_lastSentCmdTick, _lateJoinPrefillEndTick);
                 bool clampEngaged = targetTick < sentTick;
                 if (_sentTickAtCorrectiveReset >= 0 && _sentTickAtCorrectiveReset == _lastSentCmdTick
-                    && targetTick <= _lastSentCmdTick && !(command is EmptyCommand))
+                    && targetTick <= _lastSentCmdTick
+                    && (!(command is EmptyCommand) || !_inputBuffer.HasCommandForTick(_lastSentCmdTick, LocalPlayerId)))
                 {
-                    // The first input since a corrective reset moved this peer back behind what it had sent. The
-                    // last sent tick already holds this player's command on every peer, an empty one where nothing
-                    // was pressed, so the input goes to the tick after it, which no peer holds yet.
+                    // The first input since a corrective reset, or since a full state that cleared the inputs, moved
+                    // this peer back behind the last sent tick. That tick already holds this player's command on the
+                    // host, an empty one where nothing was pressed, and on every peer once the reset or the catchup
+                    // has run, so the input goes to the tick after it, which no peer holds yet. An empty command goes
+                    // there too while this peer does not hold its own command at that tick, as after a full state that
+                    // cleared the inputs: left on that tick, it would stand in for the host's command until the
+                    // catchup brought that one.
                     int afterLastSent = _lastSentCmdTick + 1;
 #if DEBUG || UNITY_EDITOR
-                    _logger?.KDebug($"[KlothoEngine] cmd.Tick after a corrective reset moved this peer back: computed={targetTick}, sent={afterLastSent}");
+                    _logger?.KDebug($"[KlothoEngine] cmd.Tick after a corrective reset or a cleared-input full state moved this peer back: computed={targetTick}, sent={afterLastSent}");
 #endif
                     targetTick = afterLastSent;
                 }

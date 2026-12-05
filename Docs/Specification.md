@@ -1183,7 +1183,7 @@ INetworkTransport:
 | **Sync** | | |
 | SyncHash | 30 | State-hash sync verification. A peer-to-peer host keeps a guest's hash only for the sender's own player, and drops one for a tick past the future window of `Command` |
 | SyncHashAck | 31 | SyncHash receipt ack |
-| FullState | 32 | Full state transmission |
+| FullState | 32 | Full state transmission. It also carries `NewestHeldTick` (appended after the original fields). A peer-to-peer host's answer to a player — late join, reconnect or resync — carries the newest tick past the host's last verified tick at which it holds the receiving player's command, or that verified tick when it holds none; an unsealed empty command does not count, since a real input of that player replaces it. Only a reconnect within the session and a resync read it: the peer, whose inputs the full state clears, goes on after that tick — it puts no input where the host already holds one and sends again what never reached the host after that tick. A spectator's answer and the corrective-reset broadcast carry `Tick - 1`, the server-driven server sends 0, and nothing reads those |
 | FullStateRequest | 33 | Request full state. The authority answers each peer, a spectator included, at most once every 2 seconds |
 | **Connection** | | |
 | Ping | 40 | Latency measurement |

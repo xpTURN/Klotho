@@ -597,7 +597,8 @@ namespace xpTURN.Klotho.Core
         /// A corrective reset keeps the inputs at <paramref name="tick"/> and later on every peer. Each of them is the
         /// peer's own or one the host holds and relays, so the peers keep agreeing, and an input already sent for one
         /// of those ticks stays where it was sent. Any other full state clears the buffer, and the catchup brings back
-        /// what the host holds.
+        /// what the host holds. This peer then goes on after the tick the host sends with the full state: the newest at
+        /// which the host holds this peer's command, an unsealed empty one aside.
         /// </summary>
         private void ResetInputsAfterFullState(int tick, bool correctiveReset)
         {
@@ -614,7 +615,17 @@ namespace xpTURN.Klotho.Core
             _inputBuffer.Clear();
             _inputBuffer.RestoreReliableHighWater(_reliableHighWaterScratch);
             _lateJoinPrefillEndTick = int.MinValue;
-            if (_lastSentCmdTick < 0)
+            // The forward gap fill starts after the host's tick, so a command lost on the way after that tick is sent
+            // again and none at or before it is. An input that would aim at that tick or before goes to the tick after
+            // it, as after a corrective reset. Below `tick` no input aims that low, and the marker is cleared so that an earlier
+            // reset's cannot match by chance.
+            if (_networkService is KlothoNetworkService service)
+            {
+                int newestHeldTick = service.FullStateNewestHeldTick;
+                _lastSentCmdTick = newestHeldTick;
+                _sentTickAtCorrectiveReset = newestHeldTick >= tick ? newestHeldTick : -1;
+            }
+            else if (_lastSentCmdTick < 0)
                 _lastSentCmdTick = tick - 1;
         }
 

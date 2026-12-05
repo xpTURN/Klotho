@@ -272,6 +272,66 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(expectedHash, restored.StateHash);
         }
 
+        [Test]
+        public void FullStateResponseMessage_RoundTrip_PreservesTheNewestHeldTick()
+        {
+            var original = new FullStateResponseMessage
+            {
+                Tick = 500,
+                StateHash = 7,
+                StateData = new byte[] { 1, 2, 3 },
+                StaticFingerprint = 9,
+                NewestHeldTick = 523,
+            };
+            var restored = RoundTrip<FullStateResponseMessage>(original);
+
+            Assert.AreEqual(523, restored.NewestHeldTick);
+            Assert.AreEqual(500, restored.Tick);
+            Assert.AreEqual(9, restored.StaticFingerprint);
+        }
+
+        [Test]
+        public void AFullStateResponseWithoutTheNewestHeldTick_IsNotRead()
+        {
+            var current = new MessageSerializer().Serialize(new FullStateResponseMessage
+            {
+                Tick = 500,
+                StateHash = 7,
+                StateData = new byte[] { 1, 2, 3 },
+                StaticFingerprint = 9,
+                NewestHeldTick = 523,
+            });
+
+            Assert.IsNotNull(new MessageSerializer().Deserialize(current, current.Length), "precondition: the current layout is read");
+            Assert.IsNull(new MessageSerializer().Deserialize(current, current.Length - 4));
+        }
+
+        // A later build's message with a field past the newest held tick.
+        [Test]
+        public void AFullStateResponseWithBytesAfterTheNewestHeldTick_KeepsItsFields()
+        {
+            var current = new MessageSerializer().Serialize(new FullStateResponseMessage
+            {
+                Tick = 500,
+                StateHash = 7,
+                StateData = new byte[] { 1, 2, 3 },
+                StaticFingerprint = 9,
+                NewestHeldTick = 523,
+            });
+            var longer = new byte[current.Length + 4];
+            Array.Copy(current, longer, current.Length);
+            longer[current.Length] = 0x2A;
+
+            var restored = new MessageSerializer().Deserialize(longer, longer.Length) as FullStateResponseMessage;
+
+            Assert.IsNotNull(restored);
+            Assert.AreEqual(500, restored.Tick);
+            Assert.AreEqual(7, restored.StateHash);
+            Assert.AreEqual(3, restored.StateData.Length);
+            Assert.AreEqual(9, restored.StaticFingerprint);
+            Assert.AreEqual(523, restored.NewestHeldTick);
+        }
+
         #endregion
 
         #region PlayerStateNotificationMessage
