@@ -102,8 +102,12 @@ namespace xpTURN.Klotho.Helper.Tests
         /// </summary>
         public void AlignTick(int tick) => CurrentTick = tick;
 
+        /// <summary>Optional hook invoked at the start of each Tick(commands) call with the tick it runs and its commands.</summary>
+        public Action<int, List<ICommand>> OnTickCommands { get; set; }
+
         public void Tick(List<ICommand> commands)
         {
+            OnTickCommands?.Invoke(CurrentTick, commands);
             // Save state before Tick for rollback restoration
             if (UseDeterministicHash)
                 _stateSnapshots[CurrentTick] = _deterministicState;
@@ -126,6 +130,8 @@ namespace xpTURN.Klotho.Helper.Tests
 
             for (int i = 0; i < commands.Count; i++)
             {
+                if (TrackReliableCommands && TrackParticipants && commands[i] is IReliableCommand reliableCmd)
+                    _participants.Add(ReliableCommandParticipant(commands[i].PlayerId, reliableCmd.SequenceNumber));
                 if (commands[i] is PlayerJoinCommand joinCmd)
                 {
                     _playerCount++;
@@ -176,7 +182,34 @@ namespace xpTURN.Klotho.Helper.Tests
             }
         }
 
-        public long GetStateHash() => UseDeterministicHash ? _deterministicState : StateHash;
+        /// <summary>
+        /// With <see cref="TrackParticipants"/>, the state hash is the sorted participants', as a game whose
+        /// state a join changes.
+        /// </summary>
+        public bool HashParticipants { get; set; }
+
+        /// <summary>
+        /// With <see cref="TrackParticipants"/>, every reliable command that runs also goes into the participants, as
+        /// <see cref="ReliableCommandParticipant"/>, as a game whose state a reliable command changes.
+        /// </summary>
+        public bool TrackReliableCommands { get; set; }
+
+        /// <summary>The participant entry a run reliable command adds with <see cref="TrackReliableCommands"/>.</summary>
+        public static int ReliableCommandParticipant(int playerId, int sequenceNumber) => 10000 + playerId * 1000 + sequenceNumber % 1000;
+
+        public long GetStateHash()
+        {
+            if (HashParticipants && TrackParticipants)
+            {
+                var sorted = new List<int>(_participants);
+                sorted.Sort();
+                long hash = 17;
+                foreach (var id in sorted)
+                    hash = hash * 31 + id + 1;
+                return hash;
+            }
+            return UseDeterministicHash ? _deterministicState : StateHash;
+        }
 
         /// <summary>
         /// Number of engine-triggered <see cref="SaveSnapshot"/> calls — distinguishes the

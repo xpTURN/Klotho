@@ -858,6 +858,7 @@ namespace xpTURN.Klotho.Network
             // Snapshot RTT sample before info.Reset() clears LastAvgRtt — used below to seed RecommendedExtraDelay.
             int reconnectAvgRtt = info.LastAvgRtt;
             _peerToPlayer[peerId] = msg.PlayerId;
+            _maxCommandTickByPeer.Remove(peerId);
             info.Reset();
             _disconnectedPlayerCount--;
             _engine?.NotifyPlayerReconnected(msg.PlayerId);

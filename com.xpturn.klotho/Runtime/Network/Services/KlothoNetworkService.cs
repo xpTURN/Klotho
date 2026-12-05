@@ -157,6 +157,8 @@ namespace xpTURN.Klotho.Network
         private readonly HashSet<int> _pendingPeers = new HashSet<int>();
         private readonly HashSet<int> _forgedReadyWarnedPeers = new HashSet<int>();
         private readonly HashSet<int> _futureCommandWarnedPeers = new HashSet<int>();
+        private readonly HashSet<int> _pastReliableWarnedPeers = new HashSet<int>();
+        private readonly Dictionary<int, int> _maxCommandTickByPeer = new Dictionary<int, int>();
         private readonly HashSet<int> _inboundDropWarnedPeers = new HashSet<int>();
         private readonly HashSet<int> _guardDisconnectedPeers = new HashSet<int>();
         private readonly Dictionary<int, long> _peerConnectedAtMs = new Dictionary<int, long>();
@@ -318,6 +320,10 @@ namespace xpTURN.Klotho.Network
         private int _droppedDuplicateReliableCount;
 
         internal int DroppedDuplicateReliableCount => _droppedDuplicateReliableCount;
+
+        private int _droppedPastReliableCount;
+
+        internal int DroppedPastReliableCount => _droppedPastReliableCount;
 
         // Past the host's current tick by more than the window of FutureInputSlackTicks.
         internal bool IsPastFutureCommandWindow(int tick)
@@ -489,6 +495,7 @@ namespace xpTURN.Klotho.Network
             _sessionConfig = engine.SessionConfig;
             _simConfig = engine.SimulationConfig;
             engine.OnVerifiedInputBatchReady += HandleVerifiedInputBatchReady;
+            engine.OnRollbackExecuted += HandleRollbackExecuted;
             engine.OnDisconnectedInputNeeded += HandleDisconnectedInputNeeded;
             engine.OnCatchupComplete += HandleCatchupComplete;
             engine.OnExtraDelayChanged += HandleEngineExtraDelayChanged;
@@ -930,6 +937,8 @@ namespace xpTURN.Klotho.Network
             _peerToPlayer.Clear();
             _forgedReadyWarnedPeers.Clear();
             _futureCommandWarnedPeers.Clear();
+            _pastReliableWarnedPeers.Clear();
+            _maxCommandTickByPeer.Clear();
             _inboundDropWarnedPeers.Clear();
             _guardDisconnectedPeers.Clear();
             _peerDeviceIds.Clear();
@@ -1801,6 +1810,25 @@ namespace xpTURN.Klotho.Network
                     GuardDisconnect(fromPeerId);
                     return;
                 }
+
+                // A guest's command ticks never decrease, so a reliable command below the highest tick the host has
+                // had from that guest is forged: it would make every peer roll back. It is neither stored nor relayed,
+                // and the guest stays connected, as for the future window.
+                if (_maxCommandTickByPeer.TryGetValue(fromPeerId, out int maxCommandTick))
+                {
+                    if (command is IReliableCommand && msg.Tick < maxCommandTick)
+                    {
+                        _droppedPastReliableCount++;
+                        if (_pastReliableWarnedPeers.Add(fromPeerId))
+                            _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Dropped (past reliable): tick={msg.Tick}, maxTick={maxCommandTick}, peerId={fromPeerId}, playerId={msg.PlayerId} — below a tick this guest already sent; further drops from this peer are counted, not logged");
+                        CommandPool.Return(command);
+                        return;
+                    }
+                    if (msg.Tick > maxCommandTick)
+                        _maxCommandTickByPeer[fromPeerId] = msg.Tick;
+                }
+                else
+                    _maxCommandTickByPeer[fromPeerId] = msg.Tick;
 
                 // If the (tick, playerId) slot is sealed locally (host has already filled with
                 // an empty placeholder and chain advanced past it), suppress relay so other peers

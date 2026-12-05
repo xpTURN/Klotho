@@ -573,6 +573,19 @@ SimpleInputPredictor.PredictInput(playerId, tick, previousCommands):
 ```
 Real input arrives (OnCommandReceived):
 │
+├─ P2P system command (join, reliable command) stored for the first time after its tick ran
+│  (network arrival or catch-up batch) — it has no prediction to miss:
+│     ├─ tick < last full state tick (a late joiner: the tick its catch-up ended)
+│     │     → already in that full state → not run again
+│     ├─ a late joiner still catching up, or a network arrival past the rollback window
+│     │  (tick < CurrentTick − MaxRollbackTicks) → not run on this peer
+│     └─ else → Rollback(its tick); Synced events of ticks already dispatched are
+│           reported via OnSyncedEventDivergence (Added), not fired
+│  A P2P spectator that stores one for a tick it ran re-runs from that tick when its
+│  confirmed tick next rises, if a snapshot still restores that tick; a host rollback
+│  over ticks already sent to a spectator resends them to it, and the spectator drops
+│  a resent system command other than a join or a reliable one for a tick it confirmed
+│
 ├─ compare against the predicted input
 ├─ if CommandTypeId mismatch:
 │     Rollback(targetTick)
@@ -1163,7 +1176,7 @@ INetworkTransport:
 | PlayerJoin | 14 | Player-join notification. Carries the optional lobby `Ticket` (opaque base64url credential) and an unverified `ClaimedDisplayName` (no-lobby nickname) — see Player Identity Handoff (§9.6) |
 | JoinReject | 15 | Room-join rejection. `Reason` is a wire byte: room codes 1~5, identity codes 6~11 — distinct from the client-local `JoinFailReason` enum (mapped by `FromJoinReject`); see §9.6 |
 | **Command** | | |
-| Command | 20 | Player input command. A peer-to-peer host drops a guest's command for a tick more than `MaxRollbackTicks + MaxRollbackTicks/2 + InputDelayTicks + KlothoNetworkService.FutureInputSlackTicks` (256 by default) `+ SessionConfig.LateJoinDelayTicks` (10 by default) past its current tick — not stored, not relayed, the guest stays connected — and disconnects a guest that sends more than `KlothoNetworkService.MaxReliableCommandsPerTick` (64 by default) reliable commands for one tick (a sender moves a reliable command that finds its tick full to the next tick). It drops, without relaying, a reliable command whose sequence number it has already seen. A guest the host disconnects for a command (malformed, in another player's name, authority-only, or past the reliable cap) is logged and disconnected once, and its later commands are ignored until the disconnect arrives |
+| Command | 20 | Player input command. A peer-to-peer host drops a guest's command for a tick more than `MaxRollbackTicks + MaxRollbackTicks/2 + InputDelayTicks + KlothoNetworkService.FutureInputSlackTicks` (256 by default) `+ SessionConfig.LateJoinDelayTicks` (10 by default) past its current tick — not stored, not relayed, the guest stays connected — and disconnects a guest that sends more than `KlothoNetworkService.MaxReliableCommandsPerTick` (64 by default) reliable commands for one tick (a sender moves a reliable command that finds its tick full to the next tick). It drops, without relaying, a reliable command whose sequence number it has already seen, and a reliable command for a tick below the highest tick of a command it already took from that guest — counted, logged once per guest, the guest stays connected. A guest the host disconnects for a command (malformed, in another player's name, authority-only, or past the reliable cap) is logged and disconnected once, and its later commands are ignored until the disconnect arrives |
 | CommandAck | 21 | Command receipt ack |
 | CommandRequest | 22 | Re-request a missing command |
 | ReliableCommandSubmit | 23 | Reliable command submit (`IReliableCommand`) — client→authority, tick-less; the authority assigns the execution tick. ServerDriven path; P2P uses the legacy path (see API §3.4). The server holds at most `ServerNetworkService.MaxPendingReliableCommands` (64 by default) pending per player and disconnects a peer that sends past it; a player who leaves before the match runs leaves no pending command or sequence to the next player given its id. Only an `IReliableCommand` is accepted: a peer that submits any other kind of command is disconnected. The server places a player's commands so that the ones sharing a tick sort in sequence order — a command that would sort before the one placed last waits for the next tick — so they run in the order the player issued them |

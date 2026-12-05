@@ -391,6 +391,7 @@ namespace xpTURN.Klotho.Core
 
             // 3. Tick synchronization
             CurrentTick = tick;
+            _lateSystemCommandFloorTick = tick;
             
             // Keep the service's piggyback tick in sync — _localTick is otherwise only updated
             // inside tick execution, so every send before the first post-restore tick (LateJoin/
@@ -610,6 +611,7 @@ namespace xpTURN.Klotho.Core
             _inputBuffer.SnapshotReliableHighWaterBefore(tick, _reliableHighWaterScratch);
             _inputBuffer.Clear();
             _inputBuffer.RestoreReliableHighWater(_reliableHighWaterScratch);
+            _lateJoinPrefillEndTick = int.MinValue;
             if (_lastSentCmdTick < 0)
                 _lastSentCmdTick = tick - 1;
         }

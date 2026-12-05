@@ -98,9 +98,8 @@ namespace xpTURN.Klotho.Network.Tests
             => string.Join(" ; ", Enumerable.Range(tick, 2).Select(t =>
                 $"t{t}=[{string.Join(" ", Buffer(engine).GetCommandList(t).Select(c => $"{c.CommandTypeId}:{c.PlayerId}"))}]"));
 
-        // With every peer hashing its commands, the late joiner's pre-join empty inputs reach the slow guest after it
-        // ran their ticks, and the guest's resync makes the late joiner see a desync before its first sync check
-        // matches.
+        // With every peer hashing its commands and a slow guest that resyncs, the late joiner's state is made to differ
+        // two frames after its catch-up ends, so it sees a desync before its first sync check matches.
         [Test]
         public void ALateJoinerThatSeesADesyncBeforeItsFirstSyncCheck_RollsBackToItsCatchUpEnd_AndFollowsTheHost()
         {
@@ -115,11 +114,23 @@ namespace xpTURN.Klotho.Network.Tests
             late.Engine.OnRollbackExecuted += (from, to) => rollbackTargets.Add(to);
             Run(1);
             RequestResyncMethod.Invoke(G1.Engine, null);
+            for (int i = 0; i < 50 && catchUpEndTick < 0; i++)
+                Run(1);
+            Run(2);
+            Assert.AreEqual(catchUpEndTick, MatchedSyncTick(late.Engine), "precondition: the late joiner's last matched sync check is its catch-up end");
+            int rollbacksBeforeDesync = -1;
+            late.Engine.OnDesyncDetected += (local, remote) =>
+            {
+                if (rollbacksBeforeDesync < 0)
+                    rollbacksBeforeDesync = rollbackTargets.Count;
+            };
+            late.Simulation.DivergeState();
 
             AssertFollowsTheHost(late, "late joiner");
             Assert.Greater(catchUpEndTick, fullStateTick, "precondition: the late joiner ran ticks in catch-up mode");
-            Assert.IsNotEmpty(rollbackTargets, "precondition: the late joiner rolled back");
-            Assert.AreEqual(catchUpEndTick, rollbackTargets[0], "the late joiner's desync recovery did not roll back to its catch-up end");
+            Assert.GreaterOrEqual(rollbacksBeforeDesync, 0, "precondition: the late joiner saw a desync");
+            Assert.Greater(rollbackTargets.Count, rollbacksBeforeDesync, "precondition: the late joiner rolled back after its desync");
+            Assert.AreEqual(catchUpEndTick, rollbackTargets[rollbacksBeforeDesync], "the late joiner's desync recovery did not roll back to its catch-up end");
         }
 
         // A late joiner whose full state did not match keeps no desync-recovery target, and the ticks it runs on top

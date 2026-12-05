@@ -31,6 +31,8 @@ namespace xpTURN.Klotho.Helper.Tests
         private IKLogger _logger;
         private SimulationConfig _simulationConfig = new SimulationConfig();
         private bool _trackParticipants;
+        private bool _hashParticipants;
+        private bool _trackReliableCommands;
         // Factory, not a value: CreatePeer serves host AND guests, and SessionConfig has no Clone
         // (SimulationConfig does), so a single instance would be shared across peers — a guest's
         // GameStart write-back would then land on the host's config. Default stays authored-0 so
@@ -82,11 +84,15 @@ namespace xpTURN.Klotho.Helper.Tests
 
         /// <summary>
         /// Every peer's simulation holds the participants in its state (TestSimulation.TrackParticipants), seeded
-        /// from the host's player list when the game starts. Call before creating the host.
+        /// from the host's player list when the game starts. With hashParticipants, they are also each peer's state
+        /// hash (TestSimulation.HashParticipants). With trackReliableCommands, every reliable command that runs joins
+        /// them too (TestSimulation.TrackReliableCommands). Call before creating the host.
         /// </summary>
-        public KlothoTestHarness WithParticipantTracking()
+        public KlothoTestHarness WithParticipantTracking(bool hashParticipants = false, bool trackReliableCommands = false)
         {
             _trackParticipants = true;
+            _hashParticipants = hashParticipants;
+            _trackReliableCommands = trackReliableCommands;
             return this;
         }
 
@@ -186,6 +192,30 @@ namespace xpTURN.Klotho.Helper.Tests
             foreach (var guest in _guests)
             {
                 if (!guest.Transport.IsConnected) continue;
+                if (guest.Phase == SessionPhase.Playing)
+                    guest.Engine.Update(deltaTime);
+            }
+        }
+
+        // One frame in which `paused` neither pumps its network service nor runs its engine, as a peer whose loop stops
+        // (a scene load); its messages wait in its transport.
+        public void TickExcept(TestPeer paused, float deltaTime = 0.025f)
+        {
+            TestTransport.AdvanceFrame();
+            if (_host != paused && !IsCatchingUp(_host))
+                _host.NetworkService.Update();
+            foreach (var guest in _guests)
+            {
+                if (guest == paused || !guest.Transport.IsConnected) continue;
+                if (!IsCatchingUp(guest))
+                    guest.NetworkService.Update();
+            }
+
+            if (_host != paused && _host.Phase == SessionPhase.Playing)
+                _host.Engine.Update(deltaTime);
+            foreach (var guest in _guests)
+            {
+                if (guest == paused || !guest.Transport.IsConnected) continue;
                 if (guest.Phase == SessionPhase.Playing)
                     guest.Engine.Update(deltaTime);
             }
@@ -396,7 +426,7 @@ namespace xpTURN.Klotho.Helper.Tests
                     Transport = transport,
                     NetworkService = new KlothoNetworkService(),
                     Engine = new KlothoEngine(_simulationConfig, _sessionConfigFactory()),
-                    Simulation = new TestSimulation { UseDeterministicHash = deterministicHash, TrackParticipants = _trackParticipants },
+                    Simulation = new TestSimulation { UseDeterministicHash = deterministicHash, TrackParticipants = _trackParticipants, HashParticipants = _hashParticipants, TrackReliableCommands = _trackReliableCommands },
                 };
                 built.NetworkService.InitializeFromConnection(result, _commandFactory, _logger);
                 built.NetworkService.SeedLateJoinPlayers(result.LateJoinPayload);
@@ -467,7 +497,7 @@ namespace xpTURN.Klotho.Helper.Tests
                     Transport = transport,
                     NetworkService = new KlothoNetworkService(),
                     Engine = new KlothoEngine(_simulationConfig, _sessionConfigFactory()),
-                    Simulation = new TestSimulation { UseDeterministicHash = deterministicHash, TrackParticipants = _trackParticipants },
+                    Simulation = new TestSimulation { UseDeterministicHash = deterministicHash, TrackParticipants = _trackParticipants, HashParticipants = _hashParticipants, TrackReliableCommands = _trackReliableCommands },
                 };
                 built.NetworkService.InitializeFromConnection(result, _commandFactory, _logger);
                 built.NetworkService.SeedReconnectPlayers(result.ReconnectPayload);
@@ -606,7 +636,7 @@ namespace xpTURN.Klotho.Helper.Tests
                 Transport = new TestTransport(),
                 NetworkService = new KlothoNetworkService(),
                 Engine = new KlothoEngine(_simulationConfig, _sessionConfigFactory()),
-                Simulation = new TestSimulation { TrackParticipants = _trackParticipants },
+                Simulation = new TestSimulation { TrackParticipants = _trackParticipants, HashParticipants = _hashParticipants, TrackReliableCommands = _trackReliableCommands },
             };
 
             peer.NetworkService.Initialize(peer.Transport, _commandFactory, _logger);

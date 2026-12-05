@@ -216,7 +216,26 @@ namespace xpTURN.Klotho.Core
             // it), so the prediction reconcile is neither needed nor correct — keep the bare add.
             if (_isSpectatorMode)
             {
+                // The host resends a range a rollback of its own covered, so a system command for a tick this
+                // spectator already confirmed comes again. The buffer drops a reliable command or a join it holds;
+                // any other system command is dropped here.
+                if (command is ISystemCommand && !(command is IReliableCommand) && !(command is PlayerJoinCommand)
+                    && command.Tick <= _spectatorLastConfirmedTick)
+                {
+                    CommandPool.Return(command);
+                    return;
+                }
+
+                // A system command stored for a tick this spectator already ran is re-run from that tick when the
+                // confirmed tick next rises, if a snapshot can restore that tick.
+                int spectatorSystemCommandsBefore = SystemCommandCountBefore(command);
+                int commandTick = command.Tick, commandPlayerId = command.PlayerId;
                 _inputBuffer.AddCommand(command);
+                if (spectatorSystemCommandsBefore >= 0 && commandTick < CurrentTick && commandTick >= _lateSystemCommandFloorTick
+                    && _inputBuffer.CountSystemCommands(commandTick, commandPlayerId) != spectatorSystemCommandsBefore
+                    && (_spectatorPredictionStartTick < 0 || commandTick < _spectatorPredictionStartTick)
+                    && SpectatorCanRollBackTo(commandTick))
+                    _spectatorPredictionStartTick = commandTick;
                 return;
             }
 
@@ -227,7 +246,9 @@ namespace xpTURN.Klotho.Core
             // resyncOnDeepRollback: a rollback target below the snapshot-ring window falls back to
             // FullStateResync; the command is seated first so resync's buffer Clear disposes it
             // (no separate pool Return — it is buffer-owned once stored).
+            int systemCommandsBefore = SystemCommandCountBefore(command);
             var storeResult = _inputBuffer.AddCommandChecked(command);
+            RollBackForLateSystemCommand(command, systemCommandsBefore, resyncOnDeepRollback: true);
             ReconcileConfirmedAgainstPrediction(command, storeResult, resyncOnDeepRollback: true);
         }
 
@@ -243,6 +264,7 @@ namespace xpTURN.Klotho.Core
             _spectatorLastConfirmedTick = tick - 1;
             _spectatorPredictionStartTick = -1;
             _prevSpectatorLastConfirmedTick = tick - 1;
+            _lateSystemCommandFloorTick = tick;
             _accumulator = 0;
             _inputBuffer.Clear();
             _pendingCommands.Clear();
@@ -322,6 +344,10 @@ namespace xpTURN.Klotho.Core
             DispatchTickEvents(executedTick, FrameState.Predicted);
             _logger?.KDebug($"[Spectator] PredictedTick: executedTick={executedTick}, frame.Tick after={_simulation.CurrentTick}");
         }
+
+        // Whether SpectatorHandleConfirmedInput can roll back to the tick.
+        private bool SpectatorCanRollBackTo(int tick)
+            => _simulation is xpTURN.Klotho.ECS.EcsSimulation ecsSim ? ecsSim.HasSnapshot(tick) : _simulation.GetNearestRollbackTick(tick) >= 0;
 
         private void SpectatorHandleConfirmedInput()
         {

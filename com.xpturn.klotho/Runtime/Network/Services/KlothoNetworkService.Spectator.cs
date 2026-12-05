@@ -256,6 +256,19 @@ namespace xpTURN.Klotho.Network
             }
         }
 
+        // A rollback re-ran ticks a spectator was already sent, and a system command stored late is in them only
+        // now: the next batch resends the range from the rolled-back tick. -1 marks a spectator not yet started.
+        private void HandleRollbackExecuted(int fromTick, int resolvedTick)
+        {
+            if (resolvedTick <= 0)
+                return;
+            for (int i = 0; i < _spectators.Count; i++)
+            {
+                if (_spectators[i].LastSentTick >= resolvedTick)
+                    _spectators[i].LastSentTick = resolvedTick - 1;
+            }
+        }
+
         private void SendSpectatorCatchupInputs(SpectatorInfo spectator)
         {
             if (_engine == null) return;

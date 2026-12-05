@@ -121,6 +121,12 @@ namespace xpTURN.Klotho.Core
         // CurrentTick + delays naturally passes it.
         private int _lateJoinCommandFloorTick;
 
+        // Last tick of the empty commands the network service sends for a late joiner when its catchup ends, or
+        // int.MinValue. They do not pass through InputCommand, so _lastSentCmdTick stays below them and keeps
+        // marking a peer that has sent no command of its own; the monotonic clamp and the forward gap fill go on
+        // from the larger of the two. A full state that clears the buffer clears it.
+        private int _lateJoinPrefillEndTick = int.MinValue;
+
         // [Metrics][LagReductionLatency] tracker — measures actual clamp resolution time after
         // an ApplyExtraDelay decrease. Cleared after the first non-clamped InputCommand following the decrease.
         private bool _lagReductionPending;
@@ -1713,6 +1719,8 @@ namespace xpTURN.Klotho.Core
             _logger?.KInformation($"[KlothoEngine][LateJoin] Command floor set: joinTick={joinTick} (CurrentTick={CurrentTick})");
         }
 
+        internal void SetLateJoinPrefillEnd(int tick) => _lateJoinPrefillEndTick = tick;
+
         internal int CountSystemCommands(int tick, int playerId) => _inputBuffer.CountSystemCommands(tick, playerId);
 
         internal bool IsReliableDuplicate(int playerId, int sequenceNumber) => _inputBuffer.IsReliableDuplicate(playerId, sequenceNumber);
@@ -1844,7 +1852,8 @@ namespace xpTURN.Klotho.Core
                 // Prevent non-monotonic cmd.Tick when RecommendedExtraDelay decreases on Reconnect / mid-match.
                 // Applied after fault injection to keep production-ordering invariant in fault tests.
                 // Strict-less-than: same-tick multiple cmds are legal in lockstep, so equal targetTick passes through.
-                bool clampEngaged = targetTick < _lastSentCmdTick;
+                int sentTick = Math.Max(_lastSentCmdTick, _lateJoinPrefillEndTick);
+                bool clampEngaged = targetTick < sentTick;
                 if (_sentTickAtCorrectiveReset >= 0 && _sentTickAtCorrectiveReset == _lastSentCmdTick
                     && targetTick <= _lastSentCmdTick && !(command is EmptyCommand))
                 {
@@ -1859,7 +1868,7 @@ namespace xpTURN.Klotho.Core
                 }
                 else if (clampEngaged)
                 {
-                    int clamped = _lastSentCmdTick;
+                    int clamped = sentTick;
 #if DEBUG || UNITY_EDITOR
                     _logger?.KDebug($"[KlothoEngine] cmd.Tick monotonic clamp: computed={targetTick}, clamped={clamped}");
 #endif
@@ -1885,10 +1894,10 @@ namespace xpTURN.Klotho.Core
                 // later ticks and never revisit the gap, so the chain stalls at the first missing
                 // tick. Emit empty cmds across the gap to keep the chain unbroken. The per-call
                 // extraDelay margin is preserved (e.g., spawn cmd recovery lead).
-                if (_simConfig.Mode != NetworkMode.ServerDriven && _lastSentCmdTick >= 0)
+                if (_simConfig.Mode != NetworkMode.ServerDriven && sentTick >= 0)
                 {
                     int fillEnd = targetTick - extraDelay - 1;
-                    int fillStart = _lastSentCmdTick + 1;
+                    int fillStart = sentTick + 1;
                     if (fillStart <= fillEnd)
                     {
                         for (int t = fillStart; t <= fillEnd; t++)
@@ -2401,8 +2410,31 @@ namespace xpTURN.Klotho.Core
             }
         }
 
+        // A system command has no prediction to miss, so one stored after its tick ran never runs unless a
+        // rollback covers that tick. Below this tick it is already in the state this peer took.
+        private int _lateSystemCommandFloorTick = int.MinValue;
+
+        private int SystemCommandCountBefore(ICommand command)
+            => command is ISystemCommand ? _inputBuffer.CountSystemCommands(command.Tick, command.PlayerId) : -1;
+
+        // Rolls back to the tick of a system command this peer stored after it ran that tick. A catchup runs below
+        // the floor it raises at its end, and a network arrival past the rollback window cannot be re-run.
+        private void RollBackForLateSystemCommand(ICommand command, int countBefore, bool resyncOnDeepRollback)
+        {
+            if (countBefore < 0 || command.Tick >= CurrentTick || command.Tick < _lateSystemCommandFloorTick)
+                return;
+            if (_inputBuffer.CountSystemCommands(command.Tick, command.PlayerId) == countBefore)
+                return;
+            if (_isCatchingUp)
+                return;
+            if (!resyncOnDeepRollback && command.Tick < CurrentTick - _simConfig.MaxRollbackTicks)
+                return;
+            RequestRollbackOrResync(command.Tick, resyncOnDeepRollback);
+        }
+
         private void HandleCommandReceived(ICommand command)
         {
+            int systemCommandsBefore = SystemCommandCountBefore(command);
             // Checked add: the arrival is deserialize-born and unused by the network
             // service after dispatch, so this handler is its sole owner. A sealed drop returns
             // it to the pool at the end of ReconcileConfirmedAgainstPrediction (relocation of the
@@ -2410,6 +2442,7 @@ namespace xpTURN.Klotho.Core
             // there also closes the old pattern of reading a pool-returned instance). Duplicate
             // drops stay GC-delegated.
             var storeResult = _inputBuffer.AddCommandChecked(command);
+            RollBackForLateSystemCommand(command, systemCommandsBefore, resyncOnDeepRollback: false);
             ReconcileConfirmedAgainstPrediction(command, storeResult, resyncOnDeepRollback: false);
         }
 

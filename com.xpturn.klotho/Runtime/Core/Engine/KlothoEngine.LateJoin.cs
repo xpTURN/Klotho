@@ -104,6 +104,8 @@ namespace xpTURN.Klotho.Core
                 // never comes.
                 if (_simConfig.Mode != NetworkMode.ServerDriven && _lastMatchedSyncTick > 0 && _lastMatchedSyncTick < CurrentTick)
                     _lastMatchedSyncTick = CurrentTick;
+                if (_simConfig.Mode != NetworkMode.ServerDriven)
+                    _lateSystemCommandFloorTick = CurrentTick;
 
 #if DEBUG || UNITY_EDITOR
                 long catchupDurationMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - _catchupStartWallMs;

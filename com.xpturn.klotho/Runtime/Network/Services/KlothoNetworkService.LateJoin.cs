@@ -137,6 +137,7 @@ namespace xpTURN.Klotho.Network
                 // (ILockstepNetworkService.SendCommand XML doc).
                 SendCommand(_emptyCommandCache);
             }
+            (_engine as KlothoEngine)?.SetLateJoinPrefillEnd(currentTick + totalPrefill - 1);
 
             _logger?.KInformation($"[KlothoNetworkService][LateJoin] Transition to active: tick={currentTick}, prefilled {totalPrefill} empty commands (InputDelay={inputDelay}, extraDelay={extraDelay}, joinTick={_lateJoinJoinTick})");
         }

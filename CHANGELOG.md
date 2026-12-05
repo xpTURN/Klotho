@@ -1,5 +1,82 @@
 # Changelog
 
+## [0.17.3] - 2026-12-05
+
+### Fixed
+
+- **A peer-to-peer peer runs a join or a reliable command that reaches it after it ran the command's tick.** A
+  system command — a join, or a reliable command — has no prediction, so its arrival never rolled back, and the
+  verified chain looks only at the players' inputs. A peer that stored one after it had run its tick did not run
+  it, unless a rollback for another reason covered that tick:
+  - a late joiner built after its connection's poll returned, with a link delay of 2 frames or more, got its own
+    join only in the host's catch-up batch, which carries the ticks the host has verified;
+  - a guest that reconnected — cold or within the session — while a join was pending, and a late joiner that
+    joined while another one's join was pending, got that join the same way;
+  - a late joiner with no link delay got its own join late when the host verified the join tick late, as while
+    another guest resynced;
+  - a reliable command a late joiner issued right after its catch-up went out on its join tick, and the other
+    peers got it after they had verified that tick.
+
+  In a game whose state a join changes, that peer saw a desync at its next sync check and the desync recovery ran
+  the join, with errors logged and a desync on the host too; otherwise that peer alone left the player, or the
+  reliable command, out to the end. Unity's and Godot's session flows build a late joiner inside the connection
+  callback, which gets its own join in time; the other cases do not depend on when a peer is built. A peer that
+  stores a system command for the first time after it ran the command's tick now rolls back to that tick, for a
+  command from the network or from a catch-up batch, at or above the tick of the last full state it took — for a
+  late joiner, the tick its catch-up ended. A command below that is already in that state and is not run again, as
+  before; so is one that reaches a late joiner while it is still catching up, or reaches a peer from the network
+  past its rollback window (`MaxRollbackTicks`), which that peer does not run, as before. A Synced event raised on a
+  tick whose Synced events were already dispatched is reported through `OnSyncedEventDivergence` (`Added`). The wire
+  format does not change; the change is on the receiving peer.
+- **A peer-to-peer spectator runs a reliable command the host stores after it sent the spectator that tick.** The
+  host sent each spectator a tick only once, so a reliable command that reached the host late never reached a
+  spectator; in a game whose state such a command changes, the host ran it through its desync recovery and the
+  spectator kept a different state to the end. A host rollback over ticks it already sent a spectator now sends them
+  again, and the spectator re-runs from the tick of a system command it stores for a tick it ran — within its
+  snapshot ring, as for its other rollbacks. When its ring no longer holds that tick, the command is not run there,
+  and the ticks the spectator predicted are still corrected. A system command other than a join or a reliable one
+  that comes again for a tick the spectator confirmed is dropped rather than run twice.
+- **A peer-to-peer late joiner whose input delay rises before its first command keeps verifying.** When its catch-up
+  ends, a late joiner sends empty commands for the ticks up to where its own commands start. When its delay rose
+  before its first command, that command went further ahead and the ticks between were not filled: the gap fill
+  that covers them goes on from the last command the peer itself sent, and the late joiner had sent none. Its
+  verified chain stopped at the last of those empty commands, with no error, to the end. A late joiner's commands
+  now go on from the last of those empty commands: the ticks after them are filled, and no command goes below them.
+
+### Changed
+
+- **A peer-to-peer host drops a guest's reliable command for a tick below one that guest already sent.** It is not
+  stored and not relayed; the host counts it and logs the first one from each guest, and the guest stays connected.
+  An honest guest's command ticks never go back — a late joiner's go on from the empty commands it sends when its
+  catch-up ends, also when its delay drops right after. Without the check, a guest could put a reliable command on a
+  past tick and make every peer, which now rolls back for a system command that reaches it late, re-run up to its
+  rollback window each time.
+
+### Tests
+
+- **System commands that arrive after their tick.** A hundred and twenty-nine new dotnet tests; seventy-six fail on
+  0.17.2. A late joiner built after its connection's poll with a link delay of 2 to 10 frames, a guest that
+  reconnects cold or within the session while a join is pending, a second late joiner, and a late joiner whose join
+  the host verifies late run the join, with no desync and no error — with the participants in the state hash, tracked
+  without it, or neither. With every peer hashing its commands, the last one rolls back once, to its join tick,
+  instead of seeing a desync. A reliable command a late joiner issues right after its catch-up runs on every peer,
+  also when its delay drops then — the host drops none of them — and a late joiner whose delay rises before its first
+  command keeps verifying. A reliable command put below a peer's last full state tick, or in a late joiner's
+  catch-up, is not rolled back for, and one above is. Controls run as before: a late joiner built in the connection
+  callback — no rollback, also when a catch-up batch brings its join again — a reconnect with no link delay, and a
+  reliable command from a running peer, with the peers' states equal. A system command that reaches a late joiner
+  whose catch-up spans frames, or reaches a running peer past its rollback window, rolls nothing back and every peer
+  keeps verifying. A spectator runs a reliable command the host stored late and ends with the host's state; one that
+  cannot roll back to that tick skips no rollback and runs its predicted ticks again, and one that the host resends a
+  system command of the game's own runs it once. The host drops a guest's reliable command below a tick it already
+  sent — no peer stores it or rolls back for it, and the guest stays connected — and drops none on the honest paths:
+  reliable commands past a tick's cap right after a catch-up, the first after a corrective reset, after an in-session
+  or a cold reconnect, and a retry. A reliable command that changes the state reaches the other peers after they
+  matched a sync check past its tick, with a sync check every 1, 2 or 5 ticks, and still runs everywhere without a
+  resync. The late joiner of the existing catch-up-end recovery test now gets its desync from a state made to differ
+  after its catch-up — it used to get it from the join it missed — and the test checks that its last matched sync
+  check is its catch-up end before then.
+
 ## [0.17.2] - 2026-12-04
 
 ### Fixed
