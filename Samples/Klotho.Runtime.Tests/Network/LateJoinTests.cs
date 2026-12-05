@@ -318,6 +318,7 @@ namespace xpTURN.Klotho.Network.Tests
         public void PlayerJoinCommand_DeterministicOnRollback()
         {
             AdvanceToTick(8);
+            _networkService.PlayerCount = 3;
 
             // Insert PlayerJoinCommand at tick 10
             var joinCmd = CommandPool.Get<PlayerJoinCommand>();
@@ -472,6 +473,7 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(2, activeIds.Count);
 
             // Simulate PlayerJoinCommand being processed via Tick
+            _networkService.PlayerCount = 3;
             _networkService.FireLateJoinPlayerAdded(2, _engine.CurrentTick + 2);
 
             // Fill inputs so the engine can advance to the join tick
@@ -534,6 +536,7 @@ namespace xpTURN.Klotho.Network.Tests
         public void CatchingUp_PlayerJoinCommand_DeterministicEmptyInputs()
         {
             // Start with 2 players, enter CatchingUp mode
+            _networkService.PlayerCount = 3;
             _engine.StartCatchingUp();
             int startTick = _engine.CurrentTick;
 
@@ -580,6 +583,7 @@ namespace xpTURN.Klotho.Network.Tests
             var engine2 = new KlothoEngine(new SimulationConfig(), new SessionConfig());
             engine2.Initialize(sim2, net2, _logger);
             engine2.Start(enableRecording: false);
+            net2.PlayerCount = 3;
             engine2.StartCatchingUp();
 
             int startTick2 = engine2.CurrentTick;

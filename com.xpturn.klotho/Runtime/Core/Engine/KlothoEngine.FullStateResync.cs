@@ -400,9 +400,10 @@ namespace xpTURN.Klotho.Core
             // window (found via Sweep RelaySealDropCount).
             _networkService?.SetLocalTick(CurrentTick);
 
-            // Peer-to-peer: the roster follows the state a corrective reset or a resync has brought.
+            // Peer-to-peer: the roster follows the state a corrective reset, a resync, a late join or a cold reconnect
+            // has brought.
             if (_simConfig.Mode != NetworkMode.ServerDriven
-                && (reason == ApplyReason.CorrectiveReset || reason == ApplyReason.ResyncRequest)
+                && (reason == ApplyReason.CorrectiveReset || reason == ApplyReason.ResyncRequest || reason == ApplyReason.LateJoin)
                 && _networkService != null
                 && _simulation is IParticipantSource participantSource)
                 RebuildRosterFromState(participantSource);
@@ -535,12 +536,13 @@ namespace xpTURN.Klotho.Core
         private readonly List<int> _rosterScratch = new List<int>();
 
         /// <summary>
-        /// The roster after a corrective reset or a resync has replaced the state: the players the state holds as
-        /// participants that the network service still lists. The state holds a join from its tick on, whether or not
-        /// this peer had run that tick, and the service's list is what drops a player that has left, whose participant
-        /// entry stays. The local player stays in the roster whatever the state holds, as a late joiner is in its own
-        /// roster before its join tick. Players already in the roster keep their order and the others follow in the
-        /// state's order. A state that holds no participant leaves the roster as it is.
+        /// The roster after a corrective reset, a resync, a late join or a cold reconnect has replaced the state: the
+        /// players the state holds as participants that the network service still lists. The state holds a join from
+        /// its tick on, whether or not this peer had run that tick, and the service's list is what drops a player that
+        /// has left, whose participant entry stays. The local player is no exception: a late joiner whose state is
+        /// from before its join tick is out of its own roster, as it is out of every other peer's, and comes in when it
+        /// runs its join. Players already in the roster keep their order and the others follow in the state's order.
+        /// A state that holds no participant leaves the roster as it is.
         /// </summary>
         private void RebuildRosterFromState(IParticipantSource source)
         {
@@ -553,7 +555,7 @@ namespace xpTURN.Klotho.Core
             for (int i = 0; i < _activePlayerIds.Count; i++)
             {
                 int id = _activePlayerIds[i];
-                if (id == LocalPlayerId || (_participantScratch.Contains(id) && IsListedPlayer(players, id)))
+                if (_participantScratch.Contains(id) && IsListedPlayer(players, id))
                     _rosterScratch.Add(id);
             }
             for (int i = 0; i < _participantScratch.Count; i++)

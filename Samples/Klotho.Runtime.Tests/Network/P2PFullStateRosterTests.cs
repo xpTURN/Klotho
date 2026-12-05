@@ -348,13 +348,21 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         [Test]
-        public void ALateJoinerResetBeforeItsJoinTick_StaysInItsOwnRoster()
+        public void ALateJoinerResetBeforeItsJoinTick_IsOutOfItsOwnRosterUntilItsJoinRuns()
         {
             var late = ResetAtOrBeforeAJoinTheGuestsRan(out int joinTick, out _);
 
             Run(1);
             Assert.LessOrEqual(late.Engine.CurrentTick, joinTick, "precondition: the late joiner is back before its join tick");
-            CollectionAssert.Contains(Roster(late), late.LocalPlayerId, "the late joiner's own roster right after the reset");
+            CollectionAssert.AreEqual(new[] { 0, 1, 2 }, Roster(late), "the late joiner's own roster right after the reset");
+
+            for (int i = 0; i < 400 && _h.AllPeers.Any(p => p.Engine.CurrentTick < joinTick + 3); i++)
+                Run(1);
+            AssertEveryRoster(new[] { 0, 1, 2, 3 }, "after the join tick ran again");
+            int hostVerified = Host.Engine.LastVerifiedTick;
+            Run(300);
+            Assert.Greater(Host.Engine.LastVerifiedTick, hostVerified + 150, "the host keeps verifying");
+            Assert.GreaterOrEqual(late.Engine.LastVerifiedTick, Host.Engine.LastVerifiedTick - 6, "the late joiner keeps verifying");
         }
 
         #endregion

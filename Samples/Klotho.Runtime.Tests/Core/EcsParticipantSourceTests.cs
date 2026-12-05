@@ -126,6 +126,7 @@ namespace xpTURN.Klotho.Core.Tests
         // The roster is rebuilt against the network service's player list, and an engine can run without one.
         [TestCase("CorrectiveReset")]
         [TestCase("ResyncRequest")]
+        [TestCase("LateJoin")]
         public void AFullStateWithParticipants_OnAnEngineWithoutANetworkService_LeavesTheRosterAsItIs(string reason)
         {
             var engine = MakeEngine();

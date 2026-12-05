@@ -154,6 +154,18 @@ namespace xpTURN.Klotho.Core
             if (engineSnapshot.ActivePlayerIds != null)
                 _activePlayerIds.AddRange(engineSnapshot.ActivePlayerIds);
 
+            // Peer-to-peer: a player that has left since the snapshot stays out. A leave is not tied to a tick, and
+            // the network service no longer lists the player.
+            if (_simConfig.Mode != NetworkMode.ServerDriven && _networkService != null)
+            {
+                var players = _networkService.Players;
+                for (int i = _activePlayerIds.Count - 1; i >= 0; i--)
+                {
+                    if (!IsListedPlayer(players, _activePlayerIds[i]))
+                        _activePlayerIds.RemoveAt(i);
+                }
+            }
+
             // Clamp the verified chain to before the rollback point.
             // Rewind, NOT a promotion — does not call RecordVerifiedTick. The subsequent
             // chain re-advance (TryAdvanceVerifiedChain) re-records the re-simulated (corrected) set.

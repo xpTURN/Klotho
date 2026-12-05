@@ -117,14 +117,16 @@ namespace xpTURN.Klotho.Network
             // RecommendedExtraDelay shifts the guest's first real cmd.Tick to currentTick + InputDelay + extraDelay,
             // so without extended prefill the local chain has a permanent gap at [currentTick + InputDelay, ...)
             // until the first real cmd arrives. Host side is unaffected because its roster activates this player
-            // only at joinTick; the gap only manifests on the guest's own chain.
+            // only at joinTick; the gap only manifests on the guest's own chain — from joinTick on, and below
+            // it only when the simulation does not report participants and the guest keeps itself in its roster.
             int inputDelay = _engine.InputDelay;
             int extraDelay = _engine.RecommendedExtraDelay;
             int totalPrefill = inputDelay + extraDelay;
             int currentTick = _engine.CurrentTick;
             // The engine floors real cmd.Tick at joinTick (SetLateJoinCommandFloor), so when catchup
             // ends more than (InputDelay + extraDelay) ticks before joinTick, extend the prefill to
-            // cover the widened local-chain gap [currentTick, joinTick) — otherwise the chain stalls
+            // cover the widened local-chain gap [currentTick, joinTick) — otherwise a guest that keeps
+            // itself in its roster below joinTick (the simulation does not report participants) stalls
             // on the uncovered ticks between the prefill end and the floored first real cmd.
             if (_lateJoinJoinTick - currentTick > totalPrefill)
                 totalPrefill = _lateJoinJoinTick - currentTick;

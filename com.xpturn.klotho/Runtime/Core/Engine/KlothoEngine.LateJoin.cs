@@ -100,8 +100,9 @@ namespace xpTURN.Klotho.Core
                 // P2P: the ticks run here used confirmed inputs only, on top of the full state this peer started from,
                 // so this tick is as good a desync-recovery target as that state's — when this peer has one. It is
                 // also the first tick at which this peer holds its own command — a late joiner's own empty inputs
-                // start here — so a recovery rollback to an earlier tick would wait for a command of its own that
-                // never comes.
+                // start here — so a recovery rollback to an earlier tick at or after its join tick, or to any
+                // earlier tick when the simulation does not report participants and the joiner keeps itself in its
+                // roster, would wait for a command of its own that never comes.
                 if (_simConfig.Mode != NetworkMode.ServerDriven && _lastMatchedSyncTick > 0 && _lastMatchedSyncTick < CurrentTick)
                     _lastMatchedSyncTick = CurrentTick;
                 if (_simConfig.Mode != NetworkMode.ServerDriven)
@@ -173,13 +174,17 @@ namespace xpTURN.Klotho.Core
 
         private void HandlePlayerJoinedNotification(int joinedPlayerId)
         {
-            // Engine roster: idempotent add (semantics unchanged).
-            if (!_activePlayerIds.Contains(joinedPlayerId))
+            // Engine roster: idempotent add. Peer-to-peer: a player the session no longer lists left before its join
+            // tick and nobody sends its inputs, so it stays out, as a rollback leaves it out.
+            if (!_activePlayerIds.Contains(joinedPlayerId)
+                && (_simConfig.Mode == NetworkMode.ServerDriven || _networkService == null
+                    || IsListedPlayer(_networkService.Players, joinedPlayerId)))
                 _activePlayerIds.Add(joinedPlayerId);
 
             // Gate the deterministic slot CreateEntity on the FRAME, not _activePlayerIds.
-            // A late-join guest's _activePlayerIds already contains its own id (Initialize seeds it
-            // from the live roster), so the old `!_activePlayerIds.Contains` gate evaluated false on
+            // A late-join guest's _activePlayerIds can already contain its own id (Initialize seeds it
+            // from the live roster, and a simulation that does not report participants keeps it
+            // there), so the old `!_activePlayerIds.Contains` gate evaluated false on
             // the joiner and true on the peers — the joiner SKIPPED the slot CreateEntity while peers
             // created it, an off-by-one entity cursor → permanent hash desync. The frame is hash-locked
             // (the deterministic truth, identical on every node and under rollback re-sim): create the
@@ -306,8 +311,10 @@ namespace xpTURN.Klotho.Core
             // they ran with _timeSyncEnabled false forever and never self-throttled, an
             // asymmetry vs start-join guests. Enable it
             // here, the P2P-only merge point of both seed paths. Ordering: after the state is
-            // seeded (EnableTimeSync clears _remoteTicks; _activePlayerIds was seeded by Initialize
-            // from the live player list, so the throttle has live inputs once catchup feeds them).
+            // seeded (EnableTimeSync clears _remoteTicks; _activePlayerIds holds live players — seeded by
+            // Initialize from the live player list and, when the simulation reports participants, rebuilt
+            // by ApplyFullState from the state's participants the session lists — so the throttle has
+            // live inputs once catchup feeds them).
             EnableTimeSync();
 
             _logger?.KInformation($"[KlothoEngine][P2P] Late Join FullState received, starting catchup: tick={tick}");

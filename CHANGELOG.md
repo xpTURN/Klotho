@@ -1,5 +1,67 @@
 # Changelog
 
+## [0.17.4] - 2026-12-05
+
+### Fixed
+
+- **A peer-to-peer late joiner's roster before its join tick matches every other peer's.** A late joiner's roster —
+  the players whose inputs it waits for and predicts — held itself from its full state's tick on, and so did any
+  other late joiner accepted before it whose join tick had not come, while the other peers take a joiner in only at
+  its join tick. Nobody sends a late joiner's inputs for the ticks before its join tick, so a rollback over those
+  ticks waited for them:
+  - two late joiners overlapped — the second accepted before the first one's join tick — and the first one's loop
+    stopped right after its full state, as for a scene load: the second one's verified tick stopped where its
+    catch-up ended;
+  - a game rolled a late joiner back with `RequestRollback` to a tick between its full state and the end of its
+    catch-up: its verified tick stopped there.
+
+  Its current tick ran on, predicting, and the chain-stall watchdog ended its match after its threshold (2500 ticks
+  with the default settings). The full state of a late join and of a cold reconnect now rebuilds the roster from the
+  state, as the full state of a corrective reset or a resync has since 0.17.0, and the local player is no longer an
+  exception: a late joiner comes into its own roster when its join runs — also after a corrective reset that takes it
+  back before its join tick, where since 0.17.0 it stayed in. A late joiner that joined through
+  `KlothoNetworkService.JoinRoom` without a `KlothoConnection` started with an empty roster and then held only
+  itself, so its verified tick did not wait for the other players; it now holds them. This reads an `EcsSimulation`;
+  with any other `ISimulation` a late joiner's roster stays as it was. The wire format does not change; the change is
+  on the late joiner.
+- **A peer-to-peer rollback to a tick before a player left no longer waits for that player.** A peer takes a player
+  out of its roster when it hears of the leave, which is not tied to a tick. A rollback restored the roster of the
+  tick it went back to, with the player still in it, and the peer then waited at every later tick for inputs nobody
+  sends any more: its verified tick stopped right after the leave and the chain-stall watchdog ended its match — on
+  the host, the match of every peer. Besides a game's own `RequestRollback`, two things rolled back past a leave:
+  - a desync detected right after the leave: the recovery rolled the host and the guest back to their last matched
+    sync check, before the leave;
+  - a link delay that rose well above the input delay just before the leave, so that inputs sent before the leave
+    reached a peer after it had heard of it.
+
+  A rollback now leaves out a player the session no longer lists. A player that is disconnected but has not left
+  stays in, as before. The wire format does not change; the change is on the peer that rolls back.
+- **A peer-to-peer late joiner that leaves before its join tick no longer stops the match.** Every peer still runs
+  its join command at the join tick, and again in a rollback to a tick before it, and the command put the player back
+  into the roster although the session no longer listed it. Nobody sends its inputs, so every peer that ran the join
+  after the leave stopped verifying at the join tick — the host always did — and the chain-stall watchdog ended the
+  match. This took a `ReconnectTimeoutMs` shorter than the late join delay plus the rollback window (about 1.5 s with
+  the default settings). A join now leaves out a player the session no longer lists; its participant slot is created
+  as before. The wire format does not change; the change is on every peer.
+
+### Tests
+
+- **The roster as a function of the tick.** Fifty-four new dotnet tests; forty-three fail on 0.17.3. Two overlapping
+  late joiners keep verifying while the first one's loop stops after its full state, and a late joiner rolled back to
+  its full state tick keeps verifying. A late joiner's roster right after its full state is the session's players
+  without it — through a `KlothoConnection`, through `JoinRoom`, as the second of two late joiners, and after a cold
+  reconnect before its join tick — and every peer's roster is the same after the join tick. A guest or the host
+  rolled back past a leave, a desync right after a leave, and a link delay rising from 0 to 8 or 12 frames up to 6
+  frames before a leave keep the leaver out, with the host and the guest verifying and no desync. A late joiner that
+  leaves for good before its join tick stays out of every roster, also across a rollback of a guest or the host to a
+  tick before the join tick, and everyone keeps verifying. Overlapping late joiners that do not pause keep verifying,
+  as on 0.17.3, and the second one's roster leaves the first one out, which it did not on 0.17.3. Controls keep
+  verifying as before: a cold reconnect of a guest or of a late joiner past its join tick, a late joiner without
+  participant tracking, a join that reaches a guest through a full state before the join tick, across rollbacks to
+  either side of it, a rollback while a guest is disconnected but has not left, and an engine without a network
+  service applying a late join's full state. The test of a late joiner reset before its join tick now checks that it
+  is out of its own roster until its join runs, and that it keeps verifying.
+
 ## [0.17.3] - 2026-12-05
 
 ### Fixed
