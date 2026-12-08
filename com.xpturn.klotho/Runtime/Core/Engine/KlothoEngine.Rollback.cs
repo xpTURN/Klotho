@@ -113,6 +113,13 @@ namespace xpTURN.Klotho.Core
         }
 
         /// <summary>
+        /// Flushes a pending rollback outside the frame, before the network service serves a full state. At the frame end
+        /// the rollback is already flushed and this does nothing; a caller that runs the service without the engine
+        /// (a test harness pump) gets the state the rollback gives.
+        /// </summary>
+        internal void FlushPendingRollbackBeforeFullState() => FlushPendingRollback();
+
+        /// <summary>
         /// Flushes pending rollback requests (called at frame end).
         /// </summary>
         private void FlushPendingRollback()
@@ -222,9 +229,10 @@ namespace xpTURN.Klotho.Core
                     for (int i = 0; i < received.Count; i++)
                         _tickCommandsCache.Add(received[i]);
 
-                    for (int pi = 0; pi < _activePlayerIds.Count; pi++)
+                    var roster = RosterAt(resimTick);
+                    for (int pi = 0; pi < roster.Count; pi++)
                     {
-                        int playerId = _activePlayerIds[pi];
+                        int playerId = roster[pi];
                         if (!_inputBuffer.HasCommandForTick(resimTick, playerId))
                         {
                             // Empty-predict confirmed-disconnected peers so the resim does

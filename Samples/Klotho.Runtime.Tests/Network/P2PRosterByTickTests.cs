@@ -524,8 +524,8 @@ namespace xpTURN.Klotho.Network.Tests
             [Values(3, 10)] int ticksBack, [Values(false, true)] bool hashCommands)
             => RollBackPastALeave(onHost: true, ticksBack, hashCommands);
 
-        // The recovery of a desync right after a leave rolls the host and G1 back to the last matched sync check, before
-        // the leave.
+        // The recovery of a desync right after a leave rolls G1 back to the last matched sync check, before the leave. G1
+        // sends its hashes again before the host's mismatch with it is due a report, so the host reports none.
         [Test]
         public void ADesyncRightAfterALeave_RollsBackPastIt_AndTheHostAndTheGuestFollow([Values(0, 5, 12)] int framesAfterTheLeave)
         {
@@ -546,7 +546,7 @@ namespace xpTURN.Klotho.Network.Tests
             CollectionAssert.DoesNotContain(Roster(Host), leaver, "the host's roster");
             CollectionAssert.DoesNotContain(Roster(G1), leaver, "G1's roster");
             var errors = _log.Entries.Where(e => e.Level >= KLogLevel.Error).Select(e => e.Message).ToList();
-            Assert.AreEqual(2, errors.Count, "error lines: " + string.Join(" || ", errors.Take(3)));
+            Assert.AreEqual(1, errors.Count, "error lines: " + string.Join(" || ", errors.Take(3)));
             Assert.IsTrue(errors.All(m => m.Contains("Desync detected")), "the error lines are the desync detections: " + string.Join(" || ", errors));
         }
 

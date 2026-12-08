@@ -1,0 +1,713 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using NUnit.Framework;
+
+using xpTURN.Klotho.Core;
+using xpTURN.Klotho.Core.Tests;
+using xpTURN.Klotho.Input;
+using xpTURN.Klotho.Logging;
+using xpTURN.Klotho.Network;
+using xpTURN.Klotho.Serialization;
+using xpTURN.Klotho.Helper.Tests;
+
+namespace xpTURN.Klotho.Network.Tests
+{
+    /// <summary>
+    /// A peer-to-peer host stands in for a guest that reconnected within the session, or joined late, at its own current
+    /// tick until the guest's catch-up end marker reaches it. The stand-ins it sends after the catch-up batch never reach
+    /// the guest, which drops commands of its own player from the network, and a real command of the guest on such a tick
+    /// replaces the stand-in on every peer, below the tick they have verified. The guest prefills its own slots up to past
+    /// the newest tick at which it holds another player's command, so its first real command lands past the host's
+    /// stand-ins: no peer rolls back to a tick it has verified, and no peer reports a desync.
+    /// </summary>
+    [TestFixture]
+    public class P2PFloatingStandInTests
+    {
+        const BindingFlags Priv = BindingFlags.NonPublic | BindingFlags.Instance;
+        const int EventFrame = 120;
+        const int FramesAfter = 400;
+        // SimulationConfig defaults the harness runs with.
+        const int InputDelay = 4;
+        const int QuorumMissDropTicks = 20;
+        // The plan's bounds: the host's verified tick behind its current tick at the end, and the ticks compared at the end.
+        const int MostHostLag = 40;
+        const int EndTicksCompared = 10;
+        const byte ProxyTimingFlag = 1;
+        // A late join: its join delay, and the frames run after the late joiner's hold.
+        const int JoinDelayTicks = 10;
+        const int LateJoinFrames = 600;
+
+        static readonly FieldInfo LastTransportReconnectField = typeof(KlothoNetworkService).GetField("_lastTransportReconnectTime", Priv);
+        static readonly FieldInfo LastResyncResponseTimeField = typeof(KlothoNetworkService).GetField("_lastResyncResponseTime", Priv);
+        static readonly FieldInfo LastCorrectiveResetMsField = typeof(KlothoEngine).GetField("_lastCorrectiveResetMs", Priv);
+        static readonly FieldInfo LastResyncFailureReportMsField = typeof(KlothoEngine).GetField("_lastResyncFailureReportMs", Priv);
+        static readonly FieldInfo SnapshotsField = typeof(TestSimulation).GetField("_stateSnapshots", Priv);
+        static readonly FieldInfo InputBufferField = typeof(KlothoEngine).GetField("_inputBuffer", Priv);
+        static readonly FieldInfo SystemCommandsField = typeof(InputBuffer).GetField("_systemCommands", Priv);
+        static readonly MethodInfo RequestResyncMethod = typeof(KlothoEngine).GetMethod("RequestFullStateResync", Priv);
+        static readonly MethodInfo EstimateStandInEndMethod = typeof(KlothoNetworkService).GetMethod("EstimateStandInEnd", Priv);
+
+        // Runs kept for the tests that read the same form.
+        static readonly Dictionary<string, Run> Runs = new Dictionary<string, Run>();
+        static readonly Dictionary<string, HeldRun> HeldRuns = new Dictionary<string, HeldRun>();
+
+        // Information and above: the watchdog's activations and releases.
+        sealed class InfoLog : IKLogger
+        {
+            public readonly List<string> Messages = new List<string>();
+            public bool IsEnabled(KLogLevel level) => level >= KLogLevel.Information;
+            public void Log(KLogLevel level, string message, Exception exception) => Messages.Add(message ?? string.Empty);
+            public int Count(string substring) => Messages.Count(m => m.Contains(substring));
+        }
+
+        InfoLog _log;
+        KlothoTestHarness _h;
+        TestPeer Host => _h.Host;
+        TestPeer G1 => _h.Guests[0];
+        TestPeer G2 => _h.Guests[1];
+        int _seqBase;
+
+        [SetUp]
+        public void RequireReflectedMembers()
+        {
+            foreach (var field in new[] { LastTransportReconnectField, LastResyncResponseTimeField, LastCorrectiveResetMsField,
+                         LastResyncFailureReportMsField, SnapshotsField, InputBufferField, SystemCommandsField })
+                Assert.IsNotNull(field, "a reflected field is missing");
+            Assert.IsNotNull(RequestResyncMethod, "a reflected method is missing");
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            _h?.Reset();
+            _h = null;
+            TestTransport.Reset();
+            CommandPool.ClearAll();
+        }
+
+        // The extra delay a link measured at the accept gives every peer: its round trip, clamped to half the rollback window.
+        static int RoundTripExtraDelay(int link) => Math.Min(2 * link + 2, 25);
+
+        // `peers` (host included), 20 ticks in.
+        void Start(int peers)
+        {
+            TestTransport.Reset();
+            StreamPool.Clear();
+            _log = new InfoLog();
+            _h = new KlothoTestHarness(_log);
+            _h.WithSimulationConfig(new SimulationConfig { CatchupMaxTicksPerFrame = 5 });
+            _h.WithSessionConfig(() => new SessionConfig { LateJoinDelayTicks = 120 });
+            _h.CreateHost(4);
+            for (int i = 1; i < peers; i++)
+                _h.AddGuest();
+            foreach (var peer in _h.AllPeers)
+                peer.Simulation.UseDeterministicHash = true;
+            _h.StartPlaying();
+            for (int i = 0; i < 20; i++)
+                _h.Tick();
+            _log.Messages.Clear();
+            _seqBase = 0;
+        }
+
+        // Each pre-tick: A and B in turn.
+        void SendInputs(TestPeer peer)
+        {
+            int n = 0;
+            int baseSeq = ++_seqBase * 100000;
+            peer.Engine.OnPreTick += tick =>
+            {
+                CommandBase command;
+                if (n % 2 == 0)
+                {
+                    var a = CommandPool.Get<ColdReconnectACommand>();
+                    a.Seq = baseSeq + n;
+                    command = a;
+                }
+                else
+                {
+                    var b = CommandPool.Get<ColdReconnectBCommand>();
+                    b.Seq = baseSeq + n;
+                    command = b;
+                }
+                n++;
+                peer.Engine.InputCommand(command);
+            };
+        }
+
+        void AgeTheHostsWallClockCooldowns()
+        {
+            const long frameMs = 25;
+            var responses = (Dictionary<int, long>)LastResyncResponseTimeField.GetValue(Host.NetworkService);
+            foreach (var peerId in responses.Keys.ToList())
+                responses[peerId] -= frameMs;
+            foreach (var field in new[] { LastCorrectiveResetMsField, LastResyncFailureReportMsField })
+            {
+                long stamp = (long)field.GetValue(Host.Engine);
+                if (stamp > 0)
+                    field.SetValue(Host.Engine, stamp - frameMs);
+            }
+        }
+
+        void RunWhileDisconnected(TestPeer peer)
+        {
+            if (!peer.Transport.IsConnected && peer.Phase == SessionPhase.Playing)
+            {
+                if (!_h.IsCatchingUp(peer))
+                    peer.NetworkService.Update();
+                peer.Engine.Update(0.025f);
+            }
+        }
+
+        static Dictionary<int, long> States(TestPeer peer) => (Dictionary<int, long>)SnapshotsField.GetValue(peer.Simulation);
+
+        static bool IsRealCommandOf(ICommand command, int playerId)
+            => command.PlayerId == playerId && (command is ColdReconnectACommand || command is ColdReconnectBCommand);
+
+        // The ticks within the last `count` the peers verified at which they hold different states, or no state.
+        static int EndTicksDiffering(List<TestPeer> peers, int count)
+        {
+            int differing = 0;
+            int upTo = peers.Min(p => p.Engine.LastVerifiedTick);
+            for (int t = upTo - count; t <= upTo; t++)
+            {
+                long? first = null;
+                bool differ = false;
+                foreach (var p in peers)
+                {
+                    if (!States(p).TryGetValue(t, out long state))
+                    {
+                        differ = true;
+                        break;
+                    }
+                    if (first == null)
+                        first = state;
+                    else if (first.Value != state)
+                        differ = true;
+                }
+                if (differ)
+                    differing++;
+            }
+            return differing;
+        }
+
+        // ── ① A guest that reconnects within the session ──
+
+        sealed class Run
+        {
+            public string Form;
+            public int Link, Stall, Delay;
+            public int Desyncs, RollbacksBelowVerified, EndTicksDiffering;
+            public int HostLag;
+            public int Activations, Releases;
+            public int ServedHostTick = int.MinValue, ApplyFrame = -1, HostTickAtTheApply = int.MinValue;
+            public int JoinTick = int.MinValue;
+            public int G1CommandsRunAfterTheEvent;
+            public int NewestStandInBeforeTheMarker = int.MinValue;
+
+            public bool Latched => Activations > Releases;
+
+            public override string ToString()
+                => $"[{Form}] desync {Desyncs} rollbacks below verified {RollbacksBelowVerified} end ticks differing {EndTicksDiffering} " +
+                   $"host lag {HostLag} watchdog activations {Activations} releases {Releases} " +
+                   $"served at host tick {ServedHostTick} join tick {JoinTick} applied at frame {ApplyFrame} host tick at the apply {HostTickAtTheApply} " +
+                   $"g1 commands run after the event {G1CommandsRunAfterTheEvent} newest stand-in before the marker {NewestStandInBeforeTheMarker}";
+        }
+
+        static string FormKey(int peers, int link, string ev, int stall, int hold, bool floor)
+            => $"peers {peers} link {link} {ev}{(ev == "reconnect" ? $" hold {hold}" : "")} stall {stall} {(floor ? "floor" : "round trip")}";
+
+        // `peers` (host included), every peer sending inputs, g1 on a link of `link` frames. With a round trip every peer
+        // runs at the extra delay of g1's round trip; on the floor no extra delay is pushed. At frame 120 g1 asks for a
+        // resync ("resync"), or drops for `hold` frames and comes back within the session ("reconnect"); its loop stops for
+        // `stall` frames from the frame the host serves its request. 400 frames follow. Records the host's stand-ins for g1
+        // as g2 receives them until g1's catch-up end marker reaches the host.
+        Run RunAForm(int peers, int link, string ev, int stall, int hold = 2, bool floor = false)
+        {
+            string key = FormKey(peers, link, ev, stall, hold, floor);
+            if (Runs.TryGetValue(key, out var cached))
+                return cached;
+
+            Start(peers);
+            var run = new Run { Form = key, Link = link, Stall = stall };
+            int frame = 0;
+            foreach (var peer in _h.AllPeers)
+                SendInputs(peer);
+
+            var all = _h.AllPeers.ToList();
+            int g1Player = G1.LocalPlayerId;
+            bool afterEvent = false;
+            var verifiedAtTheFrameEnd = new Dictionary<TestPeer, int>();
+            foreach (var peer in all)
+            {
+                var p = peer;
+                p.Engine.OnDesyncDetected += (l, r) => run.Desyncs++;
+                p.Engine.OnMatchReset += r => p.Simulation.AlignTick(p.Engine.CurrentTick);
+                p.Engine.OnResyncCompleted += t => p.Simulation.AlignTick(p.Engine.CurrentTick);
+                if (p != G1)
+                {
+                    p.Engine.OnRollbackExecuted += (from, to) =>
+                    {
+                        if (verifiedAtTheFrameEnd.TryGetValue(p, out int verified) && to <= verified)
+                            run.RollbacksBelowVerified++;
+                    };
+                }
+            }
+            Host.Simulation.OnTickCommands = (tick, commands) =>
+            {
+                if (frame <= EventFrame)
+                    return;
+                foreach (var command in commands)
+                {
+                    if (IsRealCommandOf(command, g1Player))
+                    {
+                        run.G1CommandsRunAfterTheEvent++;
+                        return;
+                    }
+                }
+            };
+            var serializer = new MessageSerializer();
+            bool markerAtTheHost = false;
+            int hostPeerId = Host.Transport.LocalPeerId;
+            Host.Transport.OnDataReceived += (peerId, data, length) =>
+            {
+                if (afterEvent && peerId == G1.Transport.LocalPeerId && serializer.Deserialize(data, length) is CatchupCompleteMessage)
+                    markerAtTheHost = true;
+            };
+            G2.Transport.OnDataReceived += (peerId, data, length) =>
+            {
+                if (!afterEvent || markerAtTheHost || peerId != hostPeerId)
+                    return;
+                if (serializer.Deserialize(data, length) is CommandMessage command && command.PlayerId == g1Player
+                    && (command.TimingFlags & ProxyTimingFlag) != 0)
+                    run.NewestStandInBeforeTheMarker = Math.Max(run.NewestStandInBeforeTheMarker, command.Tick);
+            };
+
+            G1.Transport.LinkLatencyFrames = link;
+            int extraDelay = floor ? 0 : RoundTripExtraDelay(link);
+            run.Delay = InputDelay + extraDelay;
+            if (!floor)
+            {
+                foreach (var peer in all)
+                    peer.Engine.ApplyExtraDelay(extraDelay, ExtraDelaySource.DynamicPush);
+                // The harness's reconnect accept measures no round trip; a real one gives back the same value.
+                G1.NetworkService.OnReconnected += () => G1.Engine.ApplyExtraDelay(extraDelay, ExtraDelaySource.DynamicPush);
+            }
+
+            int stallLeft = 0;
+            bool served = false;
+            Host.NetworkService.OnFullStateRequested += (peerId, tick) =>
+            {
+                if (served || !afterEvent || peerId != G1.Transport.LocalPeerId)
+                    return;
+                served = true;
+                run.ServedHostTick = Host.Engine.CurrentTick;
+                run.JoinTick = run.ServedHostTick + run.Delay;
+                stallLeft = stall;
+            };
+            G1.Engine.OnResyncCompleted += t => { if (afterEvent && run.ApplyFrame < 0) run.ApplyFrame = frame; };
+
+            int total = EventFrame + FramesAfter;
+            for (frame = 1; frame <= total; frame++)
+            {
+                if (frame == EventFrame)
+                {
+                    afterEvent = true;
+                    if (ev == "resync")
+                        RequestResyncMethod.Invoke(G1.Engine, null);
+                    else
+                    {
+                        G1.Transport.Disconnect();
+                        LastTransportReconnectField.SetValue(G1.NetworkService, long.MaxValue / 4);
+                    }
+                }
+                if (ev == "reconnect" && frame == EventFrame + hold)
+                    LastTransportReconnectField.SetValue(G1.NetworkService, 0L);
+
+                if (stallLeft > 0)
+                {
+                    stallLeft--;
+                    _h.TickExcept(G1);
+                }
+                else
+                    _h.Tick();
+                RunWhileDisconnected(G1);
+                AgeTheHostsWallClockCooldowns();
+
+                foreach (var p in all)
+                    verifiedAtTheFrameEnd[p] = p.Engine.LastVerifiedTick;
+                if (run.ApplyFrame == frame)
+                    run.HostTickAtTheApply = Host.Engine.CurrentTick;
+            }
+
+            run.EndTicksDiffering = EndTicksDiffering(all, EndTicksCompared);
+            run.HostLag = Host.Engine.CurrentTick - Host.Engine.LastVerifiedTick;
+            run.Activations = _log.Count("[PresumedDrop] Activated");
+            run.Releases = _log.Count("[PresumedDrop] False positive");
+
+            Runs[key] = run;
+            _h.Reset();
+            _h = null;
+            TestTransport.Reset();
+            return run;
+        }
+
+        // No desync, no peer back to a tick it has verified, the same state on every peer at the end, and the host's verified
+        // chain keeps up.
+        static void AssertOneWriterPerTick(Run run)
+        {
+            Assert.AreEqual(0, run.Desyncs, $"desyncs {run}");
+            Assert.AreEqual(0, run.RollbacksBelowVerified, $"rollbacks of the host and the other guests to a tick they had verified {run}");
+            Assert.AreEqual(0, run.EndTicksDiffering, $"ticks the peers hold different states for at the end {run}");
+            Assert.LessOrEqual(run.HostLag, MostHostLag, $"the host's verified tick behind its current tick at the end {run}");
+        }
+
+        static void AssertG1RanAgain(Run run)
+        {
+            Assert.GreaterOrEqual(run.ApplyFrame, 0, $"precondition: g1 applied the state {run}");
+            Assert.Greater(run.G1CommandsRunAfterTheEvent, 0, $"precondition: g1's commands ran after the event {run}");
+        }
+
+        // The host's stand-ins for g1 reached g1's join tick before g1's marker reached the host: stand-ins g1 never holds,
+        // on ticks its own commands start at with no prefill past them.
+        static void AssertTheHostStoodInPastTheJoinTick(Run run)
+            => Assert.GreaterOrEqual(run.NewestStandInBeforeTheMarker, run.JoinTick, $"precondition: the host stood in for g1 at or past its join tick before g1's marker reached it {run}");
+
+        // ── ② A late joiner held back after its full state ──
+
+        sealed class HeldRun
+        {
+            public string Form;
+            public int FullStateTick, JoinTick, CatchupEndTick = -1;
+            public int Desyncs, RollbacksBelowVerified, ResyncRequests, PresumedDrops;
+            public int NewestStandInBeforeTheMarker = int.MinValue;
+            public int HostLag;
+
+            public override string ToString()
+                => $"[{Form}] F {FullStateTick} J {JoinTick} C {CatchupEndTick} desync {Desyncs} rollbacks below verified {RollbacksBelowVerified} " +
+                   $"resync {ResyncRequests} presumed {PresumedDrops} host lag {HostLag} newest stand-in before the marker {NewestStandInBeforeTheMarker}";
+        }
+
+        static string HeldFormKey(bool tracking, int speed, int hold, int lateLatency)
+            => $"tracking {tracking} speed {speed} hold {hold} late latency {lateLatency}";
+
+        static int FindJoinTick(KlothoEngine engine)
+        {
+            var byTick = (Dictionary<int, List<ICommand>>)SystemCommandsField.GetValue((InputBuffer)InputBufferField.GetValue(engine));
+            foreach (var kv in byTick)
+            {
+                if (kv.Value.Any(c => c is PlayerJoinCommand))
+                    return kv.Key;
+            }
+            return -1;
+        }
+
+        static int ParseInt(string s, string key)
+        {
+            int k = s.IndexOf(key, StringComparison.Ordinal);
+            if (k < 0)
+                return int.MinValue;
+            k += key.Length;
+            int e = k;
+            while (e < s.Length && (char.IsDigit(s[e]) || s[e] == '-'))
+                e++;
+            return int.Parse(s.Substring(k, e - k));
+        }
+
+        // One frame in which `held` neither pumps its network service nor runs its engine, as a peer whose loop stops.
+        void TickWithout(TestPeer held)
+        {
+            TestTransport.AdvanceFrame();
+            foreach (var p in _h.AllPeers)
+                if (p != held && p.Transport.IsConnected && !_h.IsCatchingUp(p))
+                    p.NetworkService.Update();
+            foreach (var p in _h.AllPeers)
+                if (p != held && p.Transport.IsConnected && p.Phase == SessionPhase.Playing)
+                    p.Engine.Update(0.025f);
+        }
+
+        // Host and two guests, every peer sending inputs, the catch-up running `speed` ticks a frame, 20 ticks in. A late
+        // joiner (join delay 10) whose loop stops for `hold` frames after its full state, its link carrying its messages
+        // `lateLatency` frames late; 600 frames follow. Records the host's stand-ins for the late joiner as g1 receives them
+        // until the late joiner's catch-up end marker reaches the host.
+        HeldRun RunAHeldLateJoin(bool tracking, int speed, int hold, int lateLatency)
+        {
+            string key = HeldFormKey(tracking, speed, hold, lateLatency);
+            if (HeldRuns.TryGetValue(key, out var cached))
+                return cached;
+
+            TestTransport.Reset();
+            StreamPool.Clear();
+            _log = new InfoLog();
+            _h = new KlothoTestHarness(_log);
+            _h.WithSimulationConfig(new SimulationConfig { CatchupMaxTicksPerFrame = speed, QuorumMissDropTicks = QuorumMissDropTicks });
+            _h.WithSessionConfig(() => new SessionConfig { LateJoinDelayTicks = JoinDelayTicks });
+            if (tracking)
+                _h.WithParticipantTracking();
+            _h.CreateHost(4);
+            _h.AddGuest();
+            _h.AddGuest();
+            foreach (var peer in _h.AllPeers)
+                peer.Simulation.UseDeterministicHash = true;
+            _h.StartPlaying();
+            for (int i = 0; i < 20; i++)
+                _h.Tick();
+            _seqBase = 0;
+            foreach (var peer in _h.AllPeers)
+                SendInputs(peer);
+            _log.Messages.Clear();
+
+            var late = _h.ConnectLateJoinGuest(new TestTransport(), insideConnectionCallback: false, deterministicHash: true);
+            SendInputs(late);
+            int lateId = late.LocalPlayerId;
+            int latePeerId = late.Transport.LocalPeerId;
+            int hostPeerId = Host.Transport.LocalPeerId;
+            var run = new HeldRun { Form = key, FullStateTick = late.Engine.CurrentTick, JoinTick = FindJoinTick(Host.Engine) };
+            Assert.Greater(run.JoinTick, run.FullStateTick, "precondition: the host holds the join command, ahead of the full state");
+
+            var peers = new List<TestPeer> { Host, G1, G2, late };
+            var resyncsBefore = peers.ToDictionary(p => p, p => p.Engine.ResyncRequestTotalCount);
+            var verifiedAtTheFrameEnd = new Dictionary<TestPeer, int>();
+            foreach (var peer in peers)
+            {
+                var p = peer;
+                p.Engine.OnDesyncDetected += (l, r) => run.Desyncs++;
+                p.Engine.OnMatchReset += r => p.Simulation.AlignTick(p.Engine.CurrentTick);
+                p.Engine.OnResyncCompleted += t => p.Simulation.AlignTick(p.Engine.CurrentTick);
+                if (p != late)
+                {
+                    p.Engine.OnRollbackExecuted += (from, to) =>
+                    {
+                        if (verifiedAtTheFrameEnd.TryGetValue(p, out int verified) && to <= verified)
+                            run.RollbacksBelowVerified++;
+                    };
+                }
+            }
+            late.Engine.OnCatchupComplete += () =>
+            {
+                if (run.CatchupEndTick < 0)
+                    run.CatchupEndTick = late.Engine.CurrentTick;
+            };
+            var serializer = new MessageSerializer();
+            bool markerAtTheHost = false;
+            Host.Transport.OnDataReceived += (peerId, data, length) =>
+            {
+                if (peerId == latePeerId && serializer.Deserialize(data, length) is CatchupCompleteMessage)
+                    markerAtTheHost = true;
+            };
+            G1.Transport.OnDataReceived += (peerId, data, length) =>
+            {
+                if (markerAtTheHost || peerId != hostPeerId)
+                    return;
+                if (serializer.Deserialize(data, length) is CommandMessage command && command.PlayerId == lateId
+                    && (command.TimingFlags & ProxyTimingFlag) != 0)
+                    run.NewestStandInBeforeTheMarker = Math.Max(run.NewestStandInBeforeTheMarker, command.Tick);
+            };
+            late.Transport.LinkLatencyFrames = lateLatency;
+
+            void Scan()
+            {
+                foreach (var message in _log.Messages)
+                {
+                    if (message.Contains("[PresumedDrop] Activated quorum-miss watchdog") && ParseInt(message, "playerId=") == lateId)
+                        run.PresumedDrops++;
+                }
+                _log.Messages.Clear();
+            }
+            void NoteTheFrameEnd()
+            {
+                AgeTheHostsWallClockCooldowns();
+                Scan();
+                foreach (var p in peers)
+                    verifiedAtTheFrameEnd[p] = p.Engine.LastVerifiedTick;
+            }
+
+            for (int i = 1; i <= hold; i++)
+            {
+                TickWithout(late);
+                NoteTheFrameEnd();
+            }
+            for (int frame = 1; frame <= LateJoinFrames; frame++)
+            {
+                _h.Tick();
+                NoteTheFrameEnd();
+            }
+
+            run.ResyncRequests = peers.Sum(p => p.Engine.ResyncRequestTotalCount - resyncsBefore[p]);
+            run.HostLag = Host.Engine.CurrentTick - Host.Engine.LastVerifiedTick;
+
+            HeldRuns[key] = run;
+            _h.Reset();
+            _h = null;
+            TestTransport.Reset();
+            return run;
+        }
+
+        // ── ① In-session reconnects ──
+
+        static IEnumerable<TestCaseData> LongHoldUps()
+        {
+            foreach (int peers in new[] { 3, 4 })
+                foreach (int link in new[] { 12, 15 })
+                    foreach (int hold in new[] { 2, 10 })
+                        yield return new TestCaseData(peers, link, hold);
+        }
+
+        // T1 — g1 held up for 40 frames before it applies the full state of its reconnect, on a link whose round trip its
+        // extra delay covers: its first real command lands past the host's stand-ins.
+        [TestCaseSource(nameof(LongHoldUps))]
+        public void AReconnectHeldUpOnALateLink_LeavesNoDesync(int peers, int link, int hold)
+        {
+            var run = RunAForm(peers, link, "reconnect", 40, hold);
+            AssertG1RanAgain(run);
+            AssertTheHostStoodInPastTheJoinTick(run);
+            AssertOneWriterPerTick(run);
+        }
+
+        static IEnumerable<TestCaseData> ShortHoldUps()
+        {
+            foreach (int peers in new[] { 3, 4 })
+                foreach (int link in new[] { 8, 12, 15 })
+                    foreach (int stall in new[] { 0, 10, 20 })
+                        yield return new TestCaseData(peers, link, stall);
+        }
+
+        // T2 — g1 held up for up to 20 frames on a late link: no peer runs a tick on the host's stand-in for g1 and then
+        // on g1's command. A hold-up of 20 frames keeps the host standing in past g1's join tick; the shorter ones are
+        // regression forms with no precondition.
+        [TestCaseSource(nameof(ShortHoldUps))]
+        public void AReconnectBrieflyHeldUpOnALateLink_RollsNoPeerBackToAVerifiedTick(int peers, int link, int stall)
+        {
+            var run = RunAForm(peers, link, "reconnect", stall);
+            AssertG1RanAgain(run);
+            if (stall >= 20)
+                AssertTheHostStoodInPastTheJoinTick(run);
+            AssertOneWriterPerTick(run);
+        }
+
+        static IEnumerable<TestCaseData> FloorReconnects()
+        {
+            foreach (int peers in new[] { 3, 4 })
+                foreach (int link in new[] { 1, 4, 8 })
+                    foreach (int stall in new[] { 0, 10, 20, 40 })
+                        yield return new TestCaseData(peers, link, stall);
+        }
+
+        // T4 — no extra delay pushed, as before a round trip is measured: the estimate can fall short of the host's
+        // stand-ins, and up to a link of 8 frames no peer reports a desync. The stand-ins in flight span g1's round trip
+        // and its hold-up; past InputDelay they reach its join tick.
+        [TestCaseSource(nameof(FloorReconnects))]
+        public void AReconnectOnTheFloor_LeavesNoDesync(int peers, int link, int stall)
+        {
+            var run = RunAForm(peers, link, "reconnect", stall, floor: true);
+            AssertG1RanAgain(run);
+            if (2 * link + 1 + stall > InputDelay)
+                AssertTheHostStoodInPastTheJoinTick(run);
+            Assert.AreEqual(0, run.Desyncs, $"desyncs {run}");
+            Assert.AreEqual(0, run.EndTicksDiffering, $"ticks the peers hold different states for at the end {run}");
+        }
+
+        static IEnumerable<TestCaseData> LinksPastTheExtraDelayCap()
+        {
+            foreach (int peers in new[] { 3, 4 })
+                foreach (int link in new[] { 20, 25 })
+                    foreach (int hold in new[] { 2, 10 })
+                        yield return new TestCaseData(peers, link, hold);
+        }
+
+        // T12 — a link whose round trip the extra delay no longer covers: the match ends with the same state on every peer,
+        // and the watchdog holds no player dropped.
+        [TestCaseSource(nameof(LinksPastTheExtraDelayCap))]
+        public void AReconnectOnALinkPastTheExtraDelayCap_EndsWithTheSameState(int peers, int link, int hold)
+        {
+            var run = RunAForm(peers, link, "reconnect", 40, hold);
+            AssertG1RanAgain(run);
+            AssertTheHostStoodInPastTheJoinTick(run);
+            Assert.AreEqual(0, run.EndTicksDiffering, $"ticks the peers hold different states for at the end {run}");
+            Assert.IsFalse(run.Latched, $"the watchdog holds a player dropped at the end {run}");
+        }
+
+        static IEnumerable<TestCaseData> BriefHoldUps()
+        {
+            foreach (int peers in new[] { 3, 4 })
+                foreach (int link in new[] { 1, 4 })
+                    foreach (int stall in new[] { 0, 10 })
+                    {
+                        yield return new TestCaseData(peers, link, "reconnect", stall, false);
+                        yield return new TestCaseData(peers, link, "reconnect", stall, true);
+                        yield return new TestCaseData(peers, link, "resync", stall, false);
+                    }
+        }
+
+        // T5 — a reconnect or a resync barely held up: no desync, and the host's verified chain keeps up.
+        [TestCaseSource(nameof(BriefHoldUps))]
+        public void AReconnectOrResyncBarelyHeldUp_LeavesNoDesync_AndTheHostKeepsVerifying(int peers, int link, string ev, int stall, bool floor)
+        {
+            var run = RunAForm(peers, link, ev, stall, floor: floor);
+            AssertG1RanAgain(run);
+            Assert.AreEqual(0, run.Desyncs, $"desyncs {run}");
+            Assert.AreEqual(0, run.EndTicksDiffering, $"ticks the peers hold different states for at the end {run}");
+            Assert.LessOrEqual(run.HostLag, MostHostLag, $"the host's verified tick behind its current tick at the end {run}");
+        }
+
+        // T6 — held up for 60 frames, where the estimate lies past the lead the guest takes: its commands start as before.
+        [Test]
+        public void AReconnectHeldUpNearTheRollbackWindow_LeavesNoDesync([Values(3, 4)] int peers, [Values(1, 4, 8, 12, 15)] int link)
+        {
+            var run = RunAForm(peers, link, "reconnect", 60);
+            AssertG1RanAgain(run);
+            Assert.AreEqual(0, run.Desyncs, $"desyncs {run}");
+            Assert.AreEqual(0, run.EndTicksDiffering, $"ticks the peers hold different states for at the end {run}");
+        }
+
+        // ── ② Late joins ──
+
+        static IEnumerable<TestCaseData> HeldLateJoins()
+        {
+            foreach (bool tracking in new[] { false, true })
+                foreach (int hold in new[] { 10, 20, 40, 60, 70 })
+                    yield return new TestCaseData(tracking, 5, hold, 3);
+            foreach (var (speed, hold, lateLatency) in new[] { (1, 9, 3), (1, 20, 3), (2, 9, 0), (2, 9, 3), (2, 20, 3), (2, 40, 3), (3, 9, 3), (3, 20, 3), (3, 40, 3) })
+                yield return new TestCaseData(false, speed, hold, lateLatency);
+        }
+
+        // T3 — a late joiner held back after its full state: its first real command lands past the host's stand-ins. On a
+        // late link the host stood in for it at or past the end of its catch-up before its marker arrived.
+        [TestCaseSource(nameof(HeldLateJoins))]
+        public void ALateJoinersFirstOwnCommand_RollsNoPeerBackToAVerifiedTick(bool tracking, int speed, int hold, int lateLatency)
+        {
+            var run = RunAHeldLateJoin(tracking, speed, hold, lateLatency);
+            Assert.GreaterOrEqual(run.CatchupEndTick, 0, $"precondition: the late joiner's catch-up ended {run}");
+            if (lateLatency > 0)
+                Assert.GreaterOrEqual(run.NewestStandInBeforeTheMarker, run.CatchupEndTick, $"precondition: the host stood in for the late joiner at or past the end of its catch-up before its marker arrived {run}");
+            Assert.AreEqual(0, run.RollbacksBelowVerified, $"rollbacks of the host and the other guests to a tick they had verified {run}");
+            Assert.AreEqual(0, run.Desyncs, $"desyncs {run}");
+            Assert.AreEqual(0, run.ResyncRequests, $"resync requests {run}");
+            Assert.AreEqual(0, run.PresumedDrops, $"the quorum-miss watchdog took the late joiner for dropped {run}");
+        }
+
+        // ── Allocation ──
+
+        // T10 — the estimate of how far the host's stand-ins run allocates nothing.
+        [Test]
+        public void TheStandInEndEstimate_AllocatesNothing()
+        {
+            Assert.IsNotNull(EstimateStandInEndMethod, "a reflected method is missing");
+            Start(4);
+            foreach (var peer in _h.AllPeers)
+                SendInputs(peer);
+            for (int i = 0; i < 40; i++)
+                _h.Tick();
+            var estimate = (Func<int, int>)EstimateStandInEndMethod.CreateDelegate(typeof(Func<int, int>), G1.NetworkService);
+            Assert.Greater(estimate(0), G1.Engine.CurrentTick, "precondition: g1 holds another player's command past its current tick");
+            int sink = 0;
+            long bytes = AllocProbe.SmallestWindow(() =>
+            {
+                for (int i = 0; i < 1000; i++)
+                    sink += estimate(i & 7);
+            });
+            Assert.AreEqual(0, bytes, $"bytes allocated estimating how far the host's stand-ins run ({sink})");
+        }
+    }
+}

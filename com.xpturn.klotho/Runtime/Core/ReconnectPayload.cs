@@ -19,5 +19,20 @@ namespace xpTURN.Klotho.Core
         public int FullStateTick { get; set; }
         public byte[] FullStateData { get; set; }
         public long FullStateHash { get; set; }
+
+        /// <summary>
+        /// The newest tick at which the host holds this player's command, from the full state response
+        /// (FullStateResponseMessage.NewestHeldTick). The reconnecting peer sends nothing for that tick or an
+        /// earlier one, where the host keeps what the app sent before it restarted. int.MinValue when not carried.
+        /// </summary>
+        public int FullStateNewestHeldTick { get; set; } = int.MinValue;
+
+        /// <summary>
+        /// The reconnecting player's join tick when it joined late, from the host's accept
+        /// (ReconnectAcceptMessage.JoinTick). The reconnecting peer sends none of its commands for an earlier tick and
+        /// takes none, as a late joiner does before its join tick. int.MinValue for a player that joined at the start
+        /// and when not carried.
+        /// </summary>
+        public int JoinTick { get; set; } = int.MinValue;
     }
 }

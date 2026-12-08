@@ -1146,7 +1146,7 @@ namespace xpTURN.Klotho.Network.Tests
 
         // The late joiner's reliable command reaches the other peers after they ran its tick. With a sync check every
         // tick they have matched one at or after it, and the hashes they sent for it differ from the ones they send after
-        // the rollback; the desyncs that follow are put right without a resync.
+        // the rollback; the newer hashes replace the older ones before a mismatch is reported, so no peer sees a desync.
         [Test]
         public void AStateChangingReliableCommandThatArrivesAfterASyncCheck_RunsOnEveryPeer_WithoutAResync(
             [Values(1, 2, 5)] int syncCheckInterval,
@@ -1196,17 +1196,25 @@ namespace xpTURN.Klotho.Network.Tests
                 Assert.Contains(participant, kv.Key.Simulation.Participants.ToList(), $"the {kv.Value.Name}'s state misses the reliable command");
                 Assert.AreEqual(resyncsBefore[kv.Key], kv.Key.Engine.ResyncRequestTotalCount, $"the {kv.Value.Name} requested a resync");
             }
+            AssertNoDesyncs();
+            AssertNoErrors();
         }
 
         // Runs until the late joiner's catch-up ends, with its loop paused for the first `pausedFrames` frames. Returns
-        // the last tick of the empty commands it sends when its catch-up ends.
+        // the last tick of the empty commands it sends when its catch-up ends. They start at its join tick at the
+        // earliest: no peer takes a command of the late joiner before it. A catch-up that ends so far before the join
+        // tick that they would all precede it sends none, and the join tick − 1 is returned.
         int RunUntilTheCatchUpEnds(TestPeer late, int pausedFrames)
         {
-            int catchUpEndTick = -1, prefillEnd = -1;
+            int joinTick = FindJoinTick(Host.Engine, late.LocalPlayerId);
+            Assert.Greater(joinTick, 0, "precondition: the host holds the join command");
+            int catchUpEndTick = -1, prefillStart = -1, prefillEnd = -1, delays = -1;
             late.Engine.OnCatchupComplete += () =>
             {
                 catchUpEndTick = late.Engine.CurrentTick;
-                prefillEnd = catchUpEndTick - 1;
+                delays = late.Engine.InputDelay + late.Engine.RecommendedExtraDelay;
+                prefillStart = Math.Max(catchUpEndTick, joinTick);
+                prefillEnd = prefillStart - 1;
                 while (Buffer(late.Engine).HasCommandForTick(prefillEnd + 1, late.LocalPlayerId))
                     prefillEnd++;
             };
@@ -1215,7 +1223,8 @@ namespace xpTURN.Klotho.Network.Tests
             for (int i = 0; i < 200 && catchUpEndTick < 0; i++)
                 Run(1);
             Assert.GreaterOrEqual(catchUpEndTick, 0, "precondition: the late joiner left catch-up mode");
-            Assert.GreaterOrEqual(prefillEnd, catchUpEndTick, "precondition: the late joiner sent empty commands when its catch-up ended");
+            Assert.IsTrue(prefillEnd >= prefillStart || catchUpEndTick + delays <= joinTick,
+                $"precondition: the late joiner sent empty commands when its catch-up ended, or they would all precede its join tick {joinTick} (catch-up end {catchUpEndTick}, delays {delays}, last {prefillEnd})");
             return prefillEnd;
         }
 
@@ -1268,7 +1277,8 @@ namespace xpTURN.Klotho.Network.Tests
         // ── T22: a spectator that cannot roll back to a late system command's tick ──
 
         // As T15, with the spectator's snapshots at and below the command's tick gone once the host stores the
-        // command, so the spectator cannot roll back to that tick when the command reaches it.
+        // command and the spectator has verified that tick, so the spectator cannot roll back to that tick when the
+        // command reaches it.
         [Test]
         public void ASystemCommandForATickASpectatorCannotRollBackTo_DoesNotStopItRunningItsPredictedTicksAgain(
             [Values(8, 12)] int linkLatencyFrames,
@@ -1294,7 +1304,7 @@ namespace xpTURN.Klotho.Network.Tests
             bool removed = false;
             Host.Transport.OnDataReceived += (from, data, length) =>
             {
-                if (removed || !HoldsReliable(Host, tick, late.LocalPlayerId))
+                if (removed || !HoldsReliable(Host, tick, late.LocalPlayerId) || _spectator.Engine.LastVerifiedTick < tick)
                     return;
                 removed = true;
                 var snapshots = (Dictionary<int, long>)StateSnapshotsField.GetValue(_spectator.Simulation);

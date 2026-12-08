@@ -1,5 +1,356 @@
 # Changelog
 
+## [0.19.0] - 2026-12-09
+
+### Fixed
+
+- **A peer-to-peer player whose link fails for good with commands in flight no longer stops the match.** When the
+  host had run past a guest on a prediction of it — the guest's loop had stalled, or its commands came late — and the
+  guest's link failed with commands still on the way for those ticks, nothing filled them: the host fills a dropped
+  player from its current tick on, the quorum-miss watchdog passes a disconnected player by, and a player that does
+  not come back never sends them again. The host and every other peer stopped verifying there, and the chain-stall
+  watchdog ended the match after its threshold (2500 ticks with the default settings). A late joiner past its join
+  tick did the same. The host now fills those slots too, in the frame it learns of the drop, and seals them like its
+  other fills for a player that is gone, so a late arrival of the player's command does not replace one on a single
+  peer. A player that reconnects within the session loses the inputs it had sent for those ticks, as for ticks the
+  host filled while it was away; before, it sent them again.
+- **A peer-to-peer late joiner is not waited for, presumed dropped or filled before its join tick.** A rollback
+  restores the roster of the tick it goes back to, and the late joiner comes back in at its join tick as the peer
+  re-simulates, but the verified chain checked every tick against the roster of the moment. After a rollback from
+  past a late joiner's join tick to before its first command — as when its full state diverged, or its commands
+  reached the others late — the verified chain waited for the late joiner at ticks nobody sends its inputs for. With
+  the quorum-miss watchdog on, the host presumed it dropped and filled those ticks, which the other peers had already
+  run without it: they desynced and came back only through resyncs. With the watchdog off (`QuorumMissDropTicks` 0),
+  the verified tick stopped for good. The watchdog also presumed a late joiner dropped, and filled its ticks before
+  its join tick, when the verified tick stopped there for another player's sake, with the same desyncs. Every peer
+  now knows a late joiner's join tick once it holds the join command: the verified chain does not require the late
+  joiner before that tick, and the host's watchdog and its fills for a player that is gone leave those ticks alone.
+- **A peer-to-peer player whose app restarts to reconnect no longer puts its own input where the host holds
+  another.** An app restarted to reconnect (`KlothoConnection.Reconnect`) went on from the full state's tick as if it
+  had sent nothing: its first inputs, and the empty commands it sends as its catch-up ends, went to ticks at which
+  the host still held what the old app had sent. The host and the other peers kept that; the player ran its own. A
+  guest that had sent ahead, with a raised extra delay, and a late joiner that had sent at its join tick and dropped
+  before it, then ran other commands there than every other peer, and its state diverged from theirs. It now goes on
+  after the newest tick at which the host holds its command, as a reconnect within the session does: the full state's
+  `NewestHeldTick` comes with the reconnect (`ReconnectPayload.FullStateNewestHeldTick`), and nothing the player
+  sends lands at that tick or before.
+- **A peer-to-peer reconnect request that reaches the host with the drop no longer stops the match.** When the host
+  took the request in the same poll as the drop, it served the full state before it had filled the slots the old link
+  left empty — ticks it had run past on a prediction of the player, whose commands were still on the way. An app
+  restarted to reconnect never sends those again: the host and every other peer stopped verifying there until the
+  chain-stall watchdog ended the match, as seen for a late joiner past its join tick. The host now holds such a
+  request for a frame: its fill runs first and seals those slots, and the request is checked again before it is
+  served.
+- **A peer-to-peer late joiner's slots before its join tick no longer run on some peers only.** As its catch-up
+  ended, a late joiner sent empty commands for the ticks from its current tick on, and the host filled a late joiner
+  whose link had failed from the host's current tick on — before the join tick, when the catch-up ended or the link
+  failed early enough. No peer waits for a late joiner before its join tick, so a peer that took such a command
+  before it ran the tick ran the late joiner there and a peer that took it after did not: with a link that carries
+  messages late, or after a long catch-up, the peers desynced at those ticks. A late joiner that reconnected within
+  the session before its join tick desynced the others the same way, and they came back only through resyncs. A
+  simulation that does not report participants (any `ISimulation` but `EcsSimulation`) also kept the late joiner in
+  its own roster: it waited for and predicted itself before its join tick. Now no peer takes a late joiner's command
+  for a tick before its join tick, whoever sent it and whenever it arrives, and no peer waits for or predicts the
+  late joiner there, the late joiner included. The empty commands it sends as its catch-up ends, and those it sends
+  when nothing was pressed, start at its join tick, and the host fills a late joiner that is gone from its join tick.
+- **A peer-to-peer late joiner whose app restarts before its join tick no longer sends inputs for ticks before it.**
+  An app restarted to reconnect (`KlothoConnection.Reconnect`) did not know the join tick: its inputs went to the
+  ticks it aimed at, and every peer ran them before the join that seeds the late joiner's join-time state — what the
+  command floor of a late join prevents. The host's reconnect accept now carries the player's join tick
+  (`ReconnectPayload.JoinTick`), and the new app holds it as a late join does: its inputs go to the join tick at the
+  earliest, and it sends nothing for a tick before it.
+- **A peer-to-peer player that issues more reliable commands in one frame than a tick takes no longer stops
+  verifying.** The host keeps at most `MaxReliableCommandsPerTick` reliable commands of a guest per tick (64 by
+  default), so a peer moves a reliable command that finds its tick full to the next tick with room. The peer's own
+  input moved with it: when the reliable commands went out before the frame's input, the peer never sent anything for
+  the tick they started at, and when they spread over three ticks or more, nothing for the ticks between either,
+  whichever went first. The same happened when they were the first input after a corrective reset. The peer stopped
+  verifying there and the chain-stall watchdog ended its match after its threshold (2500 ticks with the default
+  settings); when the host issued them, every peer stopped and the match ended. Only the reliable commands move now:
+  the peer's input stays at the tick they started at, and every tick they pass gets the peer's input.
+- **A peer-to-peer peer being caught up no longer runs a host's system command twice.** A system command the host
+  issues that is neither a join nor reliable — one a game defines — reaches every connected peer as the host issues
+  it, and a peer the host is catching up gets it again in the host's catch-up batches; a guest that resyncs can get
+  it in two of them. A late joiner, a guest that resynced or reconnected within its session, and an app restarted to
+  reconnect then held and ran it twice when its tick was at or past the peer's full state and the catch-up reached
+  it. A command that changes state put that peer out of step with the others: it desynced and came back only through
+  resyncs. Such a peer now drops a catch-up copy of such a command that matches, one to one, one it already holds for
+  the tick, so it holds as many of each as the host, a command the host issued more than once in a tick included.
+  Reliable commands and joins were not affected: a peer already drops a second one.
+- **A peer-to-peer peer no longer reports a desync that a rollback puts right.** A rollback that crosses a check tick
+  runs it again and sends its hash again. When a peer took an input or a command for a tick before a check tick only
+  after it had run the check tick — a late joiner's own join, a reliable command, a system command that reached it
+  late — the hash it sent first differed from the one it sent after its rollback, and a peer that compared the first
+  with its own reported a desync at once: an error line, `OnDesyncDetected` and a rung-1 rollback, with the default
+  sync check interval too. A mismatch is now reported only if the tick's hashes still differ 8 ticks after it was
+  first seen; one that a newer hash puts right meanwhile is not.
+- **A peer-to-peer resync that puts a guest right no longer leaves a desync for the ticks before it.** A guest that
+  applied a resync for a tick kept its own hashes for the ticks before it, computed while it had diverged, and
+  compared them with the host's that arrived after the apply; the host kept the hashes the guest had sent before,
+  and compared them with its own when a rollback computed them again. Both reported a desync once the guest was
+  right, and the guest asked for a resync again. A guest that applies a resync now drops the host's hashes for the
+  ticks before the state's tick, as after a corrective reset or a late join, and a host that serves a player a full
+  state drops that player's hashes for the ticks before it, those it holds and those that arrive after.
+- **A peer-to-peer late joiner whose loop stops after its full state now follows the host.** The host ended a late
+  joiner's catch-up as soon as it had sent the inputs through the catch-up's end tick, whether the late joiner was
+  running or not. A late joiner whose loop stopped after it took its full state ran out of catch-up inputs when it ran
+  again and left catch-up mode as far behind the host as it had stopped: with no input it stayed that far behind; with
+  input, its commands reached the others after they had run those ticks, the quorum-miss watchdog took it for dropped
+  and filled its slots, and every peer rolled back again and again and asked for resyncs. One held back for a shorter
+  time, or on a link that carries messages 10 frames late or more, ran its join tick's slot differently on different
+  peers, which desynced them. The host now keeps the catch-up going, sending verified inputs and standing in for the
+  late joiner, until the late joiner tells it its catch-up has ended (`CatchupCompleteMessage`), and every peer, a
+  spectator too, waits for and predicts a late joiner at its join tick as at the ticks after it. A catch-up that cannot
+  outrun the host (`CatchupMaxTicksPerFrame` 1) ends when its gap has not reached a new low for 3 frames, with the lag
+  it has. An app restarted to reconnect whose loop stops after its full state is caught up the same way; a guest that
+  reconnects within the session, or resyncs, tells the host as it applies the full state. `OnLateJoinActivated` comes
+  once the late joiner has caught up — for one that was held back, later than before.
+- **A peer-to-peer host no longer stands in for a late joiner before its join tick.** When a late joiner reconnected
+  within the session before its join tick, the host's catch-up for it sent empty commands in its name from the reconnect
+  on, every frame up to the join tick — 30 to 100 messages a match that every peer dropped, since no peer takes a late
+  joiner's command before its join tick. The host now stands in for it from its join tick on.
+- **A peer-to-peer guest that resyncs, reconnects within the session or applies a corrective reset late no longer
+  leaves every peer rolling back to the end of the match.** Such a guest starts again from the full state's tick while
+  the host has moved on by the guest's link and by the frames it took to apply the state, and nothing brought it back
+  up: time sync only ever slows a peer that is ahead. When that lag plus the link came to more than the guest's input
+  delay and extra delay — a stall of the guest's loop before it applied the state longer than its link plus 6 frames,
+  or a link of 15 frames on its own, with an extra delay that covers the round trip — its inputs reached the others
+  after they had run those ticks, and the host and every other peer rolled back every frame, 2 to 15 ticks deep, until
+  the match ended. The guest now runs one tick more per tick interval, at most one a frame, for up to 160 intervals
+  after the state (4 s at the default 25 ms), while time sync reads it as behind (an estimate from fresh samples after
+  40 intervals, half of it run at a time), and ends within its link of the host. The window counts time, not frames,
+  so it lasts as long and catches up as fast at any frame rate. In a match of four peers it stays about its link
+  behind, which an extra delay that covers the round trip absorbs.
+  - Not yet covered: in a release build, a frame of 125 ms or more (5 tick intervals at the default 25 ms) while the
+    guest catches up after a resync can leave a match of four peers on a link of 4 to 12 frames rolling back to the
+    end. A debug build and the editor, which run at most 3 ticks a frame, are not affected. Its cause is not yet
+    known, and a fix follows separately.
+- **A peer-to-peer peer that is ahead while no input is pressed no longer swings around the others to the end of the
+  match.** Time sync holds such a peer back by half its frame advantage, read as a mean over its last 40 frames that
+  trails the true advantage; when a wait ended, the next one re-armed on that mean and held the peer back again, past
+  level. With two peers each overrun was the other's lead: a lag of 4 ticks or more between them — after a guest
+  resyncs, or, in a debug build or the editor, after a peer's loop stalls — became a swing of 30 to 55 ticks that
+  never ended, and once input started, the peer ahead rolled back in almost every frame until the match ended. Three
+  peers did the same after longer stalls. A wait that uses up its budget now clears the advantage samples, so the next
+  one reads only those taken after it: two peers settle within 2 ticks of each other, and three no longer swing or
+  roll back.
+- **A peer-to-peer guest that stalls before it applies a resync's or a reconnect's full state no longer leaves a false
+  desync on the other peers.** The host stands in for a guest that resyncs or reconnects within the session with empty
+  commands until the guest's catch-up ends, and the guest sent its own commands from its join tick on — the full
+  state's tick plus its input delay and extra delay. When the guest's loop stopped between taking the state and
+  applying it for longer than that delay, or its link was long, the host had stood in at ticks the guest then sent its
+  own commands for: every peer verified those ticks on the stand-in, then took the guest's command in its place and
+  rolled back below its verified tick. A check tick among them was run again at different frames on different peers,
+  and the hashes compared at the end of the confirm window came from different runs: the peers reported desyncs, which
+  could go on to a resync. The host now stands in for a guest that resyncs below its join tick only. A guest that
+  reconnects within the session sends its `CatchupComplete` once the update that applied the state has taken in the
+  messages that came with it, and starts its own commands after the newest of its slots the host stood in for there,
+  behind empty commands for its input delay and extra delay, as a late joiner does; when that tick is more than
+  `MaxRollbackTicks` + 10 ticks ahead of its current tick, it starts at its current tick as before.
+- **The peer-to-peer quorum-miss watchdog no longer presumes a player dropped while its commands still arrive.** A
+  player whose loop stalled without a full state — in a debug build or the editor, or on a long frame — resumes behind
+  the host, and its commands arrive for ticks the host has run on a prediction of it. The watchdog presumed such a
+  player dropped once the verified tick had waited for it for the threshold, and filled its ticks ahead of its
+  commands: those commands then landed on the fills after every peer had verified the ticks, and the peers desynced.
+  The watchdog released a player only for a command at or past the stall tick, which a player that far behind does not
+  send, so it stayed presumed dropped and the desyncs went on to resyncs. The watchdog now presumes a drop only once
+  no command of the player has reached the host for a silence gate as well, and a presumed-dropped player's command on
+  a tick the host stood in for with an unsealed empty command releases it.
+- **A peer-to-peer guest that reconnects or joins late no longer has its first commands land on the host's stand-ins.**
+  The host stands in for a guest whose catch-up runs, with empty commands at its own current tick, until the guest's
+  `CatchupComplete` arrives. The stand-ins it sends after the catch-up batch never reach the guest, which drops commands
+  of its own player from the network, and the guest's first commands could land on their ticks: every peer had verified
+  those ticks on the stand-in, then took the guest's command in its place and rolled back below its verified tick, and a
+  reconnect within the session held up for 40 frames on a long link left desyncs. The guest now also sends empty
+  commands up to the newest tick at which it holds another player's command, plus 6 ticks after a late join or for an
+  app restarted to reconnect and 2 after a reconnect within the session (there while that tick lies within
+  `MaxRollbackTicks` + 10 ticks of its current tick), and a guest that reconnects within the session starts its own
+  commands past the last one it sent before the drop. While the extra delay covers the round trip the host's stand-ins
+  lie below that tick; on a link whose round trip it does not cover — before a round trip is measured, or past its cap —
+  some still meet the guest's commands. The guest's first input after its catch-up lands that much later: 2 ticks on a
+  reconnect that is not held up, up to about 30 on one held up on a long link.
+
+### Changed
+
+- **A peer-to-peer sync hash mismatch is reported 8 ticks after it is first seen, if it still holds.** The
+  `[Desync][Diag]` classification line, `OnDesyncDetected` and the rung-1 rollback of a real desync come 8 ticks of
+  the local clock later (`SyncHashMismatchConfirmTicks`), and the rollback, to the same last matched check tick, runs
+  8 ticks more. `OnSyncHashCompared` still fires on every comparison as it comes, and a mismatch still vetoes its
+  tick as a rollback anchor at once. A divergence that heals within the 8 ticks is not reported by the peer that saw
+  it, and a full state applied meanwhile drops what is held. A Debug build logs a `[Desync][Diag] … held until tick`
+  line when a mismatch is first seen.
+- **The peer-to-peer quorum-miss watchdog waits for a player to fall silent.** Besides the player's input missing at
+  the stall tick for the threshold, no command of the player may have reached the host for max(threshold,
+  `MaxRollbackTicks` − 5) host ticks — 45 with the default settings. A player that goes silent for good is presumed
+  dropped later than before (about 18 frames later on a one-frame link), and the other peers run on a prediction of it
+  meanwhile; the host does not stop. A presumed-dropped player's command on a tick the host stood in for with an
+  unsealed empty command releases it, as one at or past the stall tick did.
+  - Not yet covered: a player that leaves for good while its commands trail the host's tick by about 4 ticks or
+    more — as after its loop stalls — is now presumed dropped past the other peers' rollback window. They roll back
+    only part of the way and desync, and each comes back through a resync or two. That follows separately.
+
+### Compatibility
+
+- **Wire format change — every peer, spectator and client must run the same build as the host or the server; mixed
+  builds are not supported.** `ReconnectAcceptMessage` carries `JoinTick` at the end. A peer of an earlier build
+  reads a reconnect accept from a host of this build and goes on as before. A peer or client of this build cannot
+  read a reconnect accept from a host or a server-driven server of an earlier build: its reconnect does not finish.
+  `CatchupCompleteMessage` (96) is new: a peer-to-peer guest of this build sends it to the host as its catch-up ends.
+  A host of this build keeps catching up a guest of an earlier build, which never sends it, until the guest's link
+  drops.
+
+### Tests
+
+- **Host fills for a player that is gone, and a late joiner before its join tick.** Twenty-seven new dotnet tests; on
+  0.18.0 nineteen fail and the seven that read the join tick do not build. A guest that had stalled and whose link
+  fails for good with commands in flight leaves the host and the other guest verifying with no desync, and running
+  after 2700 frames, and a late joiner past its join tick whose link fails for good leaves the others verifying, with
+  a command every tick and with none. The slots in flight are filled and sealed in the frame of the drop; six forms
+  in which the guest comes back keep every peer verifying with no desync. A late joiner whose full state diverged,
+  rolled back past its join tick, is not presumed dropped before it, and the other guests do not desync or ask for a
+  resync; with the watchdog off, every peer keeps verifying. Guests that roll back below a late joiner's join tick
+  because its commands come late keep verifying with no resync. A late joiner held back while another guest stops
+  sending is not presumed dropped or filled before its join tick, and the other guests do not desync. Every peer
+  holds the same join tick once the join reaches it, through rollbacks, full states and repeated joins; a reconnect
+  adds none and stopping the engine clears it. Controls keep verifying as before: a guest dropped with nothing in
+  flight is filled from the current tick on, each slot once, and the late joiners past their join tick that reconnect
+  now cover all 128 runs of link latency, reconnect hold and extra delay.
+- **An app restarted to reconnect, and a reconnect request that comes with the drop.** Twenty-nine new dotnet tests;
+  on 0.18.0 twenty-three fail. Across 80 runs of link latency, reconnect hold and extra delay, a guest whose app
+  restarts verifies its own slots as the host does, at their first verification and their last, with no desync, and
+  sends nothing at or before the newest tick at which the host holds its command; its new engine starts from that
+  tick. A late joiner whose app restarts, before its join tick or after it sent there, verifies its slots as the host
+  does with no resync. A late joiner past its join tick whose request reaches the host with the drop, with commands
+  in flight, leaves every peer verifying, and running after 2700 frames, and with a continuous input nobody asks for
+  a resync: the host holds the request for a frame and serves it once its fill has sealed those slots. A held request
+  whose connection closes is not accepted, and one past the reconnect window is refused. Controls keep their results:
+  a request after the fill is served as it comes, and guests and late joiners that reconnect within the session, or a
+  restarted app that sends nothing, keep verifying.
+- **A late joiner's slots before its join tick.** Eighty-six new dotnet tests; on 0.18.0 seventy-nine fail and the
+  seven that read the join tick or the new field do not build. Across 24 runs of link latency, join delay and input,
+  16 after a long catch-up and 8 in which the late joiner's link fails during its catch-up and comes back, no peer
+  runs a command of the late joiner before its join tick, at a tick's first run or its last, nobody asks for a resync
+  and every peer keeps verifying. A simulation that does not report participants neither runs nor predicts the late
+  joiner before its join tick on the late joiner itself, including when it does not hold its join as its catch-up
+  ends. A late joiner sends nothing before its join tick as its catch-up ends, and the host fills one that is gone
+  from its join tick. Ten forms of a late joiner that reconnects within the session before its join tick, and 36 runs
+  of one whose app restarts, keep every peer verifying with no resync and the late joiner's slots below its join tick
+  as the host's; the new app's command floor is its join tick and it sends nothing below it. On the engine, a command
+  of a player before its join tick is not taken on arrival, in a catch-up or as the player's own, and no roster holds
+  the player there; a player with no join tick is taken at any tick; a late joiner sends no automatic empty input
+  before its join tick and its first input goes there; a server-driven client keeps what the server sends. The
+  reconnect accept keeps the join tick on the wire, and an earlier build's message is not read. Existing tests of a
+  late joiner's catch-up, of one reconnected past its join tick and of guests rolled back below one now count from
+  the join tick.
+- **Reliable commands past the per-tick cap.** One hundred and three new dotnet tests; on 0.18.0 fifty-five fail. A
+  guest, the host and a late joiner — at its join tick as its catch-up ends or four frames on, and past its join tick
+  — that issue more reliable commands in one frame than the cap takes (3, 2 and 65 against a cap of 2, 1 and 64) keep
+  their input at the tick the commands started at, and with a spread over three ticks (3 against 1 and 5 against 2)
+  at every tick the commands passed, with the frame's input before the commands, after them or not at all. Each
+  reliable command runs once on every peer, the host disconnects nobody and drops no reliable command as past, the
+  quorum-miss watchdog stays off, and every peer keeps verifying with no desync; an input issued after the commands
+  takes the tick they started at. Reliable commands issued as a raised delay drops after an overflow are not dropped
+  by the host and never go to a lower tick, and an overflow right after a corrective reset — in the reset callback,
+  by the host, or as the first input past a dropped delay — leaves the input in place. Controls keep their results:
+  an input issued before a one-tick spread, and reliable commands within the cap.
+- **A host's system command and a peer being caught up.** Sixty-one new dotnet tests; on 0.18.0 fifty-seven fail. A
+  late joiner across 18 runs of link latency, a pause of its loop and the frame the host issues at, a guest that
+  resyncs across 6 runs in which both its first catch-up batches carried the command, an app restarted to reconnect,
+  and a guest that reconnects within its session with the command issued before its full state run a host's system
+  command once, hold it once and keep verifying with no desync; with the command hash, 17 of those runs see no desync
+  and no resync but the guest's own. A tick at which the host issued the same command twice and another once runs all
+  three on every peer, the late joiner included, and a corrective reset during a catch-up, before or after the
+  command, leaves it running once. On the engine, catch-up copies of a command the peer holds are stored only past
+  those it holds, one to one and anew for each batch; a different command, a slot command, reliable commands, joins
+  and a spectator's copies are kept as before.
+- **Mismatches a rollback puts right.** Sixty-six new dotnet tests; on 0.18.0 forty-five fail. A late joiner whose
+  own join lands just before a check tick and reaches it after that tick (9 runs of join frame and link latency), a
+  reliable command a late joiner issues on a check tick (2 runs), and one it issues right after its catch-up with
+  links on the other guests (16 runs of link latency, extra frames and relaying) leave every peer with no desync, no
+  error and no resync, and every peer runs the command. A divergence that persists is reported 8 ticks after it is
+  first seen, rolls back to a tick before it and reaches a resync (6 runs of check interval and guest link); while
+  the host holds its mismatch, matches with another guest for later ticks do not move its rung-1 target past the
+  divergence. A newer hash the host loses leaves the older mismatch reported in its time (9 runs). Mismatches held
+  while a resync is awaited are not reported in the frame it is applied, and a resync that puts a guest right leaves
+  neither the guest nor the host a report for the ticks before it, nor the guest a second request (9 runs). A
+  divergence a rollback puts right reaches no resync and every peer follows (12 runs). Holding a mismatch and
+  comparing it again allocates nothing. Existing tests: a reliable command that reaches every peer after a check tick
+  now also leaves no desync and no error (four of its six runs fail on 0.18.0), the desync right after a leave logs
+  one error line instead of two, and the host's check of the messages a guest sends it sends the sync hash before the
+  full state request.
+- **A late joiner held back after its full state.** One hundred and thirty new dotnet tests; before this change, with
+  the new message taken out, ninety-one of the 128 that remain fail. A late joiner held back for 10 to 70 frames after
+  its full state (40 runs of hold, link latency, input and participant tracking) follows the host with a lag of at most
+  8 ticks plus its link latency, with no desync, resync or watchdog fill, and every peer last runs its slots alike. On a
+  link 10 to 15 frames late every peer keeps in step, and with an extra delay that covers the link's round trip (12
+  runs, links 6 to 15) the late joiner's own commands that reach the host for ticks it stood in for change nothing.
+  Every peer runs the join tick's slot alike (6 runs). A catch-up at 1 to 3 ticks a frame ends, and the host's catch-up
+  with it (32 runs); a late joiner behind the host with an input every tick ends the host's catch-up with one marker;
+  one whose link fails while it is held back ends it too, and the others keep verifying; a spectator follows the host
+  with the host's state (4 runs); the empty inputs a late joiner sends as its catch-up ends reach past the slots it
+  holds from the host's catch-up (2 runs). A late joiner that reconnects within the session before its join tick gets no
+  stand-in before it (8 runs), and an app restarted to reconnect that stops for 40 or 60 frames after its full state
+  follows the host with no desync, resync or watchdog fill (12 runs). The host drops a marker naming another player, or
+  from a peer it runs no catch-up for, and logs once per peer; sending and taking the marker and counting a catch-up's
+  frames without progress allocate nothing. Existing tests: the spectator that cannot roll back to a late system
+  command's tick loses its snapshots once it has verified that tick; guests rolled back below a late joiner's join tick
+  with no input of their own expect that rollback on g1 only; and the guests get a late joiner's commands before its
+  join tick from the test, after they ran the tick, when it reconnects within the session before its join tick.
+- **A guest that applies a full state mid-match.** Three hundred and forty-five new dotnet tests; before this change
+  two hundred and sixteen fail. With an extra delay that covers the guest's link round trip, a guest that resyncs
+  (17 runs of peers, link latency and a stall before it applies the state), reconnects within the session (32 runs,
+  back after 2 or 20 frames) or applies a corrective reset late (15 runs) leaves no peer rolling back in the last 200
+  frames, with no desync or resync and every peer following, and ends at most 4 ticks ahead of the host and at most
+  its link plus one behind; each run checks that the guest's inputs reached the host late after the state and that
+  the host rolled back then. With two peers the guest is never more than 4 ticks ahead (28 runs). A guest that
+  resyncs sends its own commands for every tick once, with its extra delay unchanged, and runs at most two ticks a
+  frame (17 runs each). With no full state the guest runs level with the host (4 runs), one whose loop stops again
+  after the window stays behind by the stall (2 runs), and a late joiner's or a restarted app's catch-up end leaves
+  it about its link plus the catch-up's end threshold behind the host (5 runs). At 2 and 4 frames a tick, with the
+  frames, the link, the stall and the hold that many times as many, the guest that resyncs (30 runs), reconnects back
+  after 20 ticks' time (30 runs) or applies a corrective reset late (30 runs) follows the same way, and with two
+  peers it is never more than 5 ticks ahead (56 runs). One frame of 5 tick intervals while the window is open — 38,
+  60 or 158 intervals after a resync's state, at 1 or 4 frames a tick, with two or three peers (60 runs) — runs at
+  most one tick more than the host's in that frame, and the guest follows. Opening the window, warming up,
+  estimating and taking ticks allocate nothing, at 1 and at 4 frames a tick.
+- **A peer-to-peer peer that holds back after a shake.** Eighty-three new dotnet tests; before this change forty fail.
+  With two peers and no input, once a guest's stall (12 runs), or the host's stall or a guest's resync (6 runs), has
+  left a lag of 4 ticks or more that a peer holds back to close, the lag swings by at most 2 ticks in the last 200
+  frames and ends within 2 ticks; with input starting after the shake, no peer rolls back in the last 200 frames (10
+  runs). With three peers, after a guest's stall or resync, with and without input (30 runs), the lag swings by at
+  most 2, the guest's lag and link stay within its delay, and no peer rolls back. Controls keep their results: stalls
+  below the throttle's threshold (12 runs), peers that press every tick and never hold back (4 runs), and input that
+  stops after the shake (8 runs). The frames of a wait, through the one that uses up its budget, allocate nothing.
+  Existing tests: in the four in which a corrective reset moves a guest back, the host resets 3 ticks earlier, so that
+  the guest's last sent tick still falls on a check tick or a batch end.
+- **A player stood in for while it still sends.** Two hundred and forty-one new dotnet tests; before this change
+  seventy-six fail. A guest that resyncs (30 runs of peers, link latency and a stall before it applies the state) or
+  reconnects within the session (18 runs) leaves no desync, no rollback below a verified tick on the host or the other
+  guests and the same state on every peer, and the host keeps verifying; a run whose stall and link pass the guest's
+  delay checks that the host had stood in for the guest past its join tick before it applied the state, and every run
+  that the host ran the guest's commands afterwards. A player that pauses without a full state, with no extra delay
+  for its link (30 runs), or for less than the silence gate (52 runs), leaves no desync and no watchdog left on; one
+  behind on a long link (4 runs) is not presumed dropped, and one silent past the gate (6 runs) is released once its
+  commands arrive. Controls keep their results: a full state with no stall and a late corrective reset (22 runs) and
+  no input (24 runs) leave no desync, a reconnect stalled past the rollback window (16 runs) or on a long link (12
+  runs) ends with the same state on every peer, a player silent for good is presumed dropped while the host keeps
+  verifying (22 runs), and a disconnected player is stood in for while the peers keep verifying (4 runs). Noting a
+  command, the silence gate, the stop of a resync's stand-in and the first own tick of a reconnect allocate nothing.
+  Existing tests: eight that hold a player silent for the watchdog hold it past the gate, and two of them now expect
+  the watchdog once the silence reaches max(threshold, 45).
+- **A guest's first commands after the host's stand-ins.** One hundred and twelve new dotnet tests; before this change
+  forty fail. A guest that reconnects within the session, held up for 40 frames on a link whose round trip its extra
+  delay covers (8 runs of peers, link latency and the drop's length) or for up to 20 frames on a long link (18 runs),
+  leaves no desync, no rollback below a verified tick on the host or the other guests and the same state on every peer,
+  and the host keeps verifying. A late joiner held back after its full state (19 runs of catch-up speed, hold and link
+  latency) rolls no peer back below a verified tick and leaves no desync, resync or watchdog. With no extra delay pushed
+  (24 runs) a reconnect leaves no desync and the same state on every peer, and on a link past the extra delay's cap (8
+  runs) the match ends with the same state on every peer and no watchdog left on. A run with a precondition checks that
+  the host had stood in for the guest at or past its join tick — for a late joiner on a late link, the end of its
+  catch-up — before its marker arrived. Controls keep their results: a reconnect or a resync barely held up (24 runs)
+  leaves no desync while the host keeps verifying, and a reconnect held up for 60 frames (10 runs) leaves no desync. The
+  estimate of how far the host's stand-ins run allocates nothing.
+
 ## [0.18.0] - 2026-12-05
 
 ### Fixed

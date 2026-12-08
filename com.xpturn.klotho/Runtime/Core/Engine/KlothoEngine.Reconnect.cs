@@ -54,6 +54,7 @@ namespace xpTURN.Klotho.Core
             _resyncState = ResyncState.Requested;
             _resyncRetryCount = 0;
             _resyncElapsedMs = 0f;
+            CloseFollowWindow();
         }
 
         public void ForceInsertCommand(ICommand cmd)
@@ -131,6 +132,15 @@ namespace xpTURN.Klotho.Core
         public bool IsCommandSealed(int tick, int playerId)
         {
             return _inputBuffer.IsSealed(tick, playerId);
+        }
+
+        /// <summary>
+        /// The tick of <paramref name="playerId"/>'s join command, or int.MinValue for a player in the roster from the
+        /// start or one that reconnected. The peer-to-peer host's disconnect fills and quorum-miss watchdog read it.
+        /// </summary>
+        internal int JoinTickOf(int playerId)
+        {
+            return _inputBuffer.JoinTickOf(playerId);
         }
 
         #endregion

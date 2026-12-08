@@ -553,8 +553,7 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         // One run per (link latency, reconnect hold, extra delay): the late joiner, past its join tick and sending,
-        // takes the latency and the extra delay at frame 100 and loses its link at frame 120. Latency 2 with extra
-        // delay 1 is left out: a command in flight below the host's current tick is filled by no one there.
+        // takes the latency and the extra delay at frame 100 and loses its link at frame 120.
         [TestCase("alt")]
         [TestCase("none")]
         public void ALateJoinerPastItsJoinTick_Reconnected_KeepsVerifying(string inputs)
@@ -565,8 +564,6 @@ namespace xpTURN.Klotho.Network.Tests
             foreach (int hold in new[] { 0, 1, 2, 5 })
             foreach (int extra in new[] { 0, 1, 2, 3, 4, 5, 6, 8 })
             {
-                if (latency == 2 && extra == 1)
-                    continue;
                 StartWithALateJoiner(inputs, inputs);
                 int joinTick = FindJoinTick(Host.Engine);
                 var reset = new Reset();

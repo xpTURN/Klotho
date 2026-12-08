@@ -119,7 +119,8 @@ namespace xpTURN.Klotho.Core
         // consumes pre-seed state identically on every peer: no desync, but join-time guarantees
         // (entitlement enforcement) are silently bypassed. 0 = no floor (host / normal join / SD).
         // Set once via SetLateJoinCommandFloor before catchup completes; inert once
-        // CurrentTick + delays naturally passes it.
+        // CurrentTick + delays naturally passes it. Peer-to-peer, it is also this peer's own join tick until the
+        // input buffer holds the join (IsBeforeJoinTick).
         private int _lateJoinCommandFloorTick;
 
         // Last tick of the empty commands the network service sends for a late joiner when its catchup ends, or
@@ -332,6 +333,8 @@ namespace xpTURN.Klotho.Core
         private int _lastVerifiedTick = -1;
         private int _lastBatchedTick = -1;
         private readonly List<int> _activePlayerIds = new List<int>();
+        // _activePlayerIds without the late joiners whose join tick is after the tick asked for (RosterAt).
+        private readonly List<int> _rosterAtTickCache = new List<int>();
 
         private readonly List<ICommand> _pendingCommands = new List<ICommand>();
         // Per-tick stashed hashes: state hash + command digest of the executed set. The command digest
@@ -1501,6 +1504,8 @@ namespace xpTURN.Klotho.Core
                 return;
             }
 
+            bool followTick = TakeFollowWindowTick(deltaTime);
+
             _accumulator += deltaTime * 1000f; // accumulate in ms
 
 #if DEBUG || UNITY_EDITOR
@@ -1549,7 +1554,12 @@ namespace xpTURN.Klotho.Core
                         _logger?.KWarning($"[KlothoEngine] TimeSync: Tick skip at tick {CurrentTick} (accumulator {before:F1}ms → {_accumulator:F1}ms, waitMs={waitMs:F1}, budget={_throttleBudget})");
                     }
                     if (_throttleBudget <= 0)
+                    {
                         _throttleNeedsTick = true;
+                        // The next engagement reads only samples taken after this wait. The means lag the true
+                        // advantage, so re-arming on them overshoots past zero — between two peers, without end.
+                        _timeSync.ResetAdvantageSamples();
+                    }
                 }
                 else if (waitFrames == 0)
                 {
@@ -1558,6 +1568,15 @@ namespace xpTURN.Klotho.Core
                     // own recommendation instead of inheriting a stale, shorter one.
                     _throttleBudget = 0;
                 }
+            }
+
+            // The follow window's tick rides on top of the accumulator and past the DEBUG clamp, so both builds run it alike.
+            int plannedTicks = 0, tickBeforeLoop = 0;
+            if (followTick)
+            {
+                plannedTicks = (int)(_accumulator / _simConfig.TickIntervalMs);
+                tickBeforeLoop = CurrentTick;
+                _accumulator += _simConfig.TickIntervalMs;
             }
 
             while (_accumulator >= _simConfig.TickIntervalMs)
@@ -1617,8 +1636,11 @@ namespace xpTURN.Klotho.Core
                 // before the first send, so max() degrades to inputTick + RecommendedExtraDelay then.
                 // (This subsumes the former pre-clamp-slot DEBUG sentinel: a collision is now impossible here,
                 // and the SD send path's DroppedDuplicate suppression is the residual runtime backstop.)
+                // A late joiner sends nothing for a slot before its join tick (the command floor): no peer runs one,
+                // and the floor would lift the empty onto the join tick ahead of the joiner's first input.
                 int autoInjectTick = Math.Max(inputTick + RecommendedExtraDelay, _lastSentCmdTick);
-                if (!pauseGraceFired && !_inputBuffer.HasCommandForTick(autoInjectTick, LocalPlayerId))
+                if (!pauseGraceFired && autoInjectTick >= _lateJoinCommandFloorTick
+                    && !_inputBuffer.HasCommandForTick(autoInjectTick, LocalPlayerId))
                 {
                     var empty = CommandPool.Get<EmptyCommand>();
                     empty.PlayerId = LocalPlayerId;
@@ -1639,6 +1661,14 @@ namespace xpTURN.Klotho.Core
                     State = KlothoState.Paused;
                     break;
                 }
+            }
+
+            if (followTick)
+            {
+                bool ran = CurrentTick - tickBeforeLoop > plannedTicks;
+                if (!ran && _accumulator >= _simConfig.TickIntervalMs)
+                    _accumulator -= _simConfig.TickIntervalMs;
+                EndFollowWindowTick(ran);
             }
 
             // Flush commands accumulated in OnPreTick onto the network within this frame.
@@ -1711,8 +1741,10 @@ namespace xpTURN.Klotho.Core
         /// Floors locally-issued cmd.Tick at the late-joiner's own joinTick so the first gameplay
         /// command (e.g. spawn) never targets a tick before the PlayerJoinCommand that seeds
         /// join-time state — regardless of catchup speed or extra-delay drift. Called on the
-        /// late-join guest path only (KlothoNetworkService.SubscribeEngine); send-side only, so no
-        /// determinism impact — other peers execute received commands at their carried tick.
+        /// late-join guest path only (KlothoNetworkService.SubscribeEngine), and for an app restarted to reconnect
+        /// before its join tick. Other peers execute received commands at their carried tick. Peer-to-peer, it is
+        /// also this peer's own join tick until the input buffer holds the join: this peer takes none of its own
+        /// commands before it, and neither requires nor predicts itself there.
         /// </summary>
         public void SetLateJoinCommandFloor(int joinTick)
         {
@@ -1728,6 +1760,12 @@ namespace xpTURN.Klotho.Core
 
         // The latest tick the input buffer holds a command for.
         internal int NewestBufferedTick => _inputBuffer.NewestTick;
+
+        // The newest tick at which the input buffer holds playerId's command, or int.MinValue.
+        internal int NewestBufferedTickOf(int playerId) => _inputBuffer.NewestTickOf(playerId);
+
+        // The tick of the last command this peer sent of its own, or int.MinValue.
+        internal int LastSentCommandTick => _lastSentCmdTick;
 
         // An unsealed empty command at (tick, playerId), which a real input of that player replaces on arrival.
         internal bool HoldsUnsealedEmpty(int tick, int playerId)
@@ -1842,9 +1880,9 @@ namespace xpTURN.Klotho.Core
 #endif
 
                 // Late-join spawn floor — lift targetTick to the joiner's joinTick so no local command
-                // precedes the PlayerJoinCommand that seeds join-time state. The catchup prefill
-                // (HandleCatchupComplete) covers the widened local-chain gap [currentTick, joinTick),
-                // and reals piling onto the floor tick reuse the monotonic-clamp semantics below
+                // precedes the PlayerJoinCommand that seeds join-time state. No peer requires the joiner
+                // before joinTick, so the gap [currentTick, joinTick) needs no command, and reals piling
+                // onto the floor tick reuse the monotonic-clamp semantics below
                 // ("same-tick multiple cmds are legal"). Inert (0) except on a late-join guest.
                 if (targetTick < _lateJoinCommandFloorTick)
                 {
@@ -1887,7 +1925,10 @@ namespace xpTURN.Klotho.Core
 
                 // Peer-to-peer: the host keeps at most MaxReliableCommandsPerTick reliable commands per tick from
                 // a guest. The clamp above and the late-join floor pile commands from several frames on one tick,
-                // so a reliable command that finds its tick full goes to the next tick that has room.
+                // so a reliable command that finds its tick full goes to the next tick that has room. Only the command
+                // moves: this peer's slot stays at the tick before the move, which the forward gap fill and the last
+                // sent tick below use.
+                int slotTick = targetTick;
                 if (command is IReliableCommand spreadReliable && _networkService is KlothoNetworkService p2pService)
                 {
                     int reliableCap = p2pService.MaxReliableCommandsPerTick;
@@ -1906,7 +1947,7 @@ namespace xpTURN.Klotho.Core
                 // extraDelay margin is preserved (e.g., spawn cmd recovery lead).
                 if (_simConfig.Mode != NetworkMode.ServerDriven && sentTick >= 0)
                 {
-                    int fillEnd = targetTick - extraDelay - 1;
+                    int fillEnd = slotTick - extraDelay - 1;
                     int fillStart = sentTick + 1;
                     if (fillStart <= fillEnd)
                     {
@@ -1924,8 +1965,8 @@ namespace xpTURN.Klotho.Core
                     }
                 }
 
-                if (targetTick > _lastSentCmdTick)
-                    _lastSentCmdTick = targetTick;
+                if (slotTick > _lastSentCmdTick)
+                    _lastSentCmdTick = slotTick;
 
                 // LagReductionLatency: first non-clamped InputCommand after an ApplyExtraDelay decrease
                 // marks the natural resolution. Emit one-shot, then clear pending state.
@@ -2131,18 +2172,52 @@ namespace xpTURN.Klotho.Core
             // session's bootstrap broadcast and report a divergence that never happened.
             _bootstrapStateHash = 0;
 
+            // A late joiner's join tick belongs to this session; the next one may give the id to another player.
+            _inputBuffer.ClearJoinTicks();
+
             _initialized = false;
+        }
+
+        // True when tick is before playerId's join tick. This peer's own join tick is the command floor until the
+        // input buffer holds the join: a late joiner's own commands reach it before its catch-up brings the join.
+        private bool IsBeforeJoinTick(int tick, int playerId)
+        {
+            if (playerId == LocalPlayerId && _inputBuffer.JoinTickOf(playerId) == int.MinValue)
+                return tick < _lateJoinCommandFloorTick;
+            return _inputBuffer.IsBeforeJoinTick(tick, playerId);
+        }
+
+        // Peer-to-peer: a player's command for a tick before its join tick is not taken. No peer runs it, and no peer
+        // requires or predicts the player there (RosterAt).
+        private bool IsBeforeJoinTick(ICommand command)
+            => !(command is ISystemCommand) && IsBeforeJoinTick(command.Tick, command.PlayerId);
+
+        // The players required and predicted at tick: _activePlayerIds without a late joiner whose join tick is
+        // after it, and with a late joiner whose join tick is that tick — its join command adds it to _activePlayerIds
+        // only when the tick runs, and its command there arrives as late as any other. GC-free — the list is reused,
+        // so read it before the next call.
+        private List<int> RosterAt(int tick)
+        {
+            _rosterAtTickCache.Clear();
+            for (int i = 0; i < _activePlayerIds.Count; i++)
+            {
+                int playerId = _activePlayerIds[i];
+                if (!IsBeforeJoinTick(tick, playerId))
+                    _rosterAtTickCache.Add(playerId);
+            }
+            _inputBuffer.AddPlayersJoiningAt(tick, _rosterAtTickCache);
+            return _rosterAtTickCache;
         }
 
         private bool CanAdvanceTick()
         {
-            if (_inputBuffer.HasAllCommands(CurrentTick, _activePlayerIds))
+            if (_inputBuffer.HasAllCommands(CurrentTick, RosterAt(CurrentTick)))
                 return true;
 
             if (_disconnectedPlayerIds.Count > 0)
                 OnDisconnectedInputNeeded?.Invoke(CurrentTick);
 
-            return _inputBuffer.HasAllCommands(CurrentTick, _activePlayerIds);
+            return _inputBuffer.HasAllCommands(CurrentTick, RosterAt(CurrentTick));
         }
 
         private void ExecuteTick()
@@ -2297,9 +2372,10 @@ namespace xpTURN.Klotho.Core
             }
 
             // For players whose input has not been received, predict and insert based on recent history.
-            for (int pi = 0; pi < _activePlayerIds.Count; pi++)
+            var roster = RosterAt(CurrentTick);
+            for (int pi = 0; pi < roster.Count; pi++)
             {
-                int playerId = _activePlayerIds[pi];
+                int playerId = roster[pi];
                 if (!_inputBuffer.HasCommandForTick(CurrentTick, playerId))
                 {
                     var predicted = PredictInputOrEmpty(playerId, CurrentTick, -1);
@@ -2444,6 +2520,11 @@ namespace xpTURN.Klotho.Core
 
         private void HandleCommandReceived(ICommand command)
         {
+            if (IsBeforeJoinTick(command))
+            {
+                CommandPool.Return(command);
+                return;
+            }
             int systemCommandsBefore = SystemCommandCountBefore(command);
             // Checked add: the arrival is deserialize-born and unused by the network
             // service after dispatch, so this handler is its sole owner. A sealed drop returns

@@ -220,16 +220,18 @@ namespace xpTURN.Klotho.Network.Tests
             FromG1(new PingMessage { Sequence = 1 });
             Assert.AreEqual(1, Host.Transport.SendCallCount - sends, "ping");
 
-            sends = Host.Transport.SendCallCount;
-            FromG1(new FullStateRequestMessage { RequestTick = Host.CurrentTick });
-            Assert.GreaterOrEqual(Host.Transport.SendCallCount - sends, 1, "full state request");
-
+            // The hash goes before the full state request: the host takes none of G1's hashes for ticks before the
+            // state it serves G1.
             int tick = LatestHostHashTick();
             var local = Hashes[(tick, Host.LocalPlayerId)];
             bool matched = false;
             Host.NetworkService.OnSyncHashCompared += (t, p, m) => { if (t == tick && p == G1.LocalPlayerId && m) matched = true; };
             FromG1(new SyncHashMessage { Tick = tick, PlayerId = G1.LocalPlayerId, Hash = local.Item1, CommandHash = local.Item2 });
             Assert.IsTrue(matched, "own sync hash");
+
+            sends = Host.Transport.SendCallCount;
+            FromG1(new FullStateRequestMessage { RequestTick = Host.CurrentTick });
+            Assert.GreaterOrEqual(Host.Transport.SendCallCount - sends, 1, "full state request");
 
             FromG1(new ResyncFailureReportMessage { PlayerId = G1.LocalPlayerId, Tick = Host.CurrentTick });
             Assert.AreEqual(1, Warnings($"[ResyncFailure] received: playerId={G1.LocalPlayerId}"), "own resync failure report");

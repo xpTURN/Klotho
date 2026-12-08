@@ -106,6 +106,9 @@ namespace xpTURN.Klotho.Network
         DesyncProbeResponse = 94,
         DesyncVerdictReport = 95,
 
+        // P2P late join, reconnect and resync: a guest tells the host its catch-up has ended.
+        CatchupComplete = 96,
+
         // Sample/game-specific reserved range — instead of adding sample-specific values to the Runtime enum,
         // samples freely cast values past this point for their own use (avoids reversed dependency direction)
         UserDefined_Start = 200,

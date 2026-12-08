@@ -64,6 +64,12 @@ namespace xpTURN.Klotho.Helper.Tests
         public int LinkLatencyFrames { get; set; }
 
         /// <summary>
+        /// When set, a message handed to this transport is dropped, before it is queued, if this returns true for its
+        /// sender's peer id and data.
+        /// </summary>
+        public Func<int, byte[], bool> DropIncoming { get; set; }
+
+        /// <summary>
         /// Starts the next frame of the link-latency clock.
         /// </summary>
         public static void AdvanceFrame() => _frame++;
@@ -304,6 +310,8 @@ namespace xpTURN.Klotho.Helper.Tests
 
         private void Enqueue(int fromPeerId, byte[] data)
         {
+            if (DropIncoming != null && DropIncoming(fromPeerId, data))
+                return;
             int latency = LinkLatencyFrames;
             if (fromPeerId != 0 && _peers.TryGetValue(fromPeerId, out var sender))
                 latency += sender.LinkLatencyFrames;

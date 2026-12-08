@@ -245,11 +245,96 @@ namespace xpTURN.Klotho.Core
             // (empty/repeat-last) was promoted frozen by TryAdvanceVerifiedChain -> per-peer desync.
             // resyncOnDeepRollback: a rollback target below the snapshot-ring window falls back to
             // FullStateResync; the command is seated first so resync's buffer Clear disposes it
-            // (no separate pool Return — it is buffer-owned once stored).
+            // (no separate pool Return — it is buffer-owned once stored). A command for a tick before its
+            // player's join tick is not taken, as on arrival.
+            if (IsBeforeJoinTick(command))
+            {
+                CommandPool.Return(command);
+                return;
+            }
+            // The host sends a command of its own to every connected peer as it issues it, and a peer being caught
+            // up gets it again in the host's batches. The buffer drops a second reliable command or join, but not
+            // another system command, so a copy that matches one this peer already holds for the tick is dropped
+            // here.
+            if (MatchesHeldCatchupCopy(command))
+            {
+                CommandPool.Return(command);
+                return;
+            }
             int systemCommandsBefore = SystemCommandCountBefore(command);
             var storeResult = _inputBuffer.AddCommandChecked(command);
             RollBackForLateSystemCommand(command, systemCommandsBefore, resyncOnDeepRollback: true);
             ReconcileConfirmedAgainstPrediction(command, storeResult, resyncOnDeepRollback: true);
+        }
+
+        // The catchup copies of a tick's host system commands that are neither reliable nor a join are matched,
+        // one to one, against those this peer held for the tick when the first such copy of the tick arrived: the
+        // peer then holds as many of each as the host held, the host's own repeats included. ConfirmCatchupTick ends
+        // the match at the end of each tick of a batch, so a tick that a later batch carries again is matched anew.
+        private bool _catchupMatchOpen;
+        private int _catchupMatchTick;
+        private readonly List<ICommand> _catchupMatchHeld = new List<ICommand>();
+        private readonly List<bool> _catchupMatchTaken = new List<bool>();
+
+        private static bool IsUndeduplicatedSystemCommand(ICommand command)
+            => command is ISystemCommand && !(command is IReliableCommand) && !(command is PlayerJoinCommand);
+
+        private bool MatchesHeldCatchupCopy(ICommand command)
+        {
+            if (!IsUndeduplicatedSystemCommand(command))
+                return false;
+
+            int tick = command.Tick;
+            var held = _inputBuffer.SystemCommandsAt(tick);
+            if (!_catchupMatchOpen || _catchupMatchTick != tick)
+            {
+                EndCatchupMatch();
+                _catchupMatchOpen = true;
+                _catchupMatchTick = tick;
+                if (held != null)
+                {
+                    for (int i = 0; i < held.Count; i++)
+                    {
+                        if (IsUndeduplicatedSystemCommand(held[i]))
+                        {
+                            _catchupMatchHeld.Add(held[i]);
+                            _catchupMatchTaken.Add(false);
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < _catchupMatchHeld.Count; i++)
+            {
+                // A rollback or a resync between two copies may have dropped a held command from the buffer.
+                if (_catchupMatchTaken[i] || !IsHeld(held, _catchupMatchHeld[i]))
+                    continue;
+                if (CommandDataEquals(_catchupMatchHeld[i], command))
+                {
+                    _catchupMatchTaken[i] = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsHeld(List<ICommand> held, ICommand command)
+        {
+            if (held == null)
+                return false;
+            for (int i = 0; i < held.Count; i++)
+            {
+                if (ReferenceEquals(held[i], command))
+                    return true;
+            }
+            return false;
+        }
+
+        private void EndCatchupMatch()
+        {
+            _catchupMatchOpen = false;
+            _catchupMatchHeld.Clear();
+            _catchupMatchTaken.Clear();
         }
 
         public void ResetToTick(int tick)

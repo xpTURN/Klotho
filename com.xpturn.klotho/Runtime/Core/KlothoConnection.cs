@@ -37,7 +37,7 @@ namespace xpTURN.Klotho.Core
         // Late Join path buffering
         private SimulationConfigMessage _pendingSimConfig;
         private LateJoinAcceptMessage _pendingLateJoin;
-        private (int tick, byte[] data, long hash)? _pendingFullState;
+        private (int tick, byte[] data, long hash, int newestHeldTick)? _pendingFullState;
 
         // cold-start Reconnect path buffering
         private PersistedReconnectCredentials _reconnectCreds;        // null = Normal/LateJoin mode
@@ -424,7 +424,7 @@ namespace xpTURN.Klotho.Core
         {
             // FullStateResponseMessage.StateData is allocated as a fresh copy by the generator via ToArray(),
             // so MessageSerializer._messageCache singleton reuse has no impact (primitives + byte[] reference copy).
-            _pendingFullState = (msg.Tick, msg.StateData, msg.StateHash);
+            _pendingFullState = (msg.Tick, msg.StateData, msg.StateHash, msg.NewestHeldTick);
             TryComplete();
         }
 
@@ -463,6 +463,7 @@ namespace xpTURN.Klotho.Core
                 ReconnectPayload = new ReconnectPayload
                 {
                     AcceptMessage = _pendingReconnect,
+                    JoinTick = _pendingReconnect.JoinTick,
                     // FullState is filled in from _pendingFullState at the TryComplete stage
                 },
             };
@@ -487,6 +488,7 @@ namespace xpTURN.Klotho.Core
                 _result.ReconnectPayload.FullStateTick = _pendingFullState.Value.tick;
                 _result.ReconnectPayload.FullStateData = _pendingFullState.Value.data;
                 _result.ReconnectPayload.FullStateHash = _pendingFullState.Value.hash;
+                _result.ReconnectPayload.FullStateNewestHeldTick = _pendingFullState.Value.newestHeldTick;
             }
 
             _completed = true;

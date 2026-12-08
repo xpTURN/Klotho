@@ -174,7 +174,7 @@ namespace xpTURN.Klotho.Network.Tests
             public int HostExtraDelayAtReconnect;
             public int CatchupCompleteFrame = -1;
             public bool CatchupCompletedWhileDisconnected;
-            public bool HostHeldTheFillBeforeTheJoinTickAtDrop;
+            public bool HostHeldTheOwnCommandsThePeerHeldAtDrop;
         }
 
         // Fails `peer`'s link at frame `dropAt` and holds its reconnect for `holdFrames` frames, then runs on to
@@ -204,7 +204,8 @@ namespace xpTURN.Klotho.Network.Tests
                 {
                     drop.SentTickAtDrop = LastSentCmdTick(peer);
                     drop.CatchingUpAtDrop = _h.IsCatchingUp(peer);
-                    drop.HostHeldTheFillBeforeTheJoinTickAtDrop = OwnCommandAt(Host, peer.LocalPlayerId, joinTick - 1) != null;
+                    drop.HostHeldTheOwnCommandsThePeerHeldAtDrop = Enumerable.Range(0, joinTick + 64)
+                        .All(t => OwnCommandAt(peer, peer.LocalPlayerId, t) == null || OwnCommandAt(Host, peer.LocalPlayerId, t) != null);
                     peer.Transport.Disconnect();
                     LastTransportReconnectField.SetValue(peer.NetworkService, long.MaxValue / 4);
                 }
@@ -321,7 +322,9 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         // The catch-up ended on a live link and its fill reached the host, then the link failed before the first
-        // command (a game that leaves idle ticks to the automatic empty input) and came back after the join tick.
+        // command (a game that leaves idle ticks to the automatic empty input) and came back after the join tick. The
+        // fill holds no tick before the join tick, where no peer takes a command of the late joiner: every command of
+        // its own that the late joiner held had reached the host.
         [Test]
         public void ALateJoinerReconnectedAfterItsJoinTick_WhenItsLinkFailedAfterTheCatchup_KeepsVerifying()
         {
@@ -335,7 +338,7 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.IsFalse(drop.CatchingUpAtDrop, "precondition: the catch-up had ended when the link failed");
             Assert.IsTrue(drop.CatchupCompleteFrame > 0 && !drop.CatchupCompletedWhileDisconnected,
                 "precondition: the catch-up ended on a live link");
-            Assert.IsTrue(drop.HostHeldTheFillBeforeTheJoinTickAtDrop, "precondition: the catch-up's fill had reached the host");
+            Assert.IsTrue(drop.HostHeldTheOwnCommandsThePeerHeldAtDrop, "precondition: the catch-up's fill had reached the host");
             Assert.Greater(drop.ReconnectTick, joinTick, "precondition: it reconnected after its join tick");
             AssertEveryPeerFollowsTheHost("the link failed after the catch-up");
         }

@@ -25,6 +25,22 @@ namespace xpTURN.Klotho.Core
         private int _throttleBudget;     // remaining skipped ticks this wait may consume
         private bool _throttleNeedsTick; // budget exhausted — re-engage only after a tick runs
 
+        // Follow window: a P2P guest that applied a full state mid-match (resync, reconnect, corrective reset) restarts
+        // at the state's tick while the host has moved on, and the throttle only ever slows a peer down. Within the
+        // window the guest runs one tick more per tick interval of time, at most one a frame, for as long as the
+        // advantage estimate reads it as behind. The window counts the frames' delta time (before the DEBUG accumulator
+        // clamp) in tick intervals, so it lasts as long and runs as fast at any frame rate.
+        // Warm-up: the samples first cover a round trip of the time before the jump, so the estimate starts after a
+        // full sample window of intervals, from cleared samples.
+        private const int FOLLOW_WINDOW_WARMUP_INTERVALS = xpTURN.Klotho.Network.TimeSyncService.FRAME_WINDOW_SIZE;
+        private const int FOLLOW_WINDOW_MAX_INTERVALS = 4 * xpTURN.Klotho.Network.TimeSyncService.FRAME_WINDOW_SIZE;
+        private const float FOLLOW_WINDOW_MIN_BEHIND = 1f;
+        private bool _followWindowOpen;
+        private bool _followWindowWarm;            // the warm-up has passed and cleared the samples
+        private float _followWindowElapsedMs;      // time since the window opened
+        private float _followWindowTickCreditMs;   // time toward the next extra tick, at most one interval
+        private int _followWindowQuota;  // extra ticks left in this round
+
         #region TimeSync
 
         private void HandleFrameAdvantage(int playerId, int senderTick, int senderAdvantage)
@@ -134,6 +150,77 @@ namespace xpTURN.Klotho.Core
         public void DisableTimeSync()
         {
             _timeSyncEnabled = false;
+        }
+
+        private void OpenFollowWindow()
+        {
+            if (!_timeSyncEnabled)
+                return;
+            _followWindowOpen = true;
+            _followWindowWarm = false;
+            _followWindowElapsedMs = 0f;
+            _followWindowTickCreditMs = 0f;
+            _followWindowQuota = 0;
+        }
+
+        private void CloseFollowWindow()
+        {
+            _followWindowOpen = false;
+            _followWindowQuota = 0;
+        }
+
+        // Once per frame, before the accumulator, with the frame's delta time: whether this frame runs one tick more.
+        // An extra tick needs a tick interval of time since the last one; that time banks at most one interval, so a
+        // frame of several intervals still takes one. A round's quota is half the estimated lag (the estimate trails the
+        // lag by a round trip, so a whole one overshoots); each round restarts from cleared samples. The window closes
+        // when the estimate no longer reads this peer as behind, or at the cap.
+        private bool TakeFollowWindowTick(float deltaTime)
+        {
+            if (!_followWindowOpen || deltaTime <= 0f)
+                return false;
+            float deltaMs = deltaTime * 1000f;
+            float interval = _simConfig.TickIntervalMs;
+            _followWindowElapsedMs += deltaMs;
+            if (!_followWindowWarm)
+            {
+                if (_followWindowElapsedMs < FOLLOW_WINDOW_WARMUP_INTERVALS * interval)
+                    return false;
+                _followWindowWarm = true;
+                _timeSync.ResetAdvantageSamples();
+                if (_followWindowElapsedMs >= FOLLOW_WINDOW_MAX_INTERVALS * interval)
+                    CloseFollowWindow();
+                return false;
+            }
+            _followWindowTickCreditMs = Math.Min(_followWindowTickCreditMs + deltaMs, interval);
+            if (_followWindowQuota == 0 && _timeSync.SampleCount >= xpTURN.Klotho.Network.TimeSyncService.MIN_UNIQUE_FRAMES)
+            {
+                // Same means the throttle reads; positive when this peer is behind.
+                float behind = (_timeSync.LocalAdvantageMean - _timeSync.RemoteAdvantageMean) / 2f;
+                if (behind < FOLLOW_WINDOW_MIN_BEHIND)
+                {
+                    CloseFollowWindow();
+                    return false;
+                }
+                _followWindowQuota = Math.Max(1, (int)(behind / 2f));
+            }
+            if (_followWindowElapsedMs >= FOLLOW_WINDOW_MAX_INTERVALS * interval)
+            {
+                CloseFollowWindow();
+                return false;
+            }
+            return _followWindowQuota > 0 && _followWindowTickCreditMs >= interval;
+        }
+
+        // After the tick loop of a frame that took a tick: `ran` when the loop ran it (a tick the inputs or the prediction
+        // window held back spends neither the quota nor the interval of time).
+        private void EndFollowWindowTick(bool ran)
+        {
+            if (!ran || !_followWindowOpen)
+                return;
+            _followWindowTickCreditMs -= _simConfig.TickIntervalMs;
+            _followWindowQuota--;
+            if (_followWindowQuota == 0)
+                _timeSync.ResetAdvantageSamples();
         }
 
         public bool IsTimeSyncEnabled => _timeSyncEnabled;

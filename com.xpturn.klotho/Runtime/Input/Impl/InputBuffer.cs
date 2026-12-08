@@ -70,6 +70,16 @@ namespace xpTURN.Klotho.Input
         // advance). Cleared by ClearBefore for collected ticks.
         private readonly HashSet<long> _sealedTickPlayer = new HashSet<long>();
 
+        // Late joiner -> the tick of its PlayerJoinCommand, written when that command is stored, or by SetJoinTick in a
+        // late joiner's app restarted to reconnect. The player is in the roster from that tick on: at an
+        // earlier tick the verified chain does not wait for it, the peer-to-peer engine takes none of its commands and
+        // neither requires nor predicts it, and the peer-to-peer host's quorum-miss watchdog and its fills from the
+        // verified frontier pass it by. Kept through Clear — the join is a fact of the match, not of the buffered
+        // commands, and a peer whose full state clears the buffer gets a pending join again from the host — and dropped
+        // by ClearJoinTicks when the engine stops. A player that joined at the start or reconnected has no entry: it is
+        // in the roster at every tick.
+        private readonly Dictionary<int, int> _joinTickByPlayer = new Dictionary<int, int>();
+
         private IKLogger _logger;
 
         public void SetLogger(IKLogger logger) => _logger = logger;
@@ -263,6 +273,8 @@ namespace xpTURN.Klotho.Input
                         return;
                 }
             }
+            if (command is PlayerJoinCommand joined)
+                _joinTickByPlayer[joined.JoinedPlayerId] = tick;
             list.Add(command);
 
             UpdateBounds(tick);
@@ -313,6 +325,10 @@ namespace xpTURN.Klotho.Input
                     count++;
             return count;
         }
+
+        // The system commands held for `tick` — the buffer's own list, not a copy — or null when there are none.
+        internal List<ICommand> SystemCommandsAt(int tick)
+            => _systemCommands.TryGetValue(tick, out var list) ? list : null;
 
         private void UpdateBounds(int tick)
         {
@@ -441,6 +457,67 @@ namespace xpTURN.Klotho.Input
                     return false;
             }
             return true;
+        }
+
+        /// <summary>
+        /// <see cref="HasAllCommands"/> for the peer-to-peer verified chain: a late joiner in <paramref name="playerIds"/>
+        /// is not required at a tick before its join tick. A rollback below the join tick restores a roster without
+        /// that player and the re-simulation adds it again at the join tick, so by the time the chain walks back over
+        /// those ticks the current roster holds a player nobody sends inputs for there. GC-free.
+        /// </summary>
+        internal bool HasAllJoinedCommands(int tick, List<int> playerIds)
+        {
+            if (!_commands.TryGetValue(tick, out var tickCommands))
+                return false;
+
+            for (int i = 0; i < playerIds.Count; i++)
+            {
+                int playerId = playerIds[i];
+                if (tickCommands.ContainsKey(playerId))
+                    continue;
+                if (IsBeforeJoinTick(tick, playerId))
+                    continue;
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>The tick of <paramref name="playerId"/>'s join command, or int.MinValue for a player that has none.</summary>
+        internal int JoinTickOf(int playerId)
+            => _joinTickByPlayer.TryGetValue(playerId, out int joinTick) ? joinTick : int.MinValue;
+
+        /// <summary>True when <paramref name="tick"/> is before <paramref name="playerId"/>'s join tick. GC-free.</summary>
+        internal bool IsBeforeJoinTick(int tick, int playerId)
+            => _joinTickByPlayer.TryGetValue(playerId, out int joinTick) && tick < joinTick;
+
+        /// <summary>
+        /// Records <paramref name="playerId"/>'s join tick without its join command: an app restarted to reconnect
+        /// learns its own from the host's reconnect accept, and its full state may predate the join.
+        /// </summary>
+        internal void SetJoinTick(int playerId, int joinTick) => _joinTickByPlayer[playerId] = joinTick;
+
+        internal void ClearJoinTicks() => _joinTickByPlayer.Clear();
+
+        /// <summary>Adds to <paramref name="roster"/> each player whose join command is at <paramref name="tick"/>. GC-free.</summary>
+        internal void AddPlayersJoiningAt(int tick, List<int> roster)
+        {
+            foreach (var kv in _joinTickByPlayer)
+            {
+                if (kv.Value == tick && !roster.Contains(kv.Key))
+                    roster.Add(kv.Key);
+            }
+        }
+
+        /// <summary>The newest tick at which the buffer holds a command of <paramref name="playerId"/>, or int.MinValue. GC-free.</summary>
+        internal int NewestTickOf(int playerId)
+        {
+            int newest = int.MinValue;
+            foreach (var kv in _commands)
+            {
+                if (kv.Key > newest && kv.Value.ContainsKey(playerId))
+                    newest = kv.Key;
+            }
+            return newest;
         }
 
         public void ClearBefore(int tick)

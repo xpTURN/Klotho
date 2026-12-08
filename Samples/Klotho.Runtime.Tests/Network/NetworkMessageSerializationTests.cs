@@ -334,6 +334,56 @@ namespace xpTURN.Klotho.Network.Tests
 
         #endregion
 
+        #region ReconnectAcceptMessage
+
+        [Test]
+        public void ReconnectAcceptMessage_RoundTrip_PreservesTheJoinTick()
+        {
+            var original = new ReconnectAcceptMessage { PlayerId = 3, CurrentTick = 80, RecommendedExtraDelay = 2, JoinTick = 141 };
+            var restored = RoundTrip<ReconnectAcceptMessage>(original);
+
+            Assert.AreEqual(141, restored.JoinTick);
+            Assert.AreEqual(3, restored.PlayerId);
+            Assert.AreEqual(80, restored.CurrentTick);
+            Assert.AreEqual(2, restored.RecommendedExtraDelay);
+        }
+
+        // A player that joined at the start, and the server-driven server's accept, carry no join tick.
+        [Test]
+        public void AReconnectAcceptWithNoJoinTickSet_CarriesNone()
+        {
+            Assert.AreEqual(int.MinValue, new ReconnectAcceptMessage().JoinTick);
+            Assert.AreEqual(int.MinValue, RoundTrip<ReconnectAcceptMessage>(new ReconnectAcceptMessage { PlayerId = 1 }).JoinTick);
+        }
+
+        [Test]
+        public void AReconnectAcceptWithoutTheJoinTick_IsNotRead()
+        {
+            var current = new MessageSerializer().Serialize(new ReconnectAcceptMessage { PlayerId = 3, CurrentTick = 80, JoinTick = 141 });
+
+            Assert.IsNotNull(new MessageSerializer().Deserialize(current, current.Length), "precondition: the current layout is read");
+            Assert.IsNull(new MessageSerializer().Deserialize(current, current.Length - 4));
+        }
+
+        // A later build's message with a field past the join tick.
+        [Test]
+        public void AReconnectAcceptWithBytesAfterTheJoinTick_KeepsItsFields()
+        {
+            var current = new MessageSerializer().Serialize(new ReconnectAcceptMessage { PlayerId = 3, CurrentTick = 80, JoinTick = 141 });
+            var longer = new byte[current.Length + 4];
+            Array.Copy(current, longer, current.Length);
+            longer[current.Length] = 0x2A;
+
+            var restored = new MessageSerializer().Deserialize(longer, longer.Length) as ReconnectAcceptMessage;
+
+            Assert.IsNotNull(restored);
+            Assert.AreEqual(3, restored.PlayerId);
+            Assert.AreEqual(80, restored.CurrentTick);
+            Assert.AreEqual(141, restored.JoinTick);
+        }
+
+        #endregion
+
         #region PlayerStateNotificationMessage
 
         [Test]

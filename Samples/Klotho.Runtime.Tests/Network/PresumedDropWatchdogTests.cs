@@ -105,8 +105,9 @@ namespace xpTURN.Klotho.Network.Tests
 
                 int fpBefore = harness.Host.NetworkService.PresumedDropFalsePositiveCount;
 
-                // Silence the guest WITHOUT a transport disconnect — quorum-miss arms at lag>=10.
-                harness.AdvanceWithStalledPeer(75, guest.LocalPlayerId);
+                // Silence the guest WITHOUT a transport disconnect — quorum-miss arms once the guest has
+                // been silent for max(threshold, MaxRollbackTicks - 5) = 45 ticks.
+                harness.AdvanceWithStalledPeer(100, guest.LocalPlayerId);
 
                 Assert.AreEqual(fpBefore, harness.Host.NetworkService.PresumedDropFalsePositiveCount,
                     "Activation must not self-release via its own fill echo (fp pollution).");
@@ -116,7 +117,7 @@ namespace xpTURN.Klotho.Network.Tests
                     "Player must stay in _disconnectedPlayerIds while presumed-dropped.");
 
                 // +30 ticks: still latched, fp still clean (pre-fix: sawtooth re-arm bumped fp per cycle).
-                harness.AdvanceWithStalledPeer(105, guest.LocalPlayerId);
+                harness.AdvanceWithStalledPeer(130, guest.LocalPlayerId);
                 Assert.AreEqual(fpBefore, harness.Host.NetworkService.PresumedDropFalsePositiveCount,
                     "No fp increments while the peer stays silent.");
                 Assert.AreEqual(1, harness.GetDisconnectedPlayerCount(),
@@ -142,7 +143,7 @@ namespace xpTURN.Klotho.Network.Tests
                 harness.AdvanceAllToTick(50);
 
                 int fpBefore = harness.Host.NetworkService.PresumedDropFalsePositiveCount;
-                harness.AdvanceWithStalledPeer(75, guest.LocalPlayerId);
+                harness.AdvanceWithStalledPeer(100, guest.LocalPlayerId);
 
                 Assert.AreEqual(1, harness.GetDisconnectedPlayerCount(),
                     "Presumed-drop entry must stay active (latch is the premise of this test).");
@@ -176,7 +177,7 @@ namespace xpTURN.Klotho.Network.Tests
                 guest.Engine.DisableTimeSync(); // determinism — convergence pace must not self-throttle
                 harness.AdvanceAllToTick(50);
 
-                harness.AdvanceWithStalledPeer(75, guest.LocalPlayerId);
+                harness.AdvanceWithStalledPeer(100, guest.LocalPlayerId);
                 Assert.AreEqual(1, harness.GetDisconnectedPlayerCount(), "latch precondition");
 
                 // Converge to within InputDelay of the host frontier. The queued send sweep is
@@ -224,7 +225,7 @@ namespace xpTURN.Klotho.Network.Tests
                 guest.Engine.DisableTimeSync();
                 harness.AdvanceAllToTick(50);
 
-                harness.AdvanceWithStalledPeer(75, guest.LocalPlayerId);
+                harness.AdvanceWithStalledPeer(100, guest.LocalPlayerId);
                 Assert.AreEqual(1, harness.GetDisconnectedPlayerCount(), "latch precondition");
 
                 // Converge PAST the frontier, then discard the queued sweep: the backlog
@@ -316,7 +317,7 @@ namespace xpTURN.Klotho.Network.Tests
                 harness.Host.Engine.DisableTimeSync();
                 harness.AdvanceAllToTick(30);
 
-                harness.AdvanceWithStalledPeer(55, guest.LocalPlayerId);
+                harness.AdvanceWithStalledPeer(80, guest.LocalPlayerId);
                 Assert.AreEqual(1, harness.GetDisconnectedPlayerCount(),
                     "latch precondition (pre-fix the self-release made this timeout unreachable)");
 
@@ -392,11 +393,11 @@ namespace xpTURN.Klotho.Network.Tests
                 Assert.AreEqual(0, harness.GetDisconnectedPlayerCount(),
                     "Adaptive threshold must NOT arm in the old fixed-threshold band (false-positive suppression).");
 
-                // Lag beyond the adaptive threshold (~40 > 32): the watchdog must still arm —
-                // genuine-drop detection (transport-timeout-anticipating) value is preserved.
-                harness.AdvanceWithStalledPeer(90, guest.LocalPlayerId);
+                // Silence reaching max(adaptive threshold 32, MaxRollbackTicks - 5 = 45) (~50): the watchdog
+                // must still arm — genuine-drop detection (transport-timeout-anticipating) value is preserved.
+                harness.AdvanceWithStalledPeer(100, guest.LocalPlayerId);
                 Assert.AreEqual(1, harness.GetDisconnectedPlayerCount(),
-                    "Watchdog must still arm once lag exceeds the adaptive threshold (true-drop value preserved).");
+                    "Watchdog must still arm once the silence reaches max(adaptive threshold, 45) (true-drop value preserved).");
             }
             finally
             {
@@ -485,10 +486,11 @@ namespace xpTURN.Klotho.Network.Tests
                 Assert.AreEqual(0, harness.GetDisconnectedPlayerCount(),
                     "Margin 12 must absorb the ~20-tick resync-rollback transient at low extraDelay (fp #1 guard).");
 
-                // Lag past the adaptive threshold (~30 > 23): a genuine drop must still arm.
-                harness.AdvanceWithStalledPeer(80, guest.LocalPlayerId);
+                // Silence reaching max(adaptive threshold 23, MaxRollbackTicks - 5 = 45) (~50): a genuine drop
+                // must still arm.
+                harness.AdvanceWithStalledPeer(100, guest.LocalPlayerId);
                 Assert.AreEqual(1, harness.GetDisconnectedPlayerCount(),
-                    "Watchdog must still arm once lag exceeds the adaptive threshold (true-drop value preserved).");
+                    "Watchdog must still arm once the silence reaches max(adaptive threshold, 45) (true-drop value preserved).");
             }
             finally
             {

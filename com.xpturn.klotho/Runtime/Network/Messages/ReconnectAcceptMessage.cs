@@ -48,5 +48,10 @@ namespace xpTURN.Klotho.Network
         // NOTE: reused-cache instance — populate must Clear() the lengths list before Add.
         [KlothoOrder] public byte[] RosterEntitlementData;
         [KlothoOrder] public List<int> RosterEntitlementLengths = new List<int>();
+
+        // P2P: the reconnecting player's join tick when it joined late (the tick of its PlayerJoinCommand), so an app
+        // restarted to reconnect before that tick neither sends nor takes its own commands below it. int.MinValue for
+        // a player that joined at the start, and on the server-driven path. Declared LAST so wire offsets stay stable.
+        [KlothoOrder] public int JoinTick = int.MinValue;
     }
 }

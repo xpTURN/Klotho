@@ -69,7 +69,9 @@ namespace xpTURN.Klotho.Core
             int tick = _lastVerifiedTick + 1;
             while (tick < CurrentTick)
             {
-                if (!_inputBuffer.HasAllCommands(tick, _activePlayerIds))
+                // The current roster may hold a late joiner past a rollback below its join tick; it is not
+                // required before that tick (HasAllJoinedCommands).
+                if (!_inputBuffer.HasAllJoinedCommands(tick, _activePlayerIds))
                 {
                     OnChainAdvanceBreak?.Invoke();
 #if DEBUG || UNITY_EDITOR
@@ -119,7 +121,7 @@ namespace xpTURN.Klotho.Core
             for (int pi = 0; pi < _activePlayerIds.Count; pi++)
             {
                 int pid = _activePlayerIds[pi];
-                if (_inputBuffer.HasCommandForTick(tick, pid)) continue;
+                if (_inputBuffer.HasCommandForTick(tick, pid) || tick < _inputBuffer.JoinTickOf(pid)) continue;
                 if (pi < 64) missingMask |= 1UL << pi;
                 if (!_disconnectedPlayerIds.Contains(pid))
                     anyMissingNotDisconnected = true;

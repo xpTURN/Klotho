@@ -17,11 +17,21 @@ namespace xpTURN.Klotho.Network
         private LateJoinState _lateJoinState;
 
         // This guest's own joinTick (the tick the host schedules our PlayerJoinCommand at),
-        // read from the host-computed accept field in SeedLateJoinPlayers. Flushed to the engine as a
+        // read from the host-computed accept field in SeedLateJoinPlayers, or in SeedReconnectPlayers for an app
+        // restarted to reconnect after it joined late. Flushed to the engine as a
         // cmd.Tick floor in SubscribeEngine — the joiner's spawn must not execute before the join
         // command that seeds its join-time state — and used by HandleCatchupComplete to size the
-        // prefill. 0 = not a late-join guest.
+        // prefill and start it. 0 = not a late-join guest.
         private int _lateJoinJoinTick;
+
+        // An app restarted to reconnect: the newest tick at which the host holds this player's command, from the full
+        // state response, read in SeedReconnectPlayers. HandleCatchupComplete prefills after it and clears it.
+        // int.MinValue otherwise.
+        private int _coldReconnectNewestHeldTick = int.MinValue;
+
+        // The margin past the newest tick at which this peer holds another player's command up to which a late joiner,
+        // or an app restarted to reconnect, prefills when its catch-up ends (EstimateStandInEnd).
+        private const int LateJoinStandInMarginTicks = 6;
 
         // ── Late Join (Guest) ──────────────────────
 
@@ -47,6 +57,9 @@ namespace xpTURN.Klotho.Network
         /// </summary>
         public void SeedReconnectPlayers(ReconnectPayload payload)
         {
+            _coldReconnectNewestHeldTick = payload.FullStateNewestHeldTick;
+            if (payload.JoinTick != int.MinValue)
+                _lateJoinJoinTick = payload.JoinTick;
             var msg = payload.AcceptMessage;
             SeedPlayersFromCatchupPayload(msg.RandomSeed, msg.Roster, msg.RosterTickets);
         }
@@ -117,31 +130,86 @@ namespace xpTURN.Klotho.Network
             // RecommendedExtraDelay shifts the guest's first real cmd.Tick to currentTick + InputDelay + extraDelay,
             // so without extended prefill the local chain has a permanent gap at [currentTick + InputDelay, ...)
             // until the first real cmd arrives. Host side is unaffected because its roster activates this player
-            // only at joinTick; the gap only manifests on the guest's own chain — from joinTick on, and below
-            // it only when the simulation does not report participants and the guest keeps itself in its roster.
+            // only at joinTick; the gap only manifests on the guest's own chain, from joinTick on — below it no
+            // peer requires the guest, and no peer takes a command of its there.
             int inputDelay = _engine.InputDelay;
             int extraDelay = _engine.RecommendedExtraDelay;
             int totalPrefill = inputDelay + extraDelay;
             int currentTick = _engine.CurrentTick;
             // The engine floors real cmd.Tick at joinTick (SetLateJoinCommandFloor), so when catchup
-            // ends more than (InputDelay + extraDelay) ticks before joinTick, extend the prefill to
-            // cover the widened local-chain gap [currentTick, joinTick) — otherwise a guest that keeps
-            // itself in its roster below joinTick (the simulation does not report participants) stalls
-            // on the uncovered ticks between the prefill end and the floored first real cmd.
+            // ends more than (InputDelay + extraDelay) ticks before joinTick, the prefill ends at joinTick − 1:
+            // its end marks the ticks the first real cmd goes past. The prefill starts at joinTick at the
+            // earliest — no peer takes a command of this player before it.
             if (_lateJoinJoinTick - currentTick > totalPrefill)
                 totalPrefill = _lateJoinJoinTick - currentTick;
-            for (int i = 0; i < totalPrefill; i++)
+            int prefillEnd = currentTick + totalPrefill - 1;
+            // An app restarted to reconnect skips the ticks at which the host holds its command: the host keeps those,
+            // and an empty command there would stand in for the host's on this peer until the catchup brought it. Nothing
+            // goes below the current tick.
+            int prefillStart = currentTick;
+            if (_coldReconnectNewestHeldTick != int.MinValue && _coldReconnectNewestHeldTick >= currentTick)
+                prefillStart = _coldReconnectNewestHeldTick + 1;
+            if (_lateJoinJoinTick > prefillStart)
+                prefillStart = _lateJoinJoinTick;
+            // The catch-up brought the host's stand-in empty commands for this player, up to the newest tick it holds one
+            // at: those ticks are the host's. This peer's own commands start after them, and the prefill covers the ticks
+            // up to its first real command from there.
+            int newestHeldOwnTick = (_engine as KlothoEngine)?.NewestBufferedTickOf(LocalPlayerId) ?? int.MinValue;
+            if (newestHeldOwnTick != int.MinValue && newestHeldOwnTick >= prefillStart)
             {
-                int tick = currentTick + i;
+                prefillStart = newestHeldOwnTick + 1;
+                if (prefillStart + inputDelay + extraDelay - 1 > prefillEnd)
+                    prefillEnd = prefillStart + inputDelay + extraDelay - 1;
+            }
+            // The host goes on standing in for this player at its own current tick until the marker reaches it, past the
+            // ticks the catch-up brought: the prefill reaches past those stand-ins too (EstimateStandInEnd).
+            int standInEnd = EstimateStandInEnd(LateJoinStandInMarginTicks);
+            if (standInEnd > prefillEnd)
+                prefillEnd = standInEnd;
+            // Ahead of the first command of this peer's: the host keeps the catch-up going until it has this.
+            SendCatchupComplete(prefillStart);
+            for (int tick = prefillStart; tick <= prefillEnd; tick++)
+            {
                 _commandFactory.PopulateEmpty(_emptyCommandCache, LocalPlayerId, tick);
                 // Service-internal cache pattern — relies on SendCommand serializing the instance to
                 // bytes synchronously and not pool-returning it. Interface ownership contract exception
                 // (ILockstepNetworkService.SendCommand XML doc).
                 SendCommand(_emptyCommandCache);
             }
-            (_engine as KlothoEngine)?.SetLateJoinPrefillEnd(currentTick + totalPrefill - 1);
+            (_engine as KlothoEngine)?.SetLateJoinPrefillEnd(Math.Max(prefillEnd, _coldReconnectNewestHeldTick));
+            _coldReconnectNewestHeldTick = int.MinValue;
 
-            _logger?.KInformation($"[KlothoNetworkService][LateJoin] Transition to active: tick={currentTick}, prefilled {totalPrefill} empty commands (InputDelay={inputDelay}, extraDelay={extraDelay}, joinTick={_lateJoinJoinTick})");
+            _logger?.KInformation($"[KlothoNetworkService][LateJoin] Transition to active: tick={currentTick}, prefilled {Math.Max(0, prefillEnd - prefillStart + 1)} empty commands from tick {prefillStart} (InputDelay={inputDelay}, extraDelay={extraDelay}, joinTick={_lateJoinJoinTick})");
+        }
+
+        // How far the host's stand-ins for this player may run while this peer's catch-up end marker travels to the host:
+        // the newest tick at which this peer holds another player's command, + marginTicks, or int.MinValue if it holds
+        // none. A command carries its sender's current tick + InputDelay + RecommendedExtraDelay, and the host stands in
+        // at its own current tick, so with an extra delay that covers the round trip the stand-ins lie below it. GC-free.
+        private int EstimateStandInEnd(int marginTicks)
+        {
+            var engine = _engine as KlothoEngine;
+            if (engine == null)
+                return int.MinValue;
+            int newest = int.MinValue;
+            for (int i = 0; i < _players.Count; i++)
+            {
+                int playerId = _players[i].PlayerId;
+                if (playerId == LocalPlayerId)
+                    continue;
+                int tick = engine.NewestBufferedTickOf(playerId);
+                if (tick > newest)
+                    newest = tick;
+            }
+            return newest == int.MinValue ? int.MinValue : newest + marginTicks;
+        }
+
+        // Tells the host this guest's catch-up has ended and its own commands start at firstOwnTick.
+        private void SendCatchupComplete(int firstOwnTick)
+        {
+            _catchupCompleteMessageCache.PlayerId = LocalPlayerId;
+            _catchupCompleteMessageCache.FirstOwnTick = firstOwnTick;
+            BroadcastMessagePooled(_catchupCompleteMessageCache, DeliveryMethod.ReliableOrdered); // star topology — reaches the host only
         }
 
         private void HandleCatchupInputMessage(SpectatorInputMessage msg)

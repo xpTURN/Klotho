@@ -100,6 +100,19 @@ namespace xpTURN.Klotho.Network
         /// (a) PlayerJoinCommand is NOT inserted (existing PlayerId), (b) JoinTick = _engine.CurrentTick (immediate).
         /// </summary>
         public bool IsReconnect;
+
+        /// <summary>
+        /// An in-session resync. The peer sends its own commands from <see cref="JoinTick"/> on, so the host stands in
+        /// for it below that tick only.
+        /// </summary>
+        public bool IsInSessionResync;
+
+        /// <summary>
+        /// The peer's CatchupCompleteMessage has arrived. The catch-up does not complete before it, and
+        /// <see cref="FirstOwnTick"/> holds the first tick of the peer's own commands.
+        /// </summary>
+        public bool CompletionReceived;
+        public int FirstOwnTick;
     }
 
     /// <summary>
@@ -240,6 +253,7 @@ namespace xpTURN.Klotho.Network
         private readonly PongMessage _pongMessageCache = new PongMessage();
         private readonly PlayerJoinMessage _playerJoinMessageCache = new PlayerJoinMessage();
         private readonly SpectatorInputMessage _spectatorInputMessageCache = new SpectatorInputMessage();
+        private readonly CatchupCompleteMessage _catchupCompleteMessageCache = new CatchupCompleteMessage();
         private readonly ReconnectRequestMessage _reconnectRequestCache = new ReconnectRequestMessage();
         private readonly ReconnectAcceptMessage _reconnectAcceptCache = new ReconnectAcceptMessage();
         private readonly ReconnectRejectMessage _reconnectRejectCache = new ReconnectRejectMessage();
@@ -485,7 +499,12 @@ namespace xpTURN.Klotho.Network
                 OnAllPlayersReadyChanged?.Invoke(newValue);
         }
 
-        public void SetLocalTick(int tick) { _localTick = tick; }
+        public void SetLocalTick(int tick)
+        {
+            _localTick = tick;
+            if (_heldSyncHashMismatches.Count > 0)
+                ReportHeldSyncHashMismatches(tick);
+        }
 
         public void SetLocalAdvantage(int advantage) { _localAdvantage = advantage; }
 
@@ -946,10 +965,13 @@ namespace xpTURN.Klotho.Network
             _peerTickets.Clear();
             _peerSyncStates.Clear();
             _syncHashes.Clear();
+            _heldSyncHashMismatches.Clear();
+            _syncHashFloorByPlayer.Clear();
             _ignoreRemoteSyncHashesThroughTick = -1;
             _sessionMagic = 0;
             _reconnectToken = 0;
             _reconnectTokens.Clear();
+            _heldReconnectCount = 0;
             _gameStartTime = 0;
 
             // Explicit reset (the Phase setter also handles Disconnected — kept as defensive redundancy).
@@ -1352,6 +1374,29 @@ namespace xpTURN.Klotho.Network
             OnResyncFailureReported?.Invoke(msg.PlayerId, msg.Tick);
         }
 
+        // A guest's catch-up has ended: the host completes the catch-up once it has also sent the guest its input
+        // through CatchupEndTick (HandleFrameVerifiedForCatchup).
+        private void HandleCatchupCompleteMessage(CatchupCompleteMessage msg, int peerId)
+        {
+            if (!IsHost) return;
+            // Counts only for the sender's own player, and only while the host runs a catch-up for that peer.
+            if (!_peerToPlayer.TryGetValue(peerId, out int senderPlayerId) || msg.PlayerId != senderPlayerId)
+            {
+                if (CountInboundDrop(peerId))
+                    _logger?.KWarning($"[KlothoNetworkService][HandleCatchupCompleteMessage] Dropped CatchupComplete naming playerId={msg.PlayerId} from peerId={peerId} — not the sender's player; further drops from this peer are counted, not logged");
+                return;
+            }
+            if (!_lateJoinCatchups.TryGetValue(peerId, out var info))
+            {
+                if (CountInboundDrop(peerId))
+                    _logger?.KWarning($"[KlothoNetworkService][HandleCatchupCompleteMessage] Dropped CatchupComplete from peerId={peerId} — no catch-up runs for it; further drops from this peer are counted, not logged");
+                return;
+            }
+            info.CompletionReceived = true;
+            info.FirstOwnTick = msg.FirstOwnTick;
+            _logger?.KInformation($"[KlothoNetworkService][LateJoinCatchup] Guest catch-up ended: peerId={peerId}, playerId={msg.PlayerId}, firstOwnTick={msg.FirstOwnTick}, hostTick={_engine?.CurrentTick}, lastSentTick={info.LastSentTick}, catchupEndTick={info.CatchupEndTick}");
+        }
+
         private void HandleMatchAbortMessage(MatchAbortMessage msg)
         {
             if (IsHost) return;
@@ -1375,19 +1420,54 @@ namespace xpTURN.Klotho.Network
         private int _ignoreRemoteSyncHashesThroughTick = -1;
 
         /// <summary>
-        /// Called when a corrective reset has been applied. A remote hash for <paramref name="tick"/> or earlier may
-        /// have been computed before the reset, which has settled those ticks, so from here on such a hash is
-        /// dropped on arrival. The next corrective reset sets a new tick.
+        /// Called when a corrective reset or a resync has been applied. A remote hash for <paramref name="tick"/> or
+        /// earlier may have been computed before the full state, which has settled those ticks, so from here on such a
+        /// hash is dropped on arrival. The next corrective reset or resync sets a new tick.
         /// </summary>
         internal void IgnoreRemoteSyncHashesThrough(int tick)
         {
             _ignoreRemoteSyncHashesThroughTick = tick;
         }
 
+        // Host: per player, the tick of the last full state served to that player's peer. The player's hashes for
+        // earlier ticks were computed before it took that state, so they are neither kept nor compared.
+        private readonly Dictionary<int, int> _syncHashFloorByPlayer = new Dictionary<int, int>();
+
+        // Called by the host as it serves a full state for `tick` to the player's peer.
+        private void SetSyncHashFloor(int playerId, int tick)
+        {
+            _syncHashFloorByPlayer[playerId] = tick;
+            for (int i = _heldSyncHashMismatches.Count - 1; i >= 0; i--)
+            {
+                var held = _heldSyncHashMismatches[i];
+                if (held.RemotePlayerId == playerId && held.Tick < tick)
+                    _heldSyncHashMismatches.RemoveAt(i);
+            }
+            _hashKeysToRemoveCache.Clear();
+            foreach (var key in _syncHashes.Keys)
+            {
+                if (key.playerId == playerId && key.tick < tick)
+                    _hashKeysToRemoveCache.Add(key);
+            }
+            for (int i = 0; i < _hashKeysToRemoveCache.Count; i++)
+                _syncHashes.Remove(_hashKeysToRemoveCache[i]);
+        }
+
+        /// <summary>
+        /// Drops every sync hash mismatch held for a later report. Called as a full state is applied, before the tick
+        /// moves: the state replaces what they describe, and moving the tick would report them all at once.
+        /// </summary>
+        internal void DropHeldSyncHashMismatches()
+        {
+            _heldSyncHashMismatches.Clear();
+        }
+
         public void InvalidateSyncHashes(int fromTick)
         {
             // Drop ALL peers' entries (local + remote) >= fromTick so a post-apply
             // recompute is not compared against a pre-reset remote hash across the reset boundary.
+            // The mismatches held for a later report go too: the applied state replaces what they describe.
+            _heldSyncHashMismatches.Clear();
             _hashKeysToRemoveCache.Clear();
             foreach (var key in _syncHashes.Keys)
             {
@@ -1400,7 +1480,10 @@ namespace xpTURN.Klotho.Network
 
         public void Update()
         {
+            HandleHeldReconnectRequests();
             _transport?.PollEvents();
+            if (_inSessionReconnectCompletionPending)
+                CompleteInSessionReconnect();
 
             // Check countdown completion (common to host/client)
             if (Phase == SessionPhase.Countdown && _sharedClock.IsValid)
@@ -1577,6 +1660,10 @@ namespace xpTURN.Klotho.Network
 
                 case ResyncFailureReportMessage resyncFailMsg:
                     HandleResyncFailureReportMessage(resyncFailMsg, peerId);
+                    break;
+
+                case CatchupCompleteMessage catchupCompleteMsg:
+                    HandleCatchupCompleteMessage(catchupCompleteMsg, peerId);
                     break;
 
                 case MatchAbortMessage matchAbortMsg:
@@ -1873,7 +1960,11 @@ namespace xpTURN.Klotho.Network
             // per-tick fill echo matches the stall tick too, so every fill source must be
             // excluded here.
             if (fromPeerId != -1)
+            {
+                if (IsHost && (msg.TimingFlags & TIMING_FLAG_PROXY) == 0)
+                    NoteCommandHeard(command.PlayerId);
                 OnRealCommandReceivedDuringPresumedDrop(command);
+            }
 
             OnCommandReceived?.Invoke(command);
 
@@ -1908,8 +1999,12 @@ namespace xpTURN.Klotho.Network
                 }
             }
 
-            // The last corrective reset settled this tick, and the hash may be from before it.
+            // The last corrective reset or resync settled this tick, and the hash may be from before it.
             if (msg.Tick <= _ignoreRemoteSyncHashesThroughTick)
+                return;
+
+            // The host served this player a full state for a later tick, and the hash is from before it.
+            if (_syncHashFloorByPlayer.TryGetValue(msg.PlayerId, out int floorTick) && msg.Tick < floorTick)
                 return;
 
             _syncHashes[(msg.Tick, msg.PlayerId)] = (msg.Hash, msg.CommandHash);
@@ -1921,27 +2016,85 @@ namespace xpTURN.Klotho.Network
         }
 
         /// <summary>
-        /// Single comparison point for local vs remote sync hashes. Fires OnDesyncDetected on
-        /// mismatch and always fires OnSyncHashCompared — the engine promotes its last-matched
-        /// sync anchor on matched comparisons (event-based promotion, no grace window).
-        /// On a state mismatch it also emits the classification line: differing command digests ⇒
-        /// input divergence (engine-side), equal digests ⇒ state divergence (game-logic determinism).
-        /// The classification is diagnostic logging only — it does not alter OnDesyncDetected.
+        /// Single comparison point for local vs remote sync hashes. Always fires OnSyncHashCompared — the
+        /// engine promotes its last-matched sync anchor on matched comparisons (event-based promotion, no
+        /// grace window) and vetoes the tick on a mismatch. A mismatch is not reported yet: it is held for
+        /// <see cref="SyncHashMismatchConfirmTicks"/> ticks, then reported through OnDesyncDetected only if
+        /// the two hashes stored for its tick still differ (<see cref="ReportHeldSyncHashMismatches"/>).
+        /// A rollback across a check tick that was already compared sends that tick's hash again, while
+        /// the other side's older hash for it may still be stored or on its way; the newer hash replaces it
+        /// within that time.
         /// </summary>
         private void CompareAndReportSyncHash(int tick, int remotePlayerId,
             (long state, long cmd) local, (long state, long cmd) remote)
         {
             bool matched = local.state == remote.state;
             if (!matched)
-            {
-                string cls = local.cmd != remote.cmd ? "InputDivergence" : "StateDivergence";
-                _logger?.KWarning(
-                    $"[Desync][Diag] tick={tick} class={cls} remotePlayer={remotePlayerId} " +
-                    $"local.state=0x{local.state:X16} remote.state=0x{remote.state:X16} " +
-                    $"local.cmd=0x{local.cmd:X16} remote.cmd=0x{remote.cmd:X16}");
-                OnDesyncDetected?.Invoke(remotePlayerId, tick, local.state, remote.state);
-            }
+                HoldSyncHashMismatch(tick, remotePlayerId, local, remote);
             OnSyncHashCompared?.Invoke(tick, remotePlayerId, matched);
+        }
+
+        /// <summary>Ticks a sync hash mismatch is held before it is compared again and reported.</summary>
+        internal const int SyncHashMismatchConfirmTicks = 8;
+
+        // A mismatch held for a later report: its tick, the remote player, and the tick at which it is compared again.
+        private struct HeldSyncHashMismatch
+        {
+            public int Tick;
+            public int RemotePlayerId;
+            public int ReportTick;
+        }
+
+        private readonly List<HeldSyncHashMismatch> _heldSyncHashMismatches = new List<HeldSyncHashMismatch>(16);
+
+        private void HoldSyncHashMismatch(int tick, int remotePlayerId,
+            (long state, long cmd) local, (long state, long cmd) remote)
+        {
+            for (int i = 0; i < _heldSyncHashMismatches.Count; i++)
+            {
+                var held = _heldSyncHashMismatches[i];
+                if (held.Tick == tick && held.RemotePlayerId == remotePlayerId)
+                    return; // the first mismatch's report tick stands
+            }
+            int reportTick = (_engine?.CurrentTick ?? tick) + SyncHashMismatchConfirmTicks;
+            _heldSyncHashMismatches.Add(new HeldSyncHashMismatch { Tick = tick, RemotePlayerId = remotePlayerId, ReportTick = reportTick });
+            _logger?.KDebug(
+                $"[Desync][Diag] tick={tick} held until tick {reportTick} remotePlayer={remotePlayerId} " +
+                $"local.state=0x{local.state:X16} remote.state=0x{remote.state:X16}");
+        }
+
+        // Compares again each held mismatch whose report tick has come, and reports it if the two hashes stored for its
+        // tick still differ. One whose hash a rollback or a cleanup dropped is dropped: a hash sent again is compared
+        // when it arrives.
+        private void ReportHeldSyncHashMismatches(int currentTick)
+        {
+            for (int i = _heldSyncHashMismatches.Count - 1; i >= 0; i--)
+            {
+                if (i >= _heldSyncHashMismatches.Count)
+                    continue; // a report's handlers shortened the list
+                var held = _heldSyncHashMismatches[i];
+                if (held.ReportTick > currentTick)
+                    continue;
+                _heldSyncHashMismatches.RemoveAt(i);
+                if (_syncHashes.TryGetValue((held.Tick, LocalPlayerId), out var local)
+                    && _syncHashes.TryGetValue((held.Tick, held.RemotePlayerId), out var remote)
+                    && local.state != remote.state)
+                    ReportSyncHashMismatch(held.Tick, held.RemotePlayerId, local, remote);
+            }
+        }
+
+        // Emits the classification line: differing command digests ⇒ input divergence (engine-side), equal digests ⇒
+        // state divergence (game-logic determinism). The classification is diagnostic logging only — it does not alter
+        // OnDesyncDetected.
+        private void ReportSyncHashMismatch(int tick, int remotePlayerId,
+            (long state, long cmd) local, (long state, long cmd) remote)
+        {
+            string cls = local.cmd != remote.cmd ? "InputDivergence" : "StateDivergence";
+            _logger?.KWarning(
+                $"[Desync][Diag] tick={tick} class={cls} remotePlayer={remotePlayerId} " +
+                $"local.state=0x{local.state:X16} remote.state=0x{remote.state:X16} " +
+                $"local.cmd=0x{local.cmd:X16} remote.cmd=0x{remote.cmd:X16}");
+            OnDesyncDetected?.Invoke(remotePlayerId, tick, local.state, remote.state);
         }
 
         private void HandleGameStartMessage(GameStartMessage msg)

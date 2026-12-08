@@ -160,8 +160,10 @@ namespace xpTURN.Klotho.Network
 
                 // Catchup completes when host has delivered input up to CatchupEndTick. Beyond this
                 // point the host held nothing when it served the full state, so guest's own command
-                // stream + normal P2P broadcast suffices.
-                if (info.LastSentTick >= info.CatchupEndTick)
+                // stream + normal P2P broadcast suffices. It also waits for the guest's CatchupComplete: a guest
+                // whose loop stopped after the full state is still running confirmed ticks only, and takes the
+                // host's verified input until it has caught up.
+                if (info.LastSentTick >= info.CatchupEndTick && info.CompletionReceived)
                     _completedLateJoinCatchups.Add(info.PeerId);
             }
 

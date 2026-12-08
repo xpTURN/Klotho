@@ -17,6 +17,15 @@ namespace xpTURN.Klotho.Network
         private int _disconnectedPlayerCount;
         private ICommand _emptyCommandCache;
 
+        // Reconnect: requests the host holds for a frame (HoldReconnectRequest), one slot per player, allocated with the pool
+        private int[] _heldReconnectPeerIds;
+        private ReconnectRequestMessage[] _heldReconnectRequests;
+        private int _heldReconnectCount;
+
+        // Host: the host's tick at which a command of each player last arrived from that player (int.MinValue before the
+        // first), by player id, allocated with the pool. The quorum-miss watchdog reads it (CheckQuorumMissPresumedDrop).
+        private int[] _lastCommandHeardTick;
+
         // Reconnect: guest reconnect state
         private enum ReconnectState { None, WaitingForTransport, SendingRequest, WaitingForFullState, Failed }
         private ReconnectState _reconnectState;
@@ -34,6 +43,32 @@ namespace xpTURN.Klotho.Network
             for (int i = 0; i < maxPlayers; i++)
                 _disconnectedPlayerInfoPool[i] = new DisconnectedPlayerInfo();
             _disconnectedPlayerCount = 0;
+
+            _heldReconnectPeerIds = new int[maxPlayers];
+            _heldReconnectRequests = new ReconnectRequestMessage[maxPlayers];
+            for (int i = 0; i < maxPlayers; i++)
+                _heldReconnectRequests[i] = new ReconnectRequestMessage();
+            _heldReconnectCount = 0;
+
+            // Player ids run up to maxPlayers (TryReservePlayerSlot).
+            _lastCommandHeardTick = new int[maxPlayers + 1];
+            for (int i = 0; i < _lastCommandHeardTick.Length; i++)
+                _lastCommandHeardTick[i] = int.MinValue;
+        }
+
+        private void NoteCommandHeard(int playerId)
+        {
+            if (_lastCommandHeardTick != null && _engine != null && playerId >= 0 && playerId < _lastCommandHeardTick.Length)
+                _lastCommandHeardTick[playerId] = _engine.CurrentTick;
+        }
+
+        // Host ticks since a command of the player last arrived from it; int.MaxValue before the first.
+        private int TicksSinceCommandHeard(int playerId, int currentTick)
+        {
+            if (_lastCommandHeardTick == null || playerId < 0 || playerId >= _lastCommandHeardTick.Length
+                || _lastCommandHeardTick[playerId] == int.MinValue)
+                return int.MaxValue;
+            return currentTick - _lastCommandHeardTick[playerId];
         }
 
         private DisconnectedPlayerInfo RentDisconnectedInfo()
@@ -62,8 +97,8 @@ namespace xpTURN.Klotho.Network
         }
 
         // Returns true ONLY for actively reconnecting peers (IsReconnect=true). Cold-start
-        // LateJoin peers (IsReconnect=false) return false — their watchdog activation during
-        // the longer JoinTick wait is preserved as intentional behavior.
+        // LateJoin peers (IsReconnect=false) return false — the watchdog may presume one dropped once
+        // the stall tick reaches its JoinTick; below it the watchdog passes it by (JoinTickOf).
         private bool IsPlayerInActiveCatchup(int playerId)
         {
             foreach (var kvp in _lateJoinCatchups)
@@ -72,6 +107,15 @@ namespace xpTURN.Klotho.Network
                     return true;
             }
             return false;
+        }
+
+        // The tick of a late joiner's join command, int.MinValue for any other player. The player is in the roster
+        // from that tick on, so the fills from the verified frontier and the quorum-miss watchdog leave its earlier
+        // ticks alone: nobody predicts it there, and a peer that ran such a tick before the fill reached it would
+        // never take the fill. Concrete-cast like SetLateJoinCommandFloor — keeps it off the IKlothoEngine surface.
+        private int JoinTickOf(int playerId)
+        {
+            return (_engine as KlothoEngine)?.JoinTickOf(playerId) ?? int.MinValue;
         }
 
         #endregion
@@ -87,6 +131,8 @@ namespace xpTURN.Klotho.Network
         /// frontier by `lead`: the guest verified chain sat one tick behind and ChainBreak spammed
         /// ("host proactive-fill is ~1 tick behind"). Filling ahead lets CanAdvanceTick pass without
         /// the reactive OnDisconnectedInputNeeded callback.
+        /// Before that it fills the player's still-empty slots below the current tick, from the verified frontier
+        /// (FillBelowTheCurrentTick).
         /// </summary>
         private void InjectDisconnectedPlayerInputs()
         {
@@ -110,6 +156,8 @@ namespace xpTURN.Klotho.Network
                     && info.PredictedTickCount >= DISCONNECT_INPUT_PREDICTION_LIMIT)
                     continue;
 
+                FillBelowTheCurrentTick(info.PlayerId, currentTick);
+
                 // Fill every still-empty slot in [currentTick, frontier]. dedup via the public
                 // HasCommand wrapper — proactive fills are NOT sealed (unlike Path B's
                 // ForceInsertEmptyCommandsRange), so IsSealed would never short-circuit and we
@@ -120,7 +168,8 @@ namespace xpTURN.Klotho.Network
                 // path (HandleCommandReceived) must request the overwrite, which it does for
                 // real-over-unsealed-empty. A sealed slot would hard-block the real even
                 // with overwrite=true (AddCommandChecked seal guard precedes the overwrite branch).
-                for (int t = currentTick; t <= frontier; t++)
+                // A late joiner is filled from its join tick (JoinTickOf): no peer takes its commands before it.
+                for (int t = System.Math.Max(currentTick, JoinTickOf(info.PlayerId)); t <= frontier; t++)
                 {
                     if (_engine != null && _engine.HasCommand(t, info.PlayerId))
                         continue;
@@ -138,6 +187,36 @@ namespace xpTURN.Klotho.Network
             }
         }
 
+        // The slots the window ahead never reaches: commands the player sent before its link failed for ticks the host
+        // had already passed on a prediction of it, lost with the link. Neither the reactive fill (the current tick is
+        // filled) nor the watchdog (it passes disconnected players by) fills them, and a peer that does not come back
+        // never sends them again — every peer's verified chain would stop there. Each run of empty slots in
+        // [max(verified + 1, join tick), currentTick - 1] is filled and sealed like the reactive fill: a slot the host
+        // has passed is confirmed with the fill, and a late real for it must not replace that on one peer only. In the
+        // steady state there is no such slot, and the scan asks HasCommand at most lag times per frame.
+        private void FillBelowTheCurrentTick(int playerId, int currentTick)
+        {
+            if (_engine == null)
+                return;
+            int from = System.Math.Max(_engine.LastVerifiedTick + 1, JoinTickOf(playerId));
+            int runStart = int.MinValue;
+            for (int t = from; t < currentTick; t++)
+            {
+                if (!_engine.HasCommand(t, playerId))
+                {
+                    if (runStart == int.MinValue)
+                        runStart = t;
+                }
+                else if (runStart != int.MinValue)
+                {
+                    FillAndBroadcastDisconnectedRange(playerId, runStart, t - 1);
+                    runStart = int.MinValue;
+                }
+            }
+            if (runStart != int.MinValue)
+                FillAndBroadcastDisconnectedRange(playerId, runStart, currentTick - 1);
+        }
+
         private void InjectCatchupPlayerInputs()
         {
             if (!IsHost || _lateJoinCatchups.Count == 0)
@@ -150,6 +229,20 @@ namespace xpTURN.Klotho.Network
                 // Cold-start LateJoin: defer to JoinTick (existing behavior — pre-join input is
                 // semantically undefined for a never-joined player).
                 int injectStartTick = info.IsReconnect ? info.LastSentTick + 1 : info.JoinTick;
+                // A late joiner that reconnects before its join tick: no peer takes its commands before it.
+                int joinTick = JoinTickOf(info.PlayerId);
+                if (joinTick > injectStartTick)
+                    injectStartTick = joinTick;
+                // A CatchupComplete past the join tick: the guest sends its own commands from the tick it names, so the
+                // stand-in stops. One that names the join tick leaves the stand-in on until the catch-up completes — the
+                // guest's first command there can reach the host after the host has run that tick.
+                if (info.CompletionReceived && info.FirstOwnTick > info.JoinTick)
+                    continue;
+                // An in-session resync: the guest sends its own commands from the join tick on, so the stand-in stops
+                // below it. A stand-in there would be overwritten by the guest's command on every peer after they had
+                // run the tick on it.
+                if (info.IsInSessionResync && _localTick >= info.JoinTick)
+                    continue;
                 if (_localTick >= injectStartTick)
                 {
                     _commandFactory.PopulateEmpty(_emptyCommandCache, info.PlayerId, _localTick);
@@ -183,7 +276,8 @@ namespace xpTURN.Klotho.Network
                 if (!info.IsActive)
                     continue;
 
-                FillAndBroadcastDisconnectedRange(info.PlayerId, rangeFrom, rangeTo);
+                // A late joiner is filled from its join tick (JoinTickOf).
+                FillAndBroadcastDisconnectedRange(info.PlayerId, System.Math.Max(rangeFrom, JoinTickOf(info.PlayerId)), rangeTo);
                 // Range fill increments by 1 per call (not per tick filled) to avoid false
                 // timeout trigger when stall window is large.
                 info.PredictedTickCount++;
@@ -228,8 +322,9 @@ namespace xpTURN.Klotho.Network
         internal int RelaySealDropCount => _relaySealDropCount;
 
         // Each frame: if a remote peer's input is missing at _lastVerifiedTick + 1 for >= the
-        // adaptive threshold, mark them as presumed-dropped so reactive empty-fill activates
-        // before the transport-level DisconnectTimeout fires (~5s).
+        // adaptive threshold and no command of its has arrived for the silence gate, mark them as
+        // presumed-dropped so reactive empty-fill activates before the transport-level
+        // DisconnectTimeout fires (~5s).
         private void CheckQuorumMissPresumedDrop()
         {
             if (!IsHost || _engine == null || _simConfig == null)
@@ -244,22 +339,23 @@ namespace xpTURN.Klotho.Network
             // normal steady-state lag (InputDelay + RecommendedExtraDelay + jitter) routinely
             // reached it, presuming-dropping merely-delayed players and empty-sealing their real
             // input into a permanent desync. Raise the threshold above the engine's own delay
-            // compensation, clamped to MaxRollbackTicks: beyond that ceiling the host can no longer
-            // speculatively advance (the chain freezes), so a larger threshold would never fire
-            // before the freeze anyway. QuorumMissMarginTicks lifts the low-extraDelay threshold
+            // compensation, clamped to MaxRollbackTicks: a fill from a stall tick further back than
+            // that reaches every peer past its rollback window, where the rollback it takes is
+            // clamped and cannot correct the ticks below it. QuorumMissMarginTicks lifts the low-extraDelay threshold
             // above the normal worst-case transient lag: a FullStateResync rollback (e.g. desync@580
             // → rollback to anchor 560) stalls the chain to lag == rollback distance (~20) while
             // extraDelay is still at its RTT baseline (~7); margin 8 left the threshold AT that lag
             // (floor 20 == lag 20 → fp #1, reproduced across runs), so it is raised to 12 (threshold
             // 23 at extraDelay 7, ~3-tick safety over the measured lag 20).
             const int QuorumMissMarginTicks = 12;
+            const int QuorumMissSilenceMarginTicks = 5;
             int adaptive = _engine.InputDelay + _engine.RecommendedExtraDelay + QuorumMissMarginTicks;
             int threshold = System.Math.Max(floor, System.Math.Min(adaptive, _simConfig.MaxRollbackTicks));
 
             // Window collapse → disable. The useful firing window is
-            // [threshold, MaxRollbackTicks): the host freezes at lag == MaxRollbackTicks (speculative-
-            // advance ceiling), so a threshold at or above that ceiling can never fire before the
-            // freeze — clamping-and-firing there only mis-fires on resync/rollback churn that drives
+            // [threshold, MaxRollbackTicks): the fill must reach the peers inside their rollback
+            // window (above), so a threshold at or above that ceiling cannot fire in time —
+            // clamping-and-firing there only mis-fires on resync/rollback churn that drives
             // lag to the ceiling (observed fp #2). When the window has collapsed, do not fire; a real
             // drop falls back to the transport DisconnectTimeout. Gate on the final threshold (not
             // adaptive alone) so a floor misconfigured above the ceiling is also caught.
@@ -274,6 +370,12 @@ namespace xpTURN.Klotho.Network
 
             int stallTick = verifiedTick + 1;
 
+            // The silence gate. A player whose commands still arrive is behind, not gone — one that paused without a
+            // full state runs that far behind once it resumes — and a fill would only race its commands. The watchdog
+            // presumes a drop once none has arrived for this many host ticks; a player that pauses for less runs on as
+            // a late one, as it does with the watchdog off.
+            int silenceTicks = System.Math.Max(threshold, _simConfig.MaxRollbackTicks - QuorumMissSilenceMarginTicks);
+
             for (int i = 0; i < _players.Count; i++)
             {
                 var player = _players[i];
@@ -287,6 +389,11 @@ namespace xpTURN.Klotho.Network
                 if (IsPlayerDisconnected(playerId))
                     continue;
 
+                // A late joiner before its join tick sends nothing for the stall tick and is not in the roster there:
+                // the stall is someone else's (JoinTickOf).
+                if (stallTick < JoinTickOf(playerId))
+                    continue;
+
                 // Peer has provided input at the stall tick — no presumed drop needed.
                 if (_engine.HasCommand(stallTick, playerId))
                     continue;
@@ -297,6 +404,9 @@ namespace xpTURN.Klotho.Network
                 // would emit a false positive every reconnect whose first-real-input latency
                 // exceeds QuorumMissDropTicks.
                 if (IsPlayerInActiveCatchup(playerId))
+                    continue;
+
+                if (TicksSinceCommandHeard(playerId, currentTick) < silenceTicks)
                     continue;
 
                 var info = RentDisconnectedInfo();
@@ -328,7 +438,8 @@ namespace xpTURN.Klotho.Network
         // the current dynamic stall tick (= _lastVerifiedTick + 1), treat as recovery: fill
         // the [stallTick, cmd.Tick) window so the chain cannot stall once the fill paths
         // deactivate, then clear presumed-drop state. Inputs for ticks before the stall
-        // prove nothing fresh and never recover.
+        // prove nothing fresh and never recover, except one on a tick the host stood in for with
+        // an unsealed empty command: the player is still sending, behind.
         // Host-only: the disconnected player pool is managed by host only.
         private void OnRealCommandReceivedDuringPresumedDrop(ICommand command)
         {
@@ -346,7 +457,11 @@ namespace xpTURN.Klotho.Network
             // fully participated (keep-first stores its real input), and the wall-clock
             // timeout then kicked an active player.
             int stallTick = (_engine?.LastVerifiedTick ?? info.LastConfirmedTick) + 1;
-            if (command.Tick < stallTick)
+            // A player that paused without a full state resumes behind the verified chain, on ticks the
+            // host stood in for with unsealed empty commands. Its command there replaces the stand-in on
+            // every peer, so it recovers too; one on a sealed tick is dropped and proves nothing.
+            if (command.Tick < stallTick
+                && !((_engine as KlothoEngine)?.HoldsUnsealedEmpty(command.Tick, playerId) ?? false))
                 return; // stale input for an already-covered tick proves nothing fresh
 
             // Sanity bound: reject ticks beyond the prediction window (malicious/skewed
@@ -366,8 +481,9 @@ namespace xpTURN.Klotho.Network
             // resync-recoverable desync). The Unseal in
             // ForceInsertEmptyCommandsRange lets this fill restore sealed-but-no-command holes.
             // Echoes of this fill are blocked by the call-site guard — no re-entry.
+            // A rollback may have taken the stall tick below a late joiner's join tick: fill from the join tick.
             if (currentTick >= stallTick)
-                FillAndBroadcastDisconnectedRange(playerId, stallTick, currentTick);
+                FillAndBroadcastDisconnectedRange(playerId, System.Math.Max(stallTick, JoinTickOf(playerId)), currentTick);
 
             int presumedDuration = _engine != null ? _engine.CurrentTick - info.LastConfirmedTick : 0;
 
@@ -797,7 +913,76 @@ namespace xpTURN.Klotho.Network
                 _transport.Send(peerId, serialized.Data, serialized.Length, DeliveryMethod.ReliableOrdered);
         }
 
-        private void HandleReconnectRequest(int peerId, ReconnectRequestMessage msg)
+        // A request that arrives before the host has run its disconnect fill for the player waits for the next frame. The
+        // player's link may have failed while the host ran on a prediction of it, with its commands for ticks the host had
+        // passed lost on the way. In the frame between, the fill seals those slots (FillBelowTheCurrentTick) and the
+        // rollback it starts runs at the frame end, so the full state then carries the state the slots give, and its
+        // newest held tick is past them. Served now, the slots stay empty — an app restarted to reconnect never sends them
+        // — or the peer sends commands for them other than those the host predicted, whose state it was served. The
+        // request is copied: the deserialized message is a reused instance. Returns false when every slot is taken.
+        private bool HoldReconnectRequest(int peerId, ReconnectRequestMessage msg)
+        {
+            if (_heldReconnectRequests == null)
+                return false;
+            int slot = -1;
+            for (int i = 0; i < _heldReconnectCount; i++)
+            {
+                if (_heldReconnectPeerIds[i] == peerId)
+                {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot < 0)
+            {
+                if (_heldReconnectCount == _heldReconnectRequests.Length)
+                    return false;
+                slot = _heldReconnectCount++;
+            }
+            var held = _heldReconnectRequests[slot];
+            _heldReconnectPeerIds[slot] = peerId;
+            held.SessionMagic = msg.SessionMagic;
+            held.PlayerId = msg.PlayerId;
+            held.DeviceId = msg.DeviceId;
+            held.ReconnectToken = msg.ReconnectToken;
+            _logger?.KInformation($"[KlothoNetworkService] Reconnect request held for a frame, before the disconnect fill: peerId={peerId}, playerId={msg.PlayerId}");
+            return true;
+        }
+
+        // At the head of Update: each held request is handled again from the start, so a request whose player timed out or
+        // left in the meantime is refused. The rollback the fill started is flushed first, for a caller that runs this
+        // service without the engine; at the frame end it already ran.
+        private void HandleHeldReconnectRequests()
+        {
+            int count = _heldReconnectCount;
+            if (count == 0)
+                return;
+            _heldReconnectCount = 0;
+            (_engine as KlothoEngine)?.FlushPendingRollbackBeforeFullState();
+            for (int i = 0; i < count; i++)
+                HandleReconnectRequest(_heldReconnectPeerIds[i], _heldReconnectRequests[i], holdBeforeTheFill: false);
+        }
+
+        // A peer whose link fails while its request is held is not accepted.
+        private void DropHeldReconnectRequest(int peerId)
+        {
+            for (int i = 0; i < _heldReconnectCount; i++)
+            {
+                if (_heldReconnectPeerIds[i] != peerId)
+                    continue;
+                var dropped = _heldReconnectRequests[i];
+                for (int j = i + 1; j < _heldReconnectCount; j++)
+                {
+                    _heldReconnectPeerIds[j - 1] = _heldReconnectPeerIds[j];
+                    _heldReconnectRequests[j - 1] = _heldReconnectRequests[j];
+                }
+                _heldReconnectCount--;
+                _heldReconnectRequests[_heldReconnectCount] = dropped;
+                return;
+            }
+        }
+
+        private void HandleReconnectRequest(int peerId, ReconnectRequestMessage msg, bool holdBeforeTheFill = true)
         {
             // 1. Validate magic
             if (msg.SessionMagic != _sessionMagic)
@@ -837,6 +1022,10 @@ namespace xpTURN.Klotho.Network
                 SendReconnectReject(peerId, (byte)ReconnectRejectReason.DeviceMismatch);
                 return;
             }
+
+            // 3.7. Before the disconnect fill has run for the player, wait for the next frame (HoldReconnectRequest)
+            if (holdBeforeTheFill && info.PredictedTickCount == 0 && HoldReconnectRequest(peerId, msg))
+                return;
 
             // 4. Clean up stale peerId
             int stalePeerId = -1;
@@ -908,6 +1097,7 @@ namespace xpTURN.Klotho.Network
             _reconnectAcceptCache.ClientShutdownGraceMs = _sessionConfig.ClientShutdownGraceMs;
             _reconnectAcceptCache.RecommendedExtraDelay =
                 ComputeRecommendedExtraDelay(reconnectAvgRtt, msg.PlayerId, peerId, "Reconnect");
+            _reconnectAcceptCache.JoinTick = JoinTickOf(msg.PlayerId);
 
             using (var serialized = _messageSerializer.SerializePooled(_reconnectAcceptCache))
                 _transport.Send(peerId, serialized.Data, serialized.Length, DeliveryMethod.ReliableOrdered);

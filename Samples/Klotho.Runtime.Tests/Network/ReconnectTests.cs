@@ -1040,11 +1040,12 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(0x0102030405060708L, deserialized.ReconnectToken);
         }
 
-        // The reconnect accept carries no token: a player keeps the token it was given at join.
+        // The reconnect accept carries no token: a player keeps the token it was given at join. Its last field is the
+        // join tick (four bytes).
         [Test]
         public void ReconnectAcceptMessage_SerializedSize_Unchanged()
         {
-            Assert.AreEqual(110, new MessageSerializer().Serialize(new ReconnectAcceptMessage()).Length);
+            Assert.AreEqual(114, new MessageSerializer().Serialize(new ReconnectAcceptMessage()).Length);
         }
 
         [Test]

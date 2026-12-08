@@ -11,8 +11,13 @@ namespace xpTURN.Klotho.Core
     {
         // Late Join: catchup mode (guest side)
         private const int LATE_JOIN_CATCHUP_THRESHOLD_TICKS = 4;
+        // P2P: the catch-up also ends once the gap to the last confirmed tick has stayed above its smallest value for
+        // this many frames — the catch-up runs no faster than the host and would not end at the threshold.
+        private const int LATE_JOIN_CATCHUP_NO_PROGRESS_FRAMES = 3;
         private bool _isCatchingUp;
         private int _catchupLastConfirmedTick = -1;
+        private int _catchupSmallestGap;
+        private int _catchupFramesWithoutProgress;
         public event Action OnCatchupComplete;
 
         // SD-only: ratchet flag to delay firing OnLateJoinActivated until the warmup burst finishes right after catchup ends.
@@ -30,7 +35,10 @@ namespace xpTURN.Klotho.Core
         {
             _isCatchingUp = true;
             _catchupLastConfirmedTick = CurrentTick - 1;
+            _catchupSmallestGap = int.MaxValue;
+            _catchupFramesWithoutProgress = 0;
             _pendingLateJoinActivation = false; // reset for reconnect/consecutive Late Join
+            CloseFollowWindow();
 
 #if DEBUG || UNITY_EDITOR
             _catchupStartWallMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -49,6 +57,7 @@ namespace xpTURN.Klotho.Core
 
         public void ConfirmCatchupTick(int tick)
         {
+            EndCatchupMatch();
             if (tick > _catchupLastConfirmedTick)
                 _catchupLastConfirmedTick = tick;
         }
@@ -92,7 +101,24 @@ namespace xpTURN.Klotho.Core
                 SaveSnapshot(CurrentTick);
 
             // CatchingUp -> Active transition condition
-            if (_catchupLastConfirmedTick - CurrentTick <= LATE_JOIN_CATCHUP_THRESHOLD_TICKS
+            int gap = _catchupLastConfirmedTick - CurrentTick;
+            bool noProgress = false;
+            if (_simConfig.Mode != NetworkMode.ServerDriven)
+            {
+                // P2P: the host keeps sending this peer's catch-up until this peer says it has ended, so a catch-up
+                // that cannot outrun the host ends here instead.
+                if (gap < _catchupSmallestGap)
+                {
+                    _catchupSmallestGap = gap;
+                    _catchupFramesWithoutProgress = 0;
+                }
+                else
+                {
+                    _catchupFramesWithoutProgress++;
+                }
+                noProgress = _catchupFramesWithoutProgress >= LATE_JOIN_CATCHUP_NO_PROGRESS_FRAMES;
+            }
+            if ((gap <= LATE_JOIN_CATCHUP_THRESHOLD_TICKS || noProgress)
                 && _catchupLastConfirmedTick >= 0)
             {
                 _isCatchingUp = false;
@@ -111,7 +137,7 @@ namespace xpTURN.Klotho.Core
 #if DEBUG || UNITY_EDITOR
                 long catchupDurationMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - _catchupStartWallMs;
                 int ticksAdvanced = CurrentTick - _catchupStartTick;
-                _logger?.KInformation($"[KlothoEngine][LateJoin] Catchup COMPLETE: durationMs={catchupDurationMs}, ticksAdvanced={ticksAdvanced}, finalTick={CurrentTick}");
+                _logger?.KInformation($"[KlothoEngine][LateJoin] Catchup COMPLETE: durationMs={catchupDurationMs}, ticksAdvanced={ticksAdvanced}, finalTick={CurrentTick}, gap={gap}{(noProgress && gap > LATE_JOIN_CATCHUP_THRESHOLD_TICKS ? " (no progress)" : "")}");
 #endif
 
                 // SD mode: when catchup completes, reset the lead-tick control baseline and acquire warm-up lead
@@ -259,6 +285,11 @@ namespace xpTURN.Klotho.Core
         /// <summary>
         /// Entry point for the cold-start Reconnect path. Same FullState injection mechanics as
         /// SeedLateJoinFullState — only the payload source differs.
+        /// Peer-to-peer, this peer then goes on after the newest tick at which the host holds its command, as after the
+        /// full state of a reconnect within the session (ResetInputsAfterFullState): the host keeps what the app sent
+        /// before it restarted, and an input that would aim at that tick or before goes to the tick after it.
+        /// A player that joined late holds its join tick (ReconnectPayload.JoinTick) as a late joiner does: it takes
+        /// none of its own commands before it, and neither requires nor predicts itself there.
         /// </summary>
         public void SeedReconnectFullState(ReconnectPayload payload)
         {
@@ -274,6 +305,14 @@ namespace xpTURN.Klotho.Core
             {
                 ApplyP2PLateJoinFullState(
                     payload.FullStateTick, payload.FullStateData, payload.FullStateHash);
+                int newestHeldTick = payload.FullStateNewestHeldTick;
+                if (newestHeldTick != int.MinValue)
+                {
+                    _lastSentCmdTick = newestHeldTick;
+                    _sentTickAtCorrectiveReset = newestHeldTick >= payload.FullStateTick ? newestHeldTick : -1;
+                }
+                if (payload.JoinTick != int.MinValue)
+                    _inputBuffer.SetJoinTick(LocalPlayerId, payload.JoinTick);
             }
         }
 

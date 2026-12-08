@@ -408,7 +408,7 @@ namespace xpTURN.Klotho.Network.Tests
         [TestCase(true)]
         public void FirstInputAfterTheResetMovedAGuestBack_WithACheckTickAsItsLastSentTick_DoesNotDesync(bool whenTheTargetReachesTheLastSentTick)
         {
-            var input = ResetThatMovesG1Back_ThenItsFirstInput(resetAtHostTick: 70, g1LinkLatencyFrames: 10, withSpectator: false,
+            var input = ResetThatMovesG1Back_ThenItsFirstInput(resetAtHostTick: 67, g1LinkLatencyFrames: 10, withSpectator: false,
                 whenTheTargetReachesTheLastSentTick);
 
             Assert.AreEqual(0, input.LastSent % CheckInterval, "precondition: G1's last sent tick is a check tick");
@@ -422,7 +422,7 @@ namespace xpTURN.Klotho.Network.Tests
         [Test]
         public void AnEmptyInputAfterTheResetMovedAGuestBack_LeavesTheTickAfterToTheFirstPressedInput()
         {
-            var input = ResetThatMovesG1Back_ThenItsFirstInput(resetAtHostTick: 69, g1LinkLatencyFrames: 10, withSpectator: false,
+            var input = ResetThatMovesG1Back_ThenItsFirstInput(resetAtHostTick: 66, g1LinkLatencyFrames: 10, withSpectator: false,
                 emptyInputThisManyTicksEarlier: 2);
 
             Assert.AreEqual(0, (input.LastSent + 1) % CheckInterval, "precondition: the tick after G1's last sent tick is a check tick");
@@ -433,7 +433,7 @@ namespace xpTURN.Klotho.Network.Tests
         [Test]
         public void FirstInputAfterTheResetMovedAGuestBack_WithABatchEndAsItsLastSentTick_ReachesTheSpectator()
         {
-            var input = ResetThatMovesG1Back_ThenItsFirstInput(resetAtHostTick: 71, g1LinkLatencyFrames: 10, withSpectator: true);
+            var input = ResetThatMovesG1Back_ThenItsFirstInput(resetAtHostTick: 68, g1LinkLatencyFrames: 10, withSpectator: true);
 
             Assert.AreEqual(1, input.LastSent % 2, "precondition: G1's last sent tick ends a spectator batch");
             Assert.GreaterOrEqual(input.HostVerifiedWhenItArrived, input.LastSent, "precondition: the host had verified G1's last sent tick");

@@ -185,7 +185,7 @@ namespace xpTURN.Klotho.Network.Tests
                 guest.Engine.DisableTimeSync();
             _harness.AdvanceAllToTick(50);
             int g2Id = g2.LocalPlayerId;
-            _harness.AdvanceWithStalledPeer(75, g2Id);
+            _harness.AdvanceWithStalledPeer(100, g2Id);
             Assert.AreEqual(1, _harness.GetDisconnectedPlayerCount(), "precondition: the watchdog presumed g2 dropped");
             Assert.IsTrue(Slot(g2Id).IsPresumedDrop, "precondition: g2's slot is a presumed drop");
             Assert.IsTrue(g2.Transport.IsConnected, "precondition: g2's connection is alive");

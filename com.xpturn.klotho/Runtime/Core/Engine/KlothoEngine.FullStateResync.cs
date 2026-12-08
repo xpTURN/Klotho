@@ -278,6 +278,7 @@ namespace xpTURN.Klotho.Core
 
             _resyncState = ResyncState.Requested;
             _resyncElapsedMs = 0;
+            CloseFollowWindow();
 
             _logger?.KWarning($"[KlothoEngine][FullStateResync] requested (attempt {_resyncRetryCount}/{_simConfig.ResyncMaxRetries})");
             _networkService.SendFullStateRequest(CurrentTick);
@@ -388,6 +389,10 @@ namespace xpTURN.Klotho.Core
             // 2. Reset snapshot manager
             if (_simulation is xpTURN.Klotho.ECS.EcsSimulation ecsSim)
                 ecsSim.ClearSnapshots();
+
+            // Mismatches held for a later report describe the state this replaces, and the service's tick moves below,
+            // which would report them all at once.
+            (_networkService as KlothoNetworkService)?.DropHeldSyncHashMismatches();
 
             // 3. Tick synchronization
             CurrentTick = tick;
@@ -976,6 +981,18 @@ namespace xpTURN.Klotho.Core
             ResetInputsAfterFullState(tick, isCorrectiveReset);
             ResetTransientSyncStateAfterFullState(tick);
 
+            // A guest that restarts at the state's tick mid-match follows the host back up (a late join's catch-up ends
+            // with its own marker and prefill instead).
+            CloseFollowWindow();
+            if (!_networkService.IsHost && (reason == ApplyReason.ResyncRequest || reason == ApplyReason.CorrectiveReset))
+                OpenFollowWindow();
+
+            if (isResync)
+            {
+                // The state replaces every tick before `tick`, and the host may still send hashes it computed for them.
+                (_networkService as KlothoNetworkService)?.IgnoreRemoteSyncHashesThrough(tick - 1);
+            }
+
             if (isCorrectiveReset)
             {
                 // A guest hears hashes from the host alone, and the host had verified nothing from the reset tick on.
@@ -1062,15 +1079,21 @@ namespace xpTURN.Klotho.Core
         /// machinery): a matched comparison promotes the anchor monotonically and clears that
         /// peer's desync counter; a tick that ever mismatched is vetoed so a host seeing both a
         /// match (peer A) and a mismatch (peer B) for the same tick never anchors on it. Anchor
-        /// integrity is order-independent: the demotion for a poisoned anchor lives in
-        /// HandleNetworkDesync. Absence of comparisons (dropped hashes) skips promotion.
+        /// integrity is order-independent: a mismatch demotes a poisoned anchor here, when it is
+        /// seen, and again in HandleNetworkDesync, when it is reported. Absence of comparisons
+        /// (dropped hashes) skips promotion.
         /// </summary>
         private void HandleSyncHashCompared(int tick, int remotePlayerId, bool matched)
         {
             if (!matched)
             {
                 if (tick > _lastMismatchedSyncTick)
-                    _lastMismatchedSyncTick = tick; // global veto only — demotion is in HandleNetworkDesync
+                    _lastMismatchedSyncTick = tick; // global veto
+                // The network service reports a mismatch only if it still holds a few ticks later, and a match with
+                // another peer may promote the anchor past this tick meanwhile. Demote now, as HandleNetworkDesync does,
+                // so the rung-1 rollback of a report targets a tick before the divergence.
+                if (_lastMatchedSyncTick > 0 && _lastMatchedSyncTick >= tick)
+                    _lastMatchedSyncTick = _prevMatchedSyncTick;
                 return;
             }
 

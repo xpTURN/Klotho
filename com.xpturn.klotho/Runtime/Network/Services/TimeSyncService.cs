@@ -77,6 +77,24 @@ namespace xpTURN.Klotho.Network
             return waitFrames;
         }
 
+        // Advantage samples in the window (input samples not counted).
+        internal int SampleCount => _count;
+
+        // Clears the advantage samples only; the input-idle window is kept.
+        internal void ResetAdvantageSamples()
+        {
+            _head = 0;
+            _count = 0;
+            LocalAdvantageMean = 0;
+            RemoteAdvantageMean = 0;
+
+            for (int i = 0; i < FRAME_WINDOW_SIZE; i++)
+            {
+                _localAdvantage[i] = 0;
+                _remoteAdvantage[i] = 0;
+            }
+        }
+
         public void Reset()
         {
             _head = 0;

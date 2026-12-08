@@ -406,6 +406,10 @@ namespace xpTURN.Klotho.Helper.Tests
             });
         }
 
+        // Called with the late joiner's payload and simulation before the peer seeds from them, so a test can alter
+        // what the joiner starts from.
+        public Action<LateJoinPayload, TestSimulation> OnLateJoinBuild;
+
         // A late joiner built the way KlothoSession builds one from a KlothoConnection: the connection completes on
         // the host's full state, and the peer then subscribes its transport and seeds its roster, engine and full
         // state in one step. insideConnectionCallback builds it inside the connection's completion callback, while
@@ -428,6 +432,7 @@ namespace xpTURN.Klotho.Helper.Tests
                     Engine = new KlothoEngine(_simulationConfig, _sessionConfigFactory()),
                     Simulation = new TestSimulation { UseDeterministicHash = deterministicHash, TrackParticipants = _trackParticipants, HashParticipants = _hashParticipants, TrackReliableCommands = _trackReliableCommands },
                 };
+                OnLateJoinBuild?.Invoke(result.LateJoinPayload, built.Simulation);
                 built.NetworkService.InitializeFromConnection(result, _commandFactory, _logger);
                 built.NetworkService.SeedLateJoinPlayers(result.LateJoinPayload);
                 built.Engine.Initialize(built.Simulation, built.NetworkService, _logger);
