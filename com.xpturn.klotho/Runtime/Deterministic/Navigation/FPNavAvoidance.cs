@@ -238,7 +238,7 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         /// <para>Allocation-free up to <see cref="FPNavTuning.MaxAgents"/> agents (buffers are sized in the
         /// constructor); a larger <paramref name="entityCount"/> grows them once.</para>
         /// </remarks>
-        public void BeginAgentNeighborQueries(ref Frame frame, EntityRef[] entities, int entityCount)
+        internal void BeginAgentNeighborQueries(ref Frame frame, EntityRef[] entities, int entityCount)
         {
             _agentGridActive = false;
             _agentGridEntities = null;
@@ -275,7 +275,7 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         }
 
         /// <summary>Ends the bracket opened by <see cref="BeginAgentNeighborQueries"/>.</summary>
-        public void EndAgentNeighborQueries()
+        internal void EndAgentNeighborQueries()
         {
             _agentGridActive = false;
             _agentGridEntities = null;

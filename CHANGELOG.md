@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.19.2] - 2026-12-10
+
+### Changed
+
+- **Navigation's two all-pairs scans now take their candidates from an agent grid, with bit-identical results.**
+  ORCA neighbour selection (every agent against every agent) and the position-correction pass (all pairs,
+  `CollisionResolveIterations` times a tick) grew with the square of the agent count. A flat grid over the agents'
+  positions now narrows both to nearby agents, and every pair still goes through the same test, in the same order
+  where order matters, so positions, velocities and state hashes are unchanged and existing replays still verify. In
+  an open-field crowd swap with the correction pass covering every agent, a tick of 1000 agents went from 83 to 23 ms.
+  Agents spread 2^15 m (~33 km) or more apart on an axis keep the all-pairs path.
+  `DebugCollisionGridPassCount` / `DebugCollisionAllPairsPassCount` and `FPNavAvoidance.DebugLastNeighborPathWasGrid`
+  report which path ran.
+- **The position-correction pass logs one warning the first time it drops agents past `FPNavTuning.MaxAgents`.** The
+  cap, its default (64) and `DebugCollisionResolveTruncatedCount` are unchanged; with the grid, setting `MaxAgents` to
+  the most agents one `Update` carries is affordable.
+  Contributed by @Skaiol in [#22](https://github.com/xpTURN/Klotho/pull/22).
+
 ## [0.19.1] - 2026-12-10
 
 ### Fixed

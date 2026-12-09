@@ -275,6 +275,26 @@ namespace xpTURN.Klotho.Deterministic.Navigation.Tests
         }
 
         [Test]
+        public void Neighbors_SmallNeighborDist_OneRawPastTheGate_FromTheLastRawOfACell_MatchScan()
+        {
+            // Below 0.5 m (raw < 2^31) NeighborDist and NeighborDist + 1 raw can square to the same
+            // truncated value, so a pair one raw unit past NeighborDist still passes the gate. With
+            // the first agent on the last raw unit of its cell, the second lies two cells over unless
+            // the cell is wider than NeighborDist — which is what REACH_MARGIN is for.
+            long ndRaw = 1288490188L;   // ≈ 0.3 m
+            FP64 nd = Raw(ndRaw);
+            var pts = new[]
+            {
+                new FPVector2(FP64.Zero, FP64.Zero),            // the min corner
+                new FPVector2(Raw(2 * ndRaw - 1), FP64.Zero),
+                new FPVector2(Raw(3 * ndRaw), FP64.Zero),       // NeighborDist + 1 raw from the one before
+            };
+            Assert.LessOrEqual((pts[2] - pts[1]).sqrMagnitude.RawValue, (nd * nd).RawValue,
+                "the fixture's pair must pass the gate");
+            AssertGridMatchesScan(pts, nd, expectGrid: true);
+        }
+
+        [Test]
         public void Neighbors_NegativeCoordinates_MatchScan()
         {
             var pts = RandomPoints(21, 300, -80, -45, 50, 50);
