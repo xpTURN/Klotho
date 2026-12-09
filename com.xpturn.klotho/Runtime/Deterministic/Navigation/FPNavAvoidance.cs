@@ -78,12 +78,13 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         private readonly int[] _neighborIndices;
         private int _neighborCount;
 
-        // Agent broad phase for the neighbour scan (Begin/EndAgentNeighborQueries). Sized lazily to
-        // the largest entityCount seen; not part of any state.
+        // Agent broad phase for the neighbour scan (Begin/EndAgentNeighborQueries). Sized in the
+        // constructor for FPNavTuning.MaxAgents agents, so a system tuned to its largest agent count
+        // never allocates in the tick; a larger entityCount grows them once. Not part of any state.
         private readonly FPNavAgentGrid _agentGrid = new FPNavAgentGrid();
-        private FPVector2[] _agentPos = Array.Empty<FPVector2>();          // XZ snapshot, by agent index
-        private int[] _neighborCandidates = Array.Empty<int>();            // gate-passing indices, one query
-        private FP64[] _neighborCandidateDistSqr = Array.Empty<FP64>();    // by agent index, one query
+        private FPVector2[] _agentPos;                 // XZ snapshot, by agent index
+        private int[] _neighborCandidates;             // gate-passing indices, one query
+        private FP64[] _neighborCandidateDistSqr;      // by agent index, one query
         private bool _agentGridActive;
         private EntityRef[] _agentGridEntities;
         private int _agentGridCount;
@@ -165,6 +166,10 @@ namespace xpTURN.Klotho.Deterministic.Navigation
             _projLines = new FPOrcaLine[_tuning.MaxOrcaLines];
             _obstNeighborDistSqr = new FP64[_tuning.MaxObstLines];
             _obstNeighborIndices = new int[_tuning.MaxObstLines];
+            _agentPos = new FPVector2[_tuning.MaxAgents];
+            _neighborCandidates = new int[_tuning.MaxAgents];
+            _neighborCandidateDistSqr = new FP64[_tuning.MaxAgents];
+            _agentGrid.EnsureCapacity(_tuning.MaxAgents);
 
             NeighborDist = FP64.FromInt(5);
             TimeHorizon = FP64.FromInt(3);
@@ -230,7 +235,8 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         /// (see <c>FPNavAgentGrid</c>: past that, FP64 squared distances can wrap, and the full scan's
         /// result is kept as it is). <see cref="DebugLastNeighborPathWasGrid"/> tells which path ran.</para>
         ///
-        /// <para>Allocation-free once the largest agent count has been seen.</para>
+        /// <para>Allocation-free up to <see cref="FPNavTuning.MaxAgents"/> agents (buffers are sized in the
+        /// constructor); a larger <paramref name="entityCount"/> grows them once.</para>
         /// </remarks>
         public void BeginAgentNeighborQueries(ref Frame frame, EntityRef[] entities, int entityCount)
         {
@@ -250,7 +256,8 @@ namespace xpTURN.Klotho.Deterministic.Navigation
 
             if (_agentPos.Length < entityCount)
             {
-                int n = System.Math.Max(entityCount, _agentPos.Length * 2);
+                int doubled = _agentPos.Length * 2;
+                int n = entityCount > doubled ? entityCount : doubled;
                 _agentPos = new FPVector2[n];
                 _neighborCandidates = new int[n];
                 _neighborCandidateDistSqr = new FP64[n];
@@ -350,8 +357,7 @@ namespace xpTURN.Klotho.Deterministic.Navigation
             }
 
             // Indices are unique, so any correct sort gives the one ascending order.
-            if (candidateCount > 1)
-                Array.Sort(_neighborCandidates, 0, candidateCount);
+            FPNavAgentGrid.SortAscending(_neighborCandidates, candidateCount);
 
             _neighborCount = 0;
             for (int c = 0; c < candidateCount; c++)

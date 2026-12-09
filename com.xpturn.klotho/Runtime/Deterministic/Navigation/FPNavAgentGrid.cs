@@ -90,7 +90,8 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         {
             if (_cellOf.Length < agentCount)
             {
-                int n = System.Math.Max(agentCount, _cellOf.Length * 2);
+                int doubled = _cellOf.Length * 2;
+                int n = agentCount > doubled ? agentCount : doubled;
                 _cellOf = new int[n];
                 _sorted = new int[n];
             }
@@ -179,6 +180,66 @@ namespace xpTURN.Klotho.Deterministic.Navigation
             _count = count;
             _built = true;
             return true;
+        }
+
+        /// <summary>
+        /// Sorts <paramref name="values"/>[0..<paramref name="count"/>) ascending, in place, with no
+        /// allocation: insertion sort for short runs (the usual neighbour-candidate count), heap sort
+        /// past that so a pathological crowd stays O(k log k). Written out rather than
+        /// <c>Array.Sort</c> because whether the BCL sort allocates is a runtime detail that differs
+        /// between .NET, Mono and IL2CPP (see the same choice in <c>FPSpatialGrid</c>). With distinct
+        /// values the result is the one ascending order, whatever the algorithm.
+        /// </summary>
+        internal static void SortAscending(int[] values, int count)
+        {
+            if (count < 2)
+                return;
+
+            if (count <= INSERTION_SORT_MAX)
+            {
+                for (int i = 1; i < count; i++)
+                {
+                    int v = values[i];
+                    int j = i - 1;
+                    while (j >= 0 && values[j] > v)
+                    {
+                        values[j + 1] = values[j];
+                        j--;
+                    }
+                    values[j + 1] = v;
+                }
+                return;
+            }
+
+            for (int i = count / 2 - 1; i >= 0; i--)
+                SiftDown(values, i, count);
+            for (int end = count - 1; end > 0; end--)
+            {
+                int t = values[0];
+                values[0] = values[end];
+                values[end] = t;
+                SiftDown(values, 0, end);
+            }
+        }
+
+        private const int INSERTION_SORT_MAX = 32;
+
+        private static void SiftDown(int[] values, int root, int count)
+        {
+            while (true)
+            {
+                int child = 2 * root + 1;
+                if (child >= count)
+                    return;
+                if (child + 1 < count && values[child + 1] > values[child])
+                    child++;
+                if (values[root] >= values[child])
+                    return;
+                int t = values[root];
+                values[root] = values[child];
+                values[child] = t;
+                root = child;
+            }
         }
 
         /// <summary>

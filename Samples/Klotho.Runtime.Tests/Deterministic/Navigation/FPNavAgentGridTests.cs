@@ -404,6 +404,27 @@ namespace xpTURN.Klotho.Deterministic.Navigation.Tests
         }
 
         [Test]
+        public void SortAscending_MatchesReferenceSort_AcrossBothAlgorithms(
+            [Values(0, 1, 2, 3, 31, 32, 33, 64, 257, 1000)] int count)
+        {
+            // Distinct values in random order: the case the neighbour scan sorts. Sizes straddle the
+            // insertion/heap switch.
+            var rng = new System.Random(count + 7);
+            var values = new int[count + 5];
+            for (int i = 0; i < values.Length; i++) values[i] = i * 3 - 40;
+            for (int i = count - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                (values[i], values[j]) = (values[j], values[i]);
+            }
+            var expected = (int[])values.Clone();
+            System.Array.Sort(expected, 0, count);
+
+            FPNavAgentGrid.SortAscending(values, count);
+            CollectionAssert.AreEqual(expected, values, "sorted prefix, untouched tail");
+        }
+
+        [Test]
         public void Grid_RefusesAtTheExtentGuard_AndOverlongReach()
         {
             var grid = new FPNavAgentGrid();
