@@ -22,7 +22,8 @@ namespace xpTURN.Klotho.Core
         /// <see cref="IsContinuousInput"/> command). Continuous commands that also carry one-shot
         /// intent (edge presses, attack/skill triggers) override this to clear those fields so the
         /// prediction repeats only the held/continuous portion and does not re-fire one-shots every
-        /// predicted tick. Default is a no-op.
+        /// predicted tick. Default is a no-op. The peer-to-peer host fills a player its quorum-miss watchdog presumes
+        /// dropped with the same clones, so what this leaves is repeated in the verified record as well.
         /// </summary>
         public virtual void ClearOneShotForPrediction() { }
 

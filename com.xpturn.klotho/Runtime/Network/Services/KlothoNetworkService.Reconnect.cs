@@ -284,7 +284,7 @@ namespace xpTURN.Klotho.Network
             }
         }
 
-        // Shared by CheckQuorumMissPresumedDrop (activation-time direct fill) and
+        // Shared by OnRealCommandReceivedDuringPresumedDrop (release-time direct fill) and
         // HandleDisconnectedInputNeeded (reactive fill on CanAdvanceTick failure). Host-only.
         // Performs local fill + seal via ForceInsertEmptyCommandsRange, then broadcasts the
         // same empty cmds so other guests fill their InputBuffer too (P2P star — host is the
@@ -303,6 +303,38 @@ namespace xpTURN.Klotho.Network
                 _proxyTimingPending = true;
                 SendCommand(_emptyCommandCache);
             }
+        }
+
+        // Per-tick commands of the watchdog's activation fill, reused.
+        private readonly List<ICommand> _presumedDropFill = new List<ICommand>();
+
+        // The quorum-miss watchdog's activation fill: inserts the player's predicted commands
+        // (KlothoEngine.ForceInsertPredictedCommandsRange) and sends each as FillAndBroadcastDisconnectedRange sends its
+        // empty commands, the empty command at a tick where none was inserted. Host-only.
+        private void FillAndBroadcastPresumedDropRange(int playerId, int fromTick, int toTick)
+        {
+            if (!(_engine is KlothoEngine engine))
+            {
+                FillAndBroadcastDisconnectedRange(playerId, fromTick, toTick);
+                return;
+            }
+            if (toTick < fromTick || _commandFactory == null) return;
+
+            engine.ForceInsertPredictedCommandsRange(playerId, fromTick, toTick, _presumedDropFill);
+
+            for (int i = 0; i < _presumedDropFill.Count; i++)
+            {
+                var command = _presumedDropFill[i];
+                if (command == null)
+                {
+                    _commandFactory.PopulateEmpty(_emptyCommandCache, playerId, fromTick + i);
+                    command = _emptyCommandCache;
+                }
+                // Carries host timing, must not vote for playerId (as the range fill above).
+                _proxyTimingPending = true;
+                SendCommand(command);
+            }
+            _presumedDropFill.Clear();
         }
 
         #endregion
@@ -427,8 +459,9 @@ namespace xpTURN.Klotho.Network
 
                 // Directly fill the stall window. CanAdvanceTick may never fail if peer is
                 // sending late inputs at currentTick, so cannot rely on OnDisconnectedInputNeeded
-                // callback alone. Fill is host-local + broadcast to keep all peers in sync.
-                FillAndBroadcastDisconnectedRange(playerId, stallTick, currentTick);
+                // callback alone. Fill is host-local + broadcast to keep all peers in sync, with
+                // what every peer predicted there.
+                FillAndBroadcastPresumedDropRange(playerId, stallTick, currentTick);
             }
         }
 

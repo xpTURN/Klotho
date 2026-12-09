@@ -185,12 +185,17 @@ namespace xpTURN.Klotho.Network
         // How far the host's stand-ins for this player may run while this peer's catch-up end marker travels to the host:
         // the newest tick at which this peer holds another player's command, + marginTicks, or int.MinValue if it holds
         // none. A command carries its sender's current tick + InputDelay + RecommendedExtraDelay, and the host stands in
-        // at its own current tick, so with an extra delay that covers the round trip the stand-ins lie below it. GC-free.
+        // at its own current tick, so with an extra delay that covers the round trip the stand-ins lie below it. A command
+        // more than MaxRollbackTicks + InSessionReconnectLeadMarginTicks − marginTicks past the current tick tells nothing
+        // of the stand-ins: for each player the newest tick up to there counts, and the estimate stays within
+        // MaxRollbackTicks + InSessionReconnectLeadMarginTicks of the current tick. GC-free.
         private int EstimateStandInEnd(int marginTicks)
         {
             var engine = _engine as KlothoEngine;
             if (engine == null)
                 return int.MinValue;
+            int currentTick = engine.CurrentTick;
+            int bound = currentTick + _simConfig.MaxRollbackTicks + InSessionReconnectLeadMarginTicks - marginTicks;
             int newest = int.MinValue;
             for (int i = 0; i < _players.Count; i++)
             {
@@ -198,6 +203,14 @@ namespace xpTURN.Klotho.Network
                 if (playerId == LocalPlayerId)
                     continue;
                 int tick = engine.NewestBufferedTickOf(playerId);
+                if (tick > bound)
+                {
+                    tick = bound;
+                    while (tick >= currentTick && !engine.HasCommand(tick, playerId))
+                        tick--;
+                    if (tick < currentTick)
+                        tick = int.MinValue;
+                }
                 if (tick > newest)
                     newest = tick;
             }

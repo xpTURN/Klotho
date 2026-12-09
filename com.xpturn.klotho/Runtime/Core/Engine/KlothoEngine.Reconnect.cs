@@ -124,6 +124,48 @@ namespace xpTURN.Klotho.Core
         // the network service's _emptyCommandCache (which is single-use per call).
         private ICommand _engineEmptyCommandCache;
 
+        // Range fill for a player the quorum-miss watchdog presumes dropped. The watchdog tells no other peer, so each
+        // ran these ticks on its prediction of the player; at each tick in [fromTick, toTickInclusive] this inserts that
+        // prediction, and the fill reaches no peer as a mispredicted input, past its rollback window or not. Every
+        // prediction is taken before any is inserted (an inserted one would be read as the player's newest command and
+        // repeat it past the end of the prediction), on the prediction path, past the disconnected check. A tick already
+        // held is skipped, and one predicted empty gets the empty command; every inserted tick is sealed, and the chain
+        // advances once, as in ForceInsertEmptyCommandsRange. inserted receives per tick the predicted command inserted
+        // there, or null; the buffer owns those commands.
+        internal void ForceInsertPredictedCommandsRange(int playerId, int fromTick, int toTickInclusive, List<ICommand> inserted)
+        {
+            inserted.Clear();
+            if (toTickInclusive < fromTick || _commandFactory == null) return;
+
+            for (int t = fromTick; t <= toTickInclusive; t++)
+            {
+                ICommand predicted = null;
+                if (!_inputBuffer.HasCommandForTick(t, playerId))
+                {
+                    GetPreviousCommands(playerId, PREDICTION_HISTORY_COUNT, t);
+                    predicted = _inputPredictor.PredictInput(playerId, t, _previousCommandsCache);
+                    if (predicted is EmptyCommand)
+                    {
+                        CommandPool.Return(predicted);
+                        predicted = null;
+                    }
+                }
+                inserted.Add(predicted);
+            }
+
+            for (int i = 0; i < inserted.Count; i++)
+            {
+                var command = inserted[i];
+                if (command == null)
+                    continue;
+                _inputBuffer.Unseal(command.Tick, playerId);
+                _inputBuffer.AddCommand(command);
+                _inputBuffer.SealEmpty(command.Tick, playerId);
+            }
+
+            ForceInsertEmptyCommandsRange(playerId, fromTick, toTickInclusive);
+        }
+
         public bool HasCommand(int tick, int playerId)
         {
             return _inputBuffer.HasCommandForTick(tick, playerId);

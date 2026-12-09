@@ -1,5 +1,59 @@
 # Changelog
 
+## [0.19.1] - 2026-12-10
+
+### Fixed
+
+- **A peer-to-peer player that leaves for good while behind no longer takes the other peers past their rollback
+  window.** Since 0.19.0 the quorum-miss watchdog presumes a player dropped only once none of its commands has reached
+  the host for its silence gate (45 ticks with the default settings). For a player whose commands trailed the host's
+  tick by about 4 ticks or more as it left — as after its loop stalls — the ticks it stalls at then lay past the other
+  peers' rollback window. The host filled them with empty commands, while every other peer, which the watchdog does
+  not tell, had run them on its prediction of the player: they rolled back only part of the way and desynced, and
+  each came back through a resync or two; the host clamped its own rollback there too. The host now fills those ticks
+  with that prediction — the player's newest continuous command with its one-shot part cleared
+  (`CommandBase.ClearOneShotForPrediction`), up to `MaxRollbackTicks` + 1 ticks past it, and empty commands beyond —
+  so no peer rolls back for the fill, inside its window or past it, a peer that resynced between the leave and the
+  watchdog included. The verified record now holds the player's last continuous input over those ticks, as every peer
+  ran it, where it held empty commands — up to 51 ticks with the default settings — and so does a replay; a
+  continuous command that carries one-shot intent without clearing it in `ClearOneShotForPrediction` repeats that
+  intent there as well. This is the gap 0.19.0 left open under "Not yet covered".
+  - Not yet covered: a peer that resyncs right after the player leaves, with its full state more than
+    `MaxRollbackTicks` ticks before the watchdog presumes the drop, holds none of the player's commands from before
+    that state and predicts the player empty there; it still rolls back only part of the way, desyncs and comes back
+    through a resync.
+- **A peer-to-peer guest that rejoins no longer waits on another player's command far ahead.** As a late joiner or an
+  app restarted to reconnect ends its catch-up, it prefills its own slots up to the newest tick at which it holds
+  another player's command, plus a margin, so that its first command lands past the host's stand-ins for it. Nothing
+  bounded that estimate: one command of another player's far ahead of the current tick — the host relays commands
+  well past its rollback window ahead — moved the prefill out to that tick, and the guest's own inputs ran that many
+  ticks late. A guest that reconnects within the session skipped its prefill for such a command instead; its first
+  command then met the host's stand-ins and rolled the other peers back below the tick they had verified, at times
+  into a desync. On all three paths the estimate now counts, for each other player, the newest tick it holds a command
+  at up to `MaxRollbackTicks` + 10 ticks past the current tick, less the margin. A command within that bound still
+  moves the prefill as before, and a reconnect within the session whose estimate lay past it now prefills up to the
+  bound where it skipped.
+
+### Tests
+
+- **A player that leaves for good behind the host.** Two hundred twenty-nine new dotnet tests; on 0.19.0 one hundred
+  seventy-two fail. Across 96 runs of peer count, link latency, extra delay, the length of the player's stall and the
+  other guests' link latency, a guest that leaves for good after its loop stalls leaves no live peer with a desync, a
+  clamped rollback or a full state request, and the live peers end in the same state; so does another guest's resync
+  20 frames after the leave. At each tick the host fills, every live peer verifies the player's last command up to
+  `MaxRollbackTicks` + 1 ticks past it — with a one-shot part cleared — and the empty command beyond. Controls keep
+  their results: commands that are not continuous are filled empty, and a guest that stalls for 40 frames and resumes
+  ends in the same state on every peer. The predicted fill allocates nothing once the command pool holds its
+  commands.
+- **A rejoining guest and another player's command far ahead.** Fifty-two new dotnet tests; on 0.19.0 thirty fail. A
+  late joiner and an app restarted to reconnect that hold another player's command past the bound at the end of their
+  catch-up take their own inputs as soon as with no such command, and no peer rolls back below a verified tick or
+  desyncs. A guest held up in a reconnect within the session, with such a command sent as the host serves it, leaves
+  no peer rolled back below a verified tick, desynced or with a different end state. The estimate takes another
+  player's command with the bound on it and not with the bound one tick below it, and allocates nothing while it
+  looks below one. Controls keep their results: a command within the bound still puts the first own command past it,
+  and late joins and reconnects with no such command roll no peer back.
+
 ## [0.19.0] - 2026-12-09
 
 ### Fixed
