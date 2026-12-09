@@ -26,8 +26,11 @@ namespace xpTURN.Klotho.Deterministic.Navigation
     {
         /// <summary>
         /// Upper bound for the position-correction pass. Agents past this are still moved, but not
-        /// collision-resolved. <b>The pass is O(iterations · n²)</b>, so raising this is a cost
-        /// cliff rather than a free knob — at the default it is 4 · 64².
+        /// collision-resolved. The pass finds overlapping pairs through a uniform grid, so its cost
+        /// grows with the agents and their local density (about iterations · n · neighbours) rather
+        /// than with n²; set this to the most agents one <c>Update</c> call will carry. The pass's
+        /// buffers are sized from it once, at construction. (The pass falls back to all
+        /// pairs — iterations · n² — only for agents spread 2^15 m or more apart on an axis.)
         /// </summary>
         public int MaxAgents { get; }
 
