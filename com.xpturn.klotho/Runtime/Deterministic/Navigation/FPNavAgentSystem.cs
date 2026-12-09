@@ -104,6 +104,7 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         public int DebugBfsFrontierOverflowCount => _bfsFrontierOverflowCount;
 
         private int _collisionResolveTruncatedCount;
+        private bool _collisionResolveTruncatedWarned;
 
         /// <summary>
         /// Diagnostic: agents dropped from the position-correction pass because the array was
@@ -1632,10 +1633,11 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         /// are all game-side decisions. Three consequences worth knowing before splitting it up:
         /// <list type="bullet">
         /// <item><description>
-        /// <b>Past <see cref="MAX_AGENTS"/> the position-correction pass silently drops the tail.</b>
-        /// Every agent is still steered and moved; only the pass that pushes residual overlaps apart
-        /// takes the first <see cref="MAX_AGENTS"/>. Nothing throws and nothing logs —
-        /// <see cref="DebugCollisionResolveTruncatedCount"/> is the only signal.
+        /// <b>Past <see cref="FPNavTuning.MaxAgents"/> (default <see cref="MAX_AGENTS"/>) the
+        /// position-correction pass drops the tail.</b> Every agent is still steered and moved; only
+        /// the pass that pushes residual overlaps apart takes the first <c>MaxAgents</c>. Nothing
+        /// throws; the first time it happens the system logs one warning (when it has a logger), and
+        /// <see cref="DebugCollisionResolveTruncatedCount"/> counts every skipped agent-tick.
         /// </description></item>
         /// <item><description>
         /// <b>That pass is effective only for position-authoritative consumers.</b> It writes
@@ -2476,7 +2478,10 @@ namespace xpTURN.Klotho.Deterministic.Navigation
             int maxAgents = _tuning.MaxAgents;
             int n = entityCount < maxAgents ? entityCount : maxAgents;
             if (entityCount > maxAgents)
+            {
                 _collisionResolveTruncatedCount += entityCount - maxAgents;
+                WarnCollisionResolveTruncatedOnce(entityCount, maxAgents);
+            }
 
             for (int iter = 0; iter < _tuning.CollisionResolveIterations; iter++)
             {
@@ -2531,6 +2536,27 @@ namespace xpTURN.Klotho.Deterministic.Navigation
                     na.Position = resultPos;
                 }
             }
+        }
+
+        /// <summary>
+        /// Says once per system that the position-correction pass is dropping agents past
+        /// <see cref="FPNavTuning.MaxAgents"/>. The cap and the counter are unchanged — raising the
+        /// default would move every existing state hash — this only stops the truncation from being
+        /// silent. Diagnostic only: the latch is instance state, never frame state.
+        /// </summary>
+        private void WarnCollisionResolveTruncatedOnce(int entityCount, int maxAgents)
+        {
+            if (_collisionResolveTruncatedWarned || _logger == null)
+                return;
+
+            _collisionResolveTruncatedWarned = true;
+            _logger.KWarning(
+                $"[FPNavAgentSystem] position correction covers the first {maxAgents} agents only " +
+                $"(FPNavTuning.MaxAgents) and this Update has {entityCount}: the other " +
+                $"{entityCount - maxAgents} are steered and moved but never pushed out of overlaps. " +
+                $"Build the navigation tuning with MaxAgents at least the largest agent count you pass " +
+                $"(the pass uses a spatial grid, so a large value is affordable). " +
+                $"DebugCollisionResolveTruncatedCount counts the skipped agent-ticks; said once per system.");
         }
 
         /// <summary>

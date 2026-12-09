@@ -1,4 +1,5 @@
 using NUnit.Framework;
+using xpTURN.Klotho.Logging;
 
 using xpTURN.Klotho.ECS;
 using xpTURN.Klotho.Deterministic.Math;
@@ -59,6 +60,32 @@ namespace xpTURN.Klotho.Deterministic.Navigation.Tests
             Assert.AreEqual(1, system.DebugCollisionResolveTruncatedCount,
                 "the 65th agent is steered and moved but never position-corrected, and that used " +
                 "to happen with no error and no log");
+        }
+
+        [Test]
+        public void PositionCorrection_OverTheCap_WarnsOncePerSystem_UnderTheCapNever()
+        {
+            var log = new xpTURN.Klotho.Helper.Tests.LogCapture();
+            var mesh = NavAgentTestHelper.CreateOpenFieldNavMesh(8);
+
+            var under = NavAgentTestHelper.CreateSystem(mesh, log);
+            under.SetAvoidance(new FPNavAvoidance());
+            var (_, frameU, entitiesU) = MovingAgents(FPNavAgentSystem.MAX_AGENTS);
+            under.Update(ref frameU, entitiesU, entitiesU.Length, 1, NavAgentTestHelper.DT);
+            Assert.IsFalse(log.Contains(KLogLevel.Warning, "MaxAgents"), "at the cap nothing is dropped");
+
+            var over = NavAgentTestHelper.CreateSystem(mesh, log);
+            over.SetAvoidance(new FPNavAvoidance());
+            var (_, frameO, entitiesO) = MovingAgents(FPNavAgentSystem.MAX_AGENTS + 3);
+            for (int t = 1; t <= 3; t++)
+                over.Update(ref frameO, entitiesO, entitiesO.Length, t, NavAgentTestHelper.DT);
+
+            int warnings = 0;
+            foreach (var (level, message) in log.Entries)
+                if (level == KLogLevel.Warning && message.Contains("MaxAgents"))
+                    warnings++;
+            Assert.AreEqual(1, warnings, "said once, not per tick");
+            Assert.AreEqual(9, over.DebugCollisionResolveTruncatedCount, "the counter still counts every tick");
         }
 
         [Test]
