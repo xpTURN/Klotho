@@ -78,6 +78,19 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         private readonly int[] _neighborIndices;
         private int _neighborCount;
 
+        // Agent broad phase for the neighbour scan (Begin/EndAgentNeighborQueries). Sized in the
+        // constructor for FPNavTuning.MaxAgents agents, so a system tuned to its largest agent count
+        // never allocates in the tick; a larger entityCount grows them once. Not part of any state.
+        private readonly FPNavAgentGrid _agentGrid = new FPNavAgentGrid();
+        private FPVector2[] _agentPos;                 // XZ snapshot, by agent index
+        private int[] _neighborCandidates;             // gate-passing indices, one query
+        private FP64[] _neighborCandidateDistSqr;      // by agent index, one query
+        private bool _agentGridActive;
+        private EntityRef[] _agentGridEntities;
+        private int _agentGridCount;
+        private FP64 _agentGridNeighborDist;
+        private bool _lastNeighborPathWasGrid;
+
         // Projected constraint buffer for LinearProgram3 (RVO2 projLines) — zero-GC
         private readonly FPOrcaLine[] _projLines;
         private int _infeasibleCount;
@@ -130,6 +143,19 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         public int DebugSelectedObstacleCount => _obstNeighborCount;
         public bool DebugLastObstaclePathWasGraph => _lastObstaclePathWasGraph;
 
+        /// <summary>Whether the last ComputeNewVelocity took its agent neighbours from the grid
+        /// (<see cref="BeginAgentNeighborQueries"/>) rather than the all-agents scan. Diagnostic.</summary>
+        public bool DebugLastNeighborPathWasGrid => _lastNeighborPathWasGrid;
+
+        // Neighbours chosen by the last ComputeNewVelocity, nearest first (tests compare paths).
+        internal int[] DebugNeighborIndices => _neighborIndices;
+        internal FP64[] DebugNeighborDistSqr => _neighborDistSqr;
+        internal int DebugNeighborCount => _neighborCount;
+
+        // Test hook: when set, BeginAgentNeighborQueries indexes nothing and every scan is the
+        // all-agents one — the reference a grid-vs-scan equivalence test runs side by side.
+        internal bool DebugDisableAgentGrid;
+
         public FPNavAvoidance(FPNavTuning? tuning = null)
         {
             _tuning = tuning ?? FPNavTuning.Default;
@@ -140,6 +166,10 @@ namespace xpTURN.Klotho.Deterministic.Navigation
             _projLines = new FPOrcaLine[_tuning.MaxOrcaLines];
             _obstNeighborDistSqr = new FP64[_tuning.MaxObstLines];
             _obstNeighborIndices = new int[_tuning.MaxObstLines];
+            _agentPos = new FPVector2[_tuning.MaxAgents];
+            _neighborCandidates = new int[_tuning.MaxAgents];
+            _neighborCandidateDistSqr = new FP64[_tuning.MaxAgents];
+            _agentGrid.EnsureCapacity(_tuning.MaxAgents);
 
             NeighborDist = FP64.FromInt(5);
             TimeHorizon = FP64.FromInt(3);
@@ -182,6 +212,158 @@ namespace xpTURN.Klotho.Deterministic.Navigation
                 }
                 _neighborDistSqr[pos] = distSqr;
                 _neighborIndices[pos] = index;
+            }
+        }
+
+        /// <summary>
+        /// Indexes the agents' positions so the neighbour scan of every following
+        /// <see cref="ComputeNewVelocity(int, ref Frame, EntityRef[], int, FP64, int[], int, bool)"/>
+        /// on the same <paramref name="entities"/> / <paramref name="entityCount"/> visits only nearby
+        /// agents instead of all of them. The selected neighbours — set, order, distances — are
+        /// identical to the all-agents scan; only the cost changes.
+        /// </summary>
+        /// <remarks>
+        /// <para><b>The positions are snapshotted here.</b> Until <see cref="EndAgentNeighborQueries"/>
+        /// no agent in the array may move. <see cref="FPNavAgentSystem.Update"/> brackets its
+        /// avoidance pass this way: that pass writes only <c>DesiredVelocity</c>, positions change in
+        /// the movement pass after it. A call for an agent whose position no longer matches the
+        /// snapshot falls back to the full scan, but a moved NEIGHBOUR cannot be detected — keep the
+        /// bracket tight.</para>
+        ///
+        /// <para>Calls with a different array or count, or after <see cref="NeighborDist"/> changed,
+        /// use the full scan. So does the whole bracket when the agents span 2^15 m or more on an axis
+        /// (see <c>FPNavAgentGrid</c>: past that, FP64 squared distances can wrap, and the full scan's
+        /// result is kept as it is). <see cref="DebugLastNeighborPathWasGrid"/> tells which path ran.</para>
+        ///
+        /// <para>Allocation-free up to <see cref="FPNavTuning.MaxAgents"/> agents (buffers are sized in the
+        /// constructor); a larger <paramref name="entityCount"/> grows them once.</para>
+        /// </remarks>
+        public void BeginAgentNeighborQueries(ref Frame frame, EntityRef[] entities, int entityCount)
+        {
+            _agentGridActive = false;
+            _agentGridEntities = null;
+            _agentGridCount = 0;
+            if (entities == null || entityCount <= 0 || DebugDisableAgentGrid)
+                return;
+
+            // Reach of the exact gate below: distSqr = T(dx²) + T(dy²) <= T(nd²) (T = truncated
+            // FP64 product, no wrap inside the grid's extent guard) gives |dx|, |dy| < |nd| + 2^-16.
+            // REACH_MARGIN is wider than that. A saturated nd² accepts everything: no grid.
+            FP64 nd = NeighborDist;
+            if (nd.RawValue == long.MinValue || nd * nd == FP64.MaxValue)
+                return;
+            FP64 reach = FP64.Abs(nd) + FPNavAgentGrid.REACH_MARGIN;
+
+            if (_agentPos.Length < entityCount)
+            {
+                int doubled = _agentPos.Length * 2;
+                int n = entityCount > doubled ? entityCount : doubled;
+                _agentPos = new FPVector2[n];
+                _neighborCandidates = new int[n];
+                _neighborCandidateDistSqr = new FP64[n];
+            }
+            for (int i = 0; i < entityCount; i++)
+                _agentPos[i] = frame.GetReadOnly<NavAgentComponent>(entities[i]).Position.ToXZ();
+
+            if (!_agentGrid.Build(_agentPos, entityCount, reach))
+                return;
+
+            _agentGridActive = true;
+            _agentGridEntities = entities;
+            _agentGridCount = entityCount;
+            _agentGridNeighborDist = nd;
+        }
+
+        /// <summary>Ends the bracket opened by <see cref="BeginAgentNeighborQueries"/>.</summary>
+        public void EndAgentNeighborQueries()
+        {
+            _agentGridActive = false;
+            _agentGridEntities = null;
+            _agentGridCount = 0;
+            _agentGrid.Invalidate();
+        }
+
+        private bool AgentGridServes(int agentIdx, EntityRef[] entities, int entityCount, FPVector2 agentPosXZ)
+            => _agentGridActive
+               && ReferenceEquals(entities, _agentGridEntities)
+               && entityCount == _agentGridCount
+               && NeighborDist == _agentGridNeighborDist
+               && (uint)agentIdx < (uint)entityCount
+               && _agentPos[agentIdx] == agentPosXZ;
+
+        /// <summary>
+        /// The reference neighbour scan: every agent, ascending index, exact gate, InsertNeighbor.
+        /// </summary>
+        private void SelectNeighborsBruteForce(int agentIdx, ref Frame frame, EntityRef[] entities,
+            int entityCount, FPVector2 agentPosXZ, FP64 neighborDistSqrMax)
+        {
+            _neighborCount = 0;
+            for (int i = 0; i < entityCount; i++)
+            {
+                if (i == agentIdx)
+                    continue;
+
+                ref var other = ref frame.Get<NavAgentComponent>(entities[i]);
+                FP64 distSqr = (other.Position.ToXZ() - agentPosXZ).sqrMagnitude;
+
+                if (distSqr > neighborDistSqrMax)
+                    continue;
+
+                InsertNeighbor(i, distSqr);
+            }
+        }
+
+        /// <summary>
+        /// Same selection as <see cref="SelectNeighborsBruteForce"/>, candidates from the grid.
+        /// </summary>
+        /// <remarks>
+        /// <para>Why it is identical. InsertNeighbor keeps the first <c>MaxNeighbors</c> of a STABLE
+        /// sort by distSqr of everything it is fed (strict <c>&lt;</c> both when shifting and when
+        /// replacing the farthest of a full buffer: an equal distance never displaces an earlier
+        /// arrival). So its output depends on the set of candidates that pass the gate and on their
+        /// arrival order among equal distances — and on nothing else.</para>
+        /// <para>The set: the grid block is a superset of every agent within reach, and each one is
+        /// put through the same gate on the same values (positions snapshotted in Begin, this agent's
+        /// checked against the frame), so exactly the same agents pass. The order: the passing
+        /// indices are sorted ascending before they are fed, which is the order the full scan feeds
+        /// them in.</para>
+        /// </remarks>
+        private void SelectNeighborsFromGrid(int agentIdx, FPVector2 agentPosXZ, FP64 neighborDistSqrMax)
+        {
+            int[] sorted = _agentGrid.Sorted;
+            int[] cellStart = _agentGrid.CellStart;
+            int width = _agentGrid.Width;
+            _agentGrid.GetBlock(agentIdx, out int x0, out int x1, out int y0, out int y1);
+
+            int candidateCount = 0;
+            for (int y = y0; y <= y1; y++)
+            {
+                int row = y * width;
+                int end = cellStart[row + x1 + 1];
+                for (int k = cellStart[row + x0]; k < end; k++)
+                {
+                    int i = sorted[k];
+                    if (i == agentIdx)
+                        continue;
+
+                    FP64 distSqr = (_agentPos[i] - agentPosXZ).sqrMagnitude;
+                    if (distSqr > neighborDistSqrMax)
+                        continue;
+
+                    _neighborCandidates[candidateCount] = i;
+                    _neighborCandidateDistSqr[i] = distSqr;
+                    candidateCount++;
+                }
+            }
+
+            // Indices are unique, so any correct sort gives the one ascending order.
+            FPNavAgentGrid.SortAscending(_neighborCandidates, candidateCount);
+
+            _neighborCount = 0;
+            for (int c = 0; c < candidateCount; c++)
+            {
+                int i = _neighborCandidates[c];
+                InsertNeighbor(i, _neighborCandidateDistSqr[i]);
             }
         }
 
@@ -763,19 +945,15 @@ namespace xpTURN.Klotho.Deterministic.Navigation
             }
 
             // Select up to MAX_NEIGHBORS closest neighbors
-            _neighborCount = 0;
-            for (int i = 0; i < entityCount; i++)
+            if (AgentGridServes(agentIdx, entities, entityCount, agentPosXZ))
             {
-                if (i == agentIdx)
-                    continue;
-
-                ref var other = ref frame.Get<NavAgentComponent>(entities[i]);
-                FP64 distSqr = (other.Position.ToXZ() - agentPosXZ).sqrMagnitude;
-
-                if (distSqr > neighborDistSqrMax)
-                    continue;
-
-                InsertNeighbor(i, distSqr);
+                _lastNeighborPathWasGrid = true;
+                SelectNeighborsFromGrid(agentIdx, agentPosXZ, neighborDistSqrMax);
+            }
+            else
+            {
+                _lastNeighborPathWasGrid = false;
+                SelectNeighborsBruteForce(agentIdx, ref frame, entities, entityCount, agentPosXZ, neighborDistSqrMax);
             }
 
             // Build ORCA lines from selected neighbors

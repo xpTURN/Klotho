@@ -629,8 +629,11 @@ destinations — not a bigger budget for the same one.
 
 ### Splitting the array into clusters
 
-Calling `Update` once per spatial cluster turns the ORCA neighbour scan from O(N²) into O(Σnᵢ²).
-Measured at 800 agents, steady state:
+Before the ORCA neighbour scan and the correction pass took their candidates from an agent grid,
+both tested every pair, and calling `Update` once per spatial cluster was the way to cut that from
+O(N²) to O(Σnᵢ²). The table below was measured then, at 800 agents, steady state. With the grid the
+per-agent cost barely depends on the split, so splitting no longer buys speed; what it still changes
+is the correction cap (last column) and the avoidance cut at cluster boundaries.
 
 | Cluster size | Calls | Median ms | Agents actually position-corrected |
 |---:|---:|---:|---:|
@@ -641,12 +644,10 @@ Measured at 800 agents, steady state:
 | 256 | 4 | 11.57 | 256 |
 | 800 (single call) | 1 | 16.28 | **64** |
 
-Smaller clusters win on both axes at once: the tick gets cheaper *and* more agents come out of the
-correction pass separated, because the agent cap is a per-call cap — 13 calls of 62 correct all 800,
-while one call of 800 corrects 64 and drops the other 736 silently. (That cap is also settable per
-system now — see [Tuning the caps](#tuning-the-caps-fpnavtuning) — but raising it trades against the
-pass being O(iterations · n²), which is the cost the split avoids in the first place.) At 3200 agents the same split is
-5.1× cheaper (152.0 → 30.0 ms).
+The agent cap is a per-call cap — 13 calls of 62 correct all 800, while one call of 800 corrects 64
+and drops the other 736 (the system logs a warning the first time). The direct fix is to raise it:
+`MaxAgents` is settable per system — see [Tuning the caps](#tuning-the-caps-fpnavtuning) — and with
+the grid the pass no longer costs n², so a cap at the per-call agent count is affordable.
 
 **It is not lossless, and the cost is not in the table.** In `ComputeNewVelocity` the update set *is*
 the neighbour-candidate set, so agents stop seeing each other across a cluster boundary and avoidance
@@ -1180,7 +1181,7 @@ each one per instance (blank = not settable).
 
 | Constant | Location | Value | `FPNavTuning` | Description |
 | ---- | ---- | -- | ---- | ---- |
-| `MAX_AGENTS` | `FPNavAgentSystem` | 64 | `MaxAgents` | Max agents the position-correction pass separates per `Update` call. The pass is O(iterations · n²) |
+| `MAX_AGENTS` | `FPNavAgentSystem` | 64 | `MaxAgents` | Max agents the position-correction pass separates per `Update` call; agents past it are skipped (one warning, then `DebugCollisionResolveTruncatedCount`). The pass finds pairs through an agent grid, so its cost follows agent count and local density, not n² |
 | *(unnamed)* | `FPNavAgentSystem` | 4 | `CollisionResolveIterations` | Relaxation passes the position-correction loop makes per tick |
 | `MAX_CORRIDOR` | `NavAgentComponent`, `FPNavMeshPathfinder` | 128 | `CorridorCap` | Max length of A* / agent corridor. The constants are also the **compile-time storage ceiling** the cap is validated against — `NavAgentComponent`'s is the `fixed` buffer, so only it decides the reservation |
 | `MAX_PORTALS` | `FPNavMeshFunnel` | 128 | `MaxPortals` | Max funnel portals (a corridor of length `L` wants `L + 1`) |

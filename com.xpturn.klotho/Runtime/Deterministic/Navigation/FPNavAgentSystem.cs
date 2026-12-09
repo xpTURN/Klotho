@@ -104,6 +104,7 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         public int DebugBfsFrontierOverflowCount => _bfsFrontierOverflowCount;
 
         private int _collisionResolveTruncatedCount;
+        private bool _collisionResolveTruncatedWarned;
 
         /// <summary>
         /// Diagnostic: agents dropped from the position-correction pass because the array was
@@ -118,6 +119,24 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         /// </para>
         /// </summary>
         public int DebugCollisionResolveTruncatedCount => _collisionResolveTruncatedCount;
+
+        private int _collisionGridPassCount;
+        private int _collisionAllPairsPassCount;
+
+        /// <summary>
+        /// Diagnostic: position-correction iterations whose pairs came from the agent grid, and those
+        /// that tested all pairs (grid refused: agents spread 2^15 m or more on an axis, or a radius
+        /// past 2^13 m). Lifetime counters, same convention as the others here. Both paths produce
+        /// bit-identical positions; these only say which one ran.
+        /// </summary>
+        public int DebugCollisionGridPassCount => _collisionGridPassCount;
+
+        /// <inheritdoc cref="DebugCollisionGridPassCount"/>
+        public int DebugCollisionAllPairsPassCount => _collisionAllPairsPassCount;
+
+        // Test hook: when set, the position-correction pass always tests all pairs (the reference a
+        // grid-vs-all-pairs equivalence test runs side by side).
+        internal bool DebugDisableCollisionGrid;
 
         /// <summary>
         /// Upper bound for the position-correction pass buffers. entityCount beyond this is still
@@ -135,6 +154,12 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         private static readonly FP64 POS_EPSILON = FP64.FromRaw(100);
         private readonly FPVector2[] _disp;
         private readonly int[] _dispWeight;
+
+        // Broad phase of the same pass: a grid over the first MaxAgents agents, rebuilt every
+        // iteration, with the positions/radii it was built from. Sized once from the tuning.
+        private readonly FPNavAgentGrid _collisionGrid;
+        private readonly FPVector2[] _collisionPos;
+        private readonly FP64[] _collisionRadius;
 
         private readonly FPNavTuning _tuning;
 
@@ -454,6 +479,10 @@ namespace xpTURN.Klotho.Deterministic.Navigation
             _visitedBuffer = new int[_tuning.MoveMaxQueue];
             _disp = new FPVector2[_tuning.MaxAgents];
             _dispWeight = new int[_tuning.MaxAgents];
+            _collisionGrid = new FPNavAgentGrid();
+            _collisionGrid.EnsureCapacity(_tuning.MaxAgents);
+            _collisionPos = new FPVector2[_tuning.MaxAgents];
+            _collisionRadius = new FP64[_tuning.MaxAgents];
             _bfsFrontier = new int[_tuning.BfsFrontierCap];
             _candidateSegs = new int[_tuning.BfsFrontierCap * 3];
             _corridorBuffer = new int[_tuning.CorridorCap];
@@ -1604,10 +1633,11 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         /// are all game-side decisions. Three consequences worth knowing before splitting it up:
         /// <list type="bullet">
         /// <item><description>
-        /// <b>Past <see cref="MAX_AGENTS"/> the position-correction pass silently drops the tail.</b>
-        /// Every agent is still steered and moved; only the pass that pushes residual overlaps apart
-        /// takes the first <see cref="MAX_AGENTS"/>. Nothing throws and nothing logs —
-        /// <see cref="DebugCollisionResolveTruncatedCount"/> is the only signal.
+        /// <b>Past <see cref="FPNavTuning.MaxAgents"/> (default <see cref="MAX_AGENTS"/>) the
+        /// position-correction pass drops the tail.</b> Every agent is still steered and moved; only
+        /// the pass that pushes residual overlaps apart takes the first <c>MaxAgents</c>. Nothing
+        /// throws; the first time it happens the system logs one warning (when it has a logger), and
+        /// <see cref="DebugCollisionResolveTruncatedCount"/> counts every skipped agent-tick.
         /// </description></item>
         /// <item><description>
         /// <b>That pass is effective only for position-authoritative consumers.</b> It writes
@@ -1640,26 +1670,36 @@ namespace xpTURN.Klotho.Deterministic.Navigation
                     && _avoidance.DebugObstacleCount > 0;
                 FP64 timeHorizonObst = _avoidance.TimeHorizonObst; // read the same field the adopt gate uses (F2)
 
-                for (int i = 0; i < entityCount; i++)
+                // Agent broad phase for the neighbour scans below. Valid because this pass moves
+                // nobody: it writes DesiredVelocity only, positions change in the movement pass.
+                _avoidance.BeginAgentNeighborQueries(ref frame, entities, entityCount);
+                try
                 {
-                    ref var nav = ref frame.Get<NavAgentComponent>(entities[i]);
-                    if (nav.Status != (byte)FPNavAgentStatus.Moving)
-                        continue;
+                    for (int i = 0; i < entityCount; i++)
+                    {
+                        ref var nav = ref frame.Get<NavAgentComponent>(entities[i]);
+                        if (nav.Status != (byte)FPNavAgentStatus.Moving)
+                            continue;
 
-                    int seedTri = nav.CurrentTriangleIndex;
-                    if (graphAvailable && seedTri >= 0)
-                    {
-                        FP64 obstRange = timeHorizonObst * nav.Speed + nav.Radius;
-                        int candCount = CollectGraphLocalObstacles(seedTri, nav.Position.ToXZ(), obstRange);
-                        nav.DesiredVelocity = _avoidance.ComputeNewVelocity(
-                            i, ref frame, entities, entityCount, dt, _candidateSegs, candCount, true);
+                        int seedTri = nav.CurrentTriangleIndex;
+                        if (graphAvailable && seedTri >= 0)
+                        {
+                            FP64 obstRange = timeHorizonObst * nav.Speed + nav.Radius;
+                            int candCount = CollectGraphLocalObstacles(seedTri, nav.Position.ToXZ(), obstRange);
+                            nav.DesiredVelocity = _avoidance.ComputeNewVelocity(
+                                i, ref frame, entities, entityCount, dt, _candidateSegs, candCount, true);
+                        }
+                        else
+                        {
+                            // Fallback: no navmesh CSR / unlocalized agent (seed -1) -> brute-force scan.
+                            nav.DesiredVelocity = _avoidance.ComputeNewVelocity(
+                                i, ref frame, entities, entityCount, dt);
+                        }
                     }
-                    else
-                    {
-                        // Fallback: no navmesh CSR / unlocalized agent (seed -1) -> brute-force scan.
-                        nav.DesiredVelocity = _avoidance.ComputeNewVelocity(
-                            i, ref frame, entities, entityCount, dt);
-                    }
+                }
+                finally
+                {
+                    _avoidance.EndAgentNeighborQueries();
                 }
             }
 
@@ -2421,6 +2461,8 @@ namespace xpTURN.Klotho.Deterministic.Navigation
         /// overlapping agent pairs apart in position space, compute-then-apply per iteration for
         /// order-independence. Pushes all states (incl. Arrived) but never writes Velocity, and
         /// does not re-trigger Arrived agents to Moving. Mesh-clamped per agent.
+        /// Candidate pairs come from an agent grid rebuilt each iteration
+        /// (<see cref="AccumulateCollisionsFromGrid"/>), bit-identical to testing all pairs.
         /// </summary>
         /// <remarks>
         /// Consumer model: this pass writes only <c>NavAgentComponent.Position</c>. It is effective
@@ -2436,7 +2478,10 @@ namespace xpTURN.Klotho.Deterministic.Navigation
             int maxAgents = _tuning.MaxAgents;
             int n = entityCount < maxAgents ? entityCount : maxAgents;
             if (entityCount > maxAgents)
+            {
                 _collisionResolveTruncatedCount += entityCount - maxAgents;
+                WarnCollisionResolveTruncatedOnce(entityCount, maxAgents);
+            }
 
             for (int iter = 0; iter < _tuning.CollisionResolveIterations; iter++)
             {
@@ -2447,44 +2492,15 @@ namespace xpTURN.Klotho.Deterministic.Navigation
                     _dispWeight[a] = 0;
                 }
 
-                for (int a = 0; a < n; a++)
+                // The grid is rebuilt every iteration: sub-pass 2 below moves agents.
+                if (!DebugDisableCollisionGrid && AccumulateCollisionsFromGrid(ref frame, entities, n))
                 {
-                    ref readonly var na = ref frame.GetReadOnly<NavAgentComponent>(entities[a]);
-                    FPVector2 pa = na.Position.ToXZ();
-
-                    for (int b = a + 1; b < n; b++)
-                    {
-                        ref readonly var nb = ref frame.GetReadOnly<NavAgentComponent>(entities[b]);
-
-                        FP64 combinedRadius = na.Radius + nb.Radius;
-                        FPVector2 diff = pa - nb.Position.ToXZ();
-                        FP64 distSqr = diff.sqrMagnitude;
-
-                        if (distSqr >= combinedRadius * combinedRadius)
-                            continue; // no overlap
-
-                        if (distSqr <= POS_EPSILON)
-                        {
-                            // Coincident: idx fixed axis (matches the coincident guard — lower idx → -x).
-                            // a < b → a pushed -x, b pushed +x. Small fixed nudge; radial resolve follows.
-                            _disp[a] = _disp[a] + new FPVector2(-COINCIDENT_PEN, FP64.Zero);
-                            _disp[b] = _disp[b] + new FPVector2(COINCIDENT_PEN, FP64.Zero);
-                        }
-                        else
-                        {
-                            FP64 dist = FP64.Sqrt(distSqr);
-                            // scaled = (1/dist) * ((r₁+r₂ − dist) * 0.5) * factor ; diff (len=dist) → unit push
-                            FP64 scaled = (FP64.One / dist)
-                                * ((combinedRadius - dist) * FP64.Half)
-                                * COLLISION_RESOLVE_FACTOR;
-                            FPVector2 push = diff * scaled;
-                            _disp[a] = _disp[a] + push; // a away from b
-                            _disp[b] = _disp[b] - push; // b away from a
-                        }
-
-                        _dispWeight[a]++;
-                        _dispWeight[b]++;
-                    }
+                    _collisionGridPassCount++;
+                }
+                else
+                {
+                    AccumulateCollisionsAllPairs(ref frame, entities, n);
+                    _collisionAllPairsPassCount++;
                 }
 
                 // Sub-pass 2: apply averaged displacement (mesh-clamped). Position only — Velocity untouched.
@@ -2520,6 +2536,158 @@ namespace xpTURN.Klotho.Deterministic.Navigation
                     na.Position = resultPos;
                 }
             }
+        }
+
+        /// <summary>
+        /// Says once per system that the position-correction pass is dropping agents past
+        /// <see cref="FPNavTuning.MaxAgents"/>. The cap and the counter are unchanged — raising the
+        /// default would move every existing state hash — this only stops the truncation from being
+        /// silent. Diagnostic only: the latch is instance state, never frame state.
+        /// </summary>
+        private void WarnCollisionResolveTruncatedOnce(int entityCount, int maxAgents)
+        {
+            if (_collisionResolveTruncatedWarned || _logger == null)
+                return;
+
+            _collisionResolveTruncatedWarned = true;
+            _logger.KWarning(
+                $"[FPNavAgentSystem] position correction covers the first {maxAgents} agents only " +
+                $"(FPNavTuning.MaxAgents) and this Update has {entityCount}: the other " +
+                $"{entityCount - maxAgents} are steered and moved but never pushed out of overlaps. " +
+                $"Build the navigation tuning with MaxAgents at least the largest agent count you pass " +
+                $"(the pass uses a spatial grid, so a large value is affordable). " +
+                $"DebugCollisionResolveTruncatedCount counts the skipped agent-ticks; said once per system.");
+        }
+
+        /// <summary>
+        /// Sub-pass 1 over every pair (a &lt; b) of the first <paramref name="n"/> agents. The
+        /// reference the grid path must reproduce; still the path when the grid refuses.
+        /// </summary>
+        private void AccumulateCollisionsAllPairs(ref Frame frame, EntityRef[] entities, int n)
+        {
+            for (int a = 0; a < n; a++)
+            {
+                ref readonly var na = ref frame.GetReadOnly<NavAgentComponent>(entities[a]);
+                FPVector2 pa = na.Position.ToXZ();
+
+                for (int b = a + 1; b < n; b++)
+                {
+                    ref readonly var nb = ref frame.GetReadOnly<NavAgentComponent>(entities[b]);
+                    AccumulateCollisionPair(a, b, pa, na.Radius, nb.Position.ToXZ(), nb.Radius);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Sub-pass 1 with the pairs taken from a grid over the first <paramref name="n"/> agents.
+        /// Returns false, having accumulated nothing, when the grid refuses (see
+        /// <see cref="FPNavAgentGrid.Build"/>); the caller then runs
+        /// <see cref="AccumulateCollisionsAllPairs"/>.
+        /// </summary>
+        /// <remarks>
+        /// <para><b>Same pairs.</b> A pair overlaps when <c>T(dx²) + T(dy²) &lt; T(cr²)</c>
+        /// (T = truncated FP64 product, no wrap inside the grid's extent guard), with
+        /// <c>cr = ra + rb</c>. That forces |dx|, |dy| &lt; |cr| + 2^-16 ≤ 2·max|r| + 2^-16 —
+        /// the reach passed to the grid. Radii may differ per agent, hence the max over all of them,
+        /// and |r| because the gate squares the sum (negative radii included).</para>
+        ///
+        /// <para><b>Same arithmetic.</b> Each pair is oriented low index first, exactly as in the
+        /// all-pairs loop, and goes through the same <see cref="AccumulateCollisionPair"/>: the
+        /// push is computed from <c>pa − pb</c> and is not antisymmetric under swapping (truncating
+        /// products), so the orientation matters and is kept.</para>
+        ///
+        /// <para><b>Order does not matter.</b> The pairs arrive in a different order, so each
+        /// agent's sum is formed in a different order. FP64 addition is a plain wrapping 64-bit add
+        /// (no saturation — only multiplication saturates), which is commutative and associative, and
+        /// the weight is an int count; both totals are therefore bit-identical to the all-pairs
+        /// loop's.</para>
+        /// </remarks>
+        private bool AccumulateCollisionsFromGrid(ref Frame frame, EntityRef[] entities, int n)
+        {
+            if (n < 2)
+                return false;
+
+            FP64 maxAbsRadius = FP64.Zero;
+            for (int a = 0; a < n; a++)
+            {
+                ref readonly var na = ref frame.GetReadOnly<NavAgentComponent>(entities[a]);
+                _collisionPos[a] = na.Position.ToXZ();
+                FP64 r = na.Radius;
+                _collisionRadius[a] = r;
+                if (r.RawValue == long.MinValue)
+                    return false;
+                FP64 absR = FP64.Abs(r);
+                if (absR > maxAbsRadius)
+                    maxAbsRadius = absR;
+            }
+
+            // Keeps 2·max|r| + margin from wrapping; Build refuses a reach this large anyway.
+            if (maxAbsRadius.RawValue > FPNavAgentGrid.MAX_REACH_RAW / 2)
+                return false;
+            FP64 reach = maxAbsRadius + maxAbsRadius + FPNavAgentGrid.REACH_MARGIN;
+            if (!_collisionGrid.Build(_collisionPos, n, reach))
+                return false;
+
+            int[] sorted = _collisionGrid.Sorted;
+            int[] cellStart = _collisionGrid.CellStart;
+            int width = _collisionGrid.Width;
+            for (int a = 0; a < n; a++)
+            {
+                FPVector2 pa = _collisionPos[a];
+                FP64 ra = _collisionRadius[a];
+                _collisionGrid.GetBlock(a, out int x0, out int x1, out int y0, out int y1);
+                for (int y = y0; y <= y1; y++)
+                {
+                    int row = y * width;
+                    int end = cellStart[row + x1 + 1];
+                    for (int k = cellStart[row + x0]; k < end; k++)
+                    {
+                        int b = sorted[k];
+                        if (b <= a)
+                            continue; // each unordered pair once, as (low, high)
+                        AccumulateCollisionPair(a, b, pa, ra, _collisionPos[b], _collisionRadius[b]);
+                    }
+                }
+            }
+            _collisionGrid.Invalidate();
+            return true;
+        }
+
+        /// <summary>
+        /// One pair of sub-pass 1, <paramref name="a"/> &lt; <paramref name="b"/>: the overlap gate
+        /// and the displacement it adds to both. Shared by both paths so their arithmetic cannot drift.
+        /// </summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        private void AccumulateCollisionPair(int a, int b, FPVector2 pa, FP64 ra, FPVector2 pb, FP64 rb)
+        {
+            FP64 combinedRadius = ra + rb;
+            FPVector2 diff = pa - pb;
+            FP64 distSqr = diff.sqrMagnitude;
+
+            if (distSqr >= combinedRadius * combinedRadius)
+                return; // no overlap
+
+            if (distSqr <= POS_EPSILON)
+            {
+                // Coincident: idx fixed axis (matches the coincident guard — lower idx → -x).
+                // a < b → a pushed -x, b pushed +x. Small fixed nudge; radial resolve follows.
+                _disp[a] = _disp[a] + new FPVector2(-COINCIDENT_PEN, FP64.Zero);
+                _disp[b] = _disp[b] + new FPVector2(COINCIDENT_PEN, FP64.Zero);
+            }
+            else
+            {
+                FP64 dist = FP64.Sqrt(distSqr);
+                // scaled = (1/dist) * ((r₁+r₂ − dist) * 0.5) * factor ; diff (len=dist) → unit push
+                FP64 scaled = (FP64.One / dist)
+                    * ((combinedRadius - dist) * FP64.Half)
+                    * COLLISION_RESOLVE_FACTOR;
+                FPVector2 push = diff * scaled;
+                _disp[a] = _disp[a] + push; // a away from b
+                _disp[b] = _disp[b] - push; // b away from a
+            }
+
+            _dispWeight[a]++;
+            _dispWeight[b]++;
         }
     }
 }
