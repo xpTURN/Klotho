@@ -235,6 +235,7 @@ The lobby→session credential handoff that crosses this boundary (ticket carria
     ├── KlothoGenerator.Tests/   generator / analyzer unit tests
     ├── DeterminismVerification/ determinism verification (.NET console)
     ├── PhysicsDeterminismProbe/ cross-platform FP determinism probe
+    ├── RtsNavBench/             headless navigation crowd benchmark (tick timings + state hashes)
     ├── gen.sh                   generator build script
     ├── pack-godot-addon.sh      packs com.xpturn.klotho into dist/addons/klotho
     │                            ([OUT_DIR] [CONFIG]; CONFIG = Release (default) | Debug — a Release
