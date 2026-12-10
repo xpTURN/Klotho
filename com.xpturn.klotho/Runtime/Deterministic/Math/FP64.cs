@@ -160,9 +160,11 @@ namespace xpTURN.Klotho.Deterministic.Math
             return _rawValue.CompareTo(other._rawValue);
         }
 
+        // Invariant culture: the vector, matrix and shape ToString overloads are built from this one,
+        // and a decimal comma would collide with their ", " separators ("(1,0000, 0,0000)").
         public override string ToString()
         {
-            return ToDouble().ToString("F4");
+            return ToDouble().ToString("F4", System.Globalization.CultureInfo.InvariantCulture);
         }
 
         public string ToString(string format)
