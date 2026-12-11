@@ -76,6 +76,25 @@ namespace xpTURN.Klotho.Deterministic.Math.Tests
             Assert.AreEqual("0.0000", FP64.Zero.ToString());
         }
 
+        [Test]
+        public void ToString_DecimalCommaCulture_StillUsesInvariantDecimalDot()
+        {
+            var prev = System.Threading.Thread.CurrentThread.CurrentCulture;
+            try
+            {
+                // de-DE uses "," as the decimal separator, which would also make the vector form
+                // ambiguous: "(1,0000, 0,0000, -3,0000)".
+                System.Threading.Thread.CurrentThread.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
+                Assert.AreEqual("-0.5000", FP64.FromFloat(-0.5f).ToString());
+                var v = new FPVector3(FP64.FromInt(1), FP64.Zero, FP64.FromInt(-3));
+                Assert.AreEqual("(1.0000, 0.0000, -3.0000)", v.ToString());
+            }
+            finally
+            {
+                System.Threading.Thread.CurrentThread.CurrentCulture = prev;
+            }
+        }
+
         #endregion
 
         #region Basic Operations
