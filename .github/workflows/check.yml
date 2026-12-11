@@ -91,6 +91,23 @@ jobs:
 
           exit ${overall}
 
+      # The console tools under Tools/ have no tests, so nothing else compiles them; building them
+      # here fails the check when an API change breaks one. Tools/PhysicsDeterminismProbe does not
+      # build at the moment and is not listed.
+      - name: Build tools
+        run: |
+          set -euo pipefail
+          tools=(
+            "Tools/RtsNavBench/RtsNavBench.csproj"
+            "Tools/DeterminismVerification/DeterminismVerification.csproj"
+          )
+          for proj in "${tools[@]}"; do
+            name="$(basename "$(dirname "${proj}")")"
+            echo "::group::${name}"
+            dotnet build "${proj}" -c Release
+            echo "::endgroup::"
+          done
+
       # Job logs need repo admin rights to download, so surface the failed test
       # names as annotations + job summary instead.
       - name: Summarize test results

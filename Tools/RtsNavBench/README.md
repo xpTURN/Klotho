@@ -60,7 +60,6 @@ dotnet bin/Release/net8.0/RtsNavBench.dll --help                           # all
 | `--seed` | 12345 | spawn jitter seed |
 | `--cell`, `--gap-cells`, `--passages` | 4, 1, 3 | map geometry |
 | `--resolve` | `all` | `all`: MaxAgents = N; `default`: library default 64 |
-| `--probe-every` | 0 | avoidance-cost probe period (0 = off), see below |
 | `--stuck-window`, `--stuck-dist` | 200, 10 | stuck = `Moving` and moved < 10 dm (1 m) over the last 200 ticks |
 
 ## Output
@@ -71,26 +70,12 @@ Console table and `results-<machine>-<yyyyMMdd-HHmmss>.csv` (one row per N, rewr
 |---|---|
 | `tick1_ms` | first tick — every unit plans its path here (A* + funnel for all N at once) |
 | `mean_ms`, `p50_ms`, `p95_ms`, `max_ms` | `FPNavAgentSystem.Update` wall time per tick, ticks after warmup |
-| `probe_avoid_agents_ms` | **estimate** of agent-vs-agent ORCA time per tick (see below) |
-| `probe_tick_mean_ms` | mean Update time on the same probed ticks |
-| `avoid_share` | `probe_avoid_agents_ms / probe_tick_mean_ms` |
 | `arrived`, `moving`, `path_failed`, `blocked`, `other` | agent status census at the last tick (`other` = Idle/PathPending) |
 | `stuck` | `Moving` agents that moved less than `--stuck-dist` over the last `--stuck-window` ticks |
 | `collision_truncated` | `DebugCollisionResolveTruncatedCount`: agent-ticks skipped by the position-correction pass (non-zero with `--resolve default` past 64 units) |
 | `obst_line_overflow` | ORCA obstacle lines dropped for lack of budget |
 | `triangles`, `obstacle_segs` | navmesh size, number of ORCA obstacle segments |
 | `final_frame_hash`, `final_nav_hash` | hashes at the last tick (see below) |
-
-**Avoidance probe.** `FPNavAgentSystem.Update` does not expose its phases, so the avoidance cost is
-estimated: every `--probe-every` ticks, after `Update`, the benchmark calls the public
-`FPNavAvoidance.ComputeNewVelocity` for every `Moving` unit with an empty graph-local obstacle set
-(neighbour selection + agent ORCA lines + LP — what `Update` does, minus obstacle lines) and
-discards the result. This time is **not** included in the tick
-times. The probe runs outside `Update`'s neighbour-query bracket (internal to the library), so its
-neighbour scan is the all-agents path rather than the agent grid `Update` uses: it shows what agent
-avoidance would cost without the grid, which is why it is off by default. Determinism mode runs the
-child processes with the probe off, so a hash match with `--probe-every` set also proves the probe
-does not perturb the simulation.
 
 ## Hashes and cross-machine comparison
 
@@ -148,7 +133,7 @@ the runtime's tier-up delay. For small N use a longer `--warmup` (e.g. `--warmup
 `--determinism --n <N>` (only the first N is used):
 
 1. runs N twice in this process, each from scratch (new mesh, new systems, new `EcsSimulation`);
-2. runs it twice more as separate child processes (`--hash-out`, probe off);
+2. runs it twice more as separate child processes (`--hash-out`);
 3. compares all four checkpoint lists against the first and prints `IDENTICAL` or the first
    diverging checkpoint; exit code 0 = PASS, 1 = FAIL. Child hash files are kept as
    `hashes-N<N>-proc1.txt` / `-proc2.txt`.

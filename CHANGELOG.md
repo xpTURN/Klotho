@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.19.4] - 2026-12-11
+
+### Tooling
+
+- **`Tools/RtsNavBench`, a headless benchmark for navigation crowds.** Two crowds swap sides of a wall through
+  three narrow passages; for each unit count it reports `FPNavAgentSystem.Update` tick times (first tick, mean,
+  p50, p95, max) and writes state-hash checkpoints with nothing machine-specific in them, so two machines compare
+  with a plain diff, and `--determinism` checks two in-process and two child-process runs against each other.
+  Use it to check a change to navigation for speed and for bit-identical results. CI now builds it, together
+  with `Tools/DeterminismVerification`, so an API change cannot break either without notice.
+  Contributed by @Skaiol in [#23](https://github.com/xpTURN/Klotho/pull/23).
+
 ## [0.19.3] - 2026-12-11
 
 ### Fixed

@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using xpTURN.Klotho.Deterministic.Navigation;
 
 namespace xpTURN.Klotho.RtsNavBench
 {
@@ -23,7 +24,6 @@ namespace xpTURN.Klotho.RtsNavBench
   --passages <int>      number of passages                     (default 3)
   --resolve all|default collision-resolve pass over all N agents, or the library default 64
                                                                (default all)
-  --probe-every <int>   avoidance-cost probe period, 0 = off   (default 0)
   --stuck-window <int>  ticks for the stuck check              (default 200)
   --stuck-dist <dm>     stuck if moved less than this, in decimetres (default 10 = 1 m)
   --out <dir>           output directory                       (default ./results)
@@ -67,7 +67,6 @@ namespace xpTURN.Klotho.RtsNavBench
                             else if (r == "default") o.ResolveAll = false;
                             else throw new ArgumentException("--resolve all|default");
                             break;
-                        case "--probe-every": o.ProbeEvery = NextInt(); break;
                         case "--stuck-window": o.StuckWindow = NextInt(); break;
                         case "--stuck-dist": o.StuckDistDm = NextInt(); break;
                         case "--out": outDir = Next(); break;
@@ -78,6 +77,12 @@ namespace xpTURN.Klotho.RtsNavBench
                         default: throw new ArgumentException($"unknown argument {a}");
                     }
                 }
+                if (sc.CellSize < 1 || sc.CellSize > 100) throw new ArgumentException("--cell must be between 1 and 100");
+                if (o.Ticks < 1) throw new ArgumentException("--ticks must be >= 1");
+                if (o.Warmup < 0 || o.Warmup >= o.Ticks) throw new ArgumentException("--warmup must be >= 0 and less than --ticks");
+                if (o.DeltaTimeMs < 1) throw new ArgumentException("--dt-ms must be >= 1");
+                if (o.HashEvery < 0) throw new ArgumentException("--hash-every must be >= 0");
+                if (o.StuckWindow < 0 || o.StuckDistDm < 0) throw new ArgumentException("--stuck-window and --stuck-dist must be >= 0");
                 // Keep the field ~200 m whatever the cell size; the wall column stays in the middle.
                 sc.Cols = 200 / sc.CellSize | 1;
                 sc.Rows = 200 / sc.CellSize;
@@ -114,25 +119,23 @@ namespace xpTURN.Klotho.RtsNavBench
             string csvPath = Path.Combine(outDir, $"results-{Environment.MachineName}-{stamp}.csv");
             var csv = new StringBuilder();
             csv.AppendLine("machine,os,n,ticks,dt_ms,triangles,obstacle_segs,resolve_max_agents,tick1_ms,mean_ms,p50_ms,p95_ms,max_ms," +
-                           "probe_avoid_agents_ms,probe_tick_mean_ms,avoid_share,arrived,moving,path_failed,blocked,other,stuck," +
+                           "arrived,moving,path_failed,blocked,other,stuck," +
                            "collision_truncated,obst_line_overflow,wall_s,final_frame_hash,final_nav_hash");
 
             Console.WriteLine();
-            Console.WriteLine("     N | tick1 ms |  mean ms |   p95 ms |   max ms | avoid~ms  share | arrived  moving  failed blocked  stuck | final frame hash");
-            Console.WriteLine("-------+----------+----------+----------+----------+----------------+---------------------------------------+-----------------");
+            Console.WriteLine("     N | tick1 ms |  mean ms |   p95 ms |   max ms | arrived  moving  failed blocked  stuck | final frame hash");
+            Console.WriteLine("-------+----------+----------+----------+----------+---------------------------------------+-----------------");
 
             foreach (int n in ns)
             {
                 var r = BenchRun.Run(sc, n, o);
-                double share = double.IsNaN(r.ProbeAgentAvoidMs) ? double.NaN : r.ProbeAgentAvoidMs / r.ProbeTickMeanMs;
-                Console.WriteLine($"{n,6} | {r.Tick1Ms,8:F2} | {r.MeanMs,8:F3} | {r.P95Ms,8:F3} | {r.MaxMs,8:F3} | {Fmt(r.ProbeAgentAvoidMs, "F3"),8} {Fmt(share * 100, "F0"),4}% |" +
+                Console.WriteLine($"{n,6} | {r.Tick1Ms,8:F2} | {r.MeanMs,8:F3} | {r.P95Ms,8:F3} | {r.MaxMs,8:F3} |" +
                                   $" {r.Arrived,7} {r.Moving,7} {r.PathFailed,7} {r.Blocked,7} {r.Stuck,6} | {r.Final.FrameHash:X16}");
 
                 csv.Append(string.Join(",",
                     Environment.MachineName, Quote(System.Runtime.InteropServices.RuntimeInformation.OSDescription),
-                    n, o.Ticks, o.DeltaTimeMs, r.Triangles, r.ObstacleSegments, o.ResolveAll ? n : 64,
+                    n, o.Ticks, o.DeltaTimeMs, r.Triangles, r.ObstacleSegments, o.ResolveAll ? n : FPNavAgentSystem.MAX_AGENTS,
                     F(r.Tick1Ms), F(r.MeanMs), F(r.P50Ms), F(r.P95Ms), F(r.MaxMs),
-                    F(r.ProbeAgentAvoidMs), F(r.ProbeTickMeanMs), F(share),
                     r.Arrived, r.Moving, r.PathFailed, r.Blocked, r.Other, r.Stuck,
                     r.CollisionTruncated, r.ObstLineOverflow, F(r.WallSeconds),
                     $"0x{r.Final.FrameHash:X16}", $"0x{r.Final.NavHash:X16}"));
@@ -164,18 +167,16 @@ namespace xpTURN.Klotho.RtsNavBench
                 Console.WriteLine($"  in-process #{k}: final frame 0x{r.Final.FrameHash:X16} nav 0x{r.Final.NavHash:X16}  ({r.WallSeconds:F1}s)");
             }
 
-            // Child processes: same options, but the avoidance probe OFF — so a match also proves the
-            // probe (which calls into FPNavAvoidance outside Update) does not perturb the simulation.
+            // Child processes: same options, each run in a fresh process.
             var childArgs = new List<string>();
             for (int i = 0; i < originalArgs.Length; i++)
             {
                 string a = originalArgs[i];
                 if (a == "--determinism" || a == "--quiet") continue;
-                if (a == "--n" || a == "--out" || a == "--probe-every" || a == "--hash-out") { i++; continue; }
+                if (a == "--n" || a == "--out" || a == "--hash-out") { i++; continue; }
                 childArgs.Add(a);
             }
             childArgs.Add("--n"); childArgs.Add(n.ToString());
-            childArgs.Add("--probe-every"); childArgs.Add("0");
 
             for (int k = 1; k <= 2; k++)
             {
@@ -281,12 +282,11 @@ namespace xpTURN.Klotho.RtsNavBench
                               $".NET {Environment.Version} | {Environment.ProcessorCount} logical CPUs");
             Console.WriteLine($"map: {sc.Describe()}");
             Console.WriteLine($"ticks {o.Ticks} x {o.DeltaTimeMs} ms, warmup {o.Warmup}, seed {sc.Seed}, collision resolve over " +
-                              $"{(o.ResolveAll ? "all N agents" : "first 64 agents (library default)")}, " +
+                              $"{(o.ResolveAll ? "all N agents" : $"first {FPNavAgentSystem.MAX_AGENTS} agents (library default)")}, " +
                               $"stuck = Moving and moved < {o.StuckDistDm / 10.0:F1} m in last {o.StuckWindow} ticks");
         }
 
         private static string F(double v) => double.IsNaN(v) ? "" : v.ToString("0.####", CultureInfo.InvariantCulture);
-        private static string Fmt(double v, string f) => double.IsNaN(v) ? "-" : v.ToString(f, CultureInfo.InvariantCulture);
         private static string Quote(string s) => "\"" + s.Replace("\"", "\"\"") + "\"";
     }
 }
