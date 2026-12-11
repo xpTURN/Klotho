@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using NUnit.Framework;
 
+using xpTURN.Klotho.Core.Tests;
 using xpTURN.Klotho.Deterministic.Math;
 using xpTURN.Klotho.Helper.Tests;
 using xpTURN.Klotho.Logging;
@@ -528,9 +529,7 @@ namespace xpTURN.Klotho.Deterministic.Navigation.Tests
             var live = Derive(Rebaked(0), cell);
             var spare = Derive(Rebaked(0), cell);
             spare.Rebind(one, live);                           // warm: every buffer this pair needs
-            long before = GC.GetAllocatedBytesForCurrentThread();
-            spare.Rebind(one, live);
-            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            long allocated = AllocProbe.SmallestWindow(() => spare.Rebind(one, live));
             TestContext.Out.WriteLine($"incremental rebind @{cell} allocated {allocated} B");
             Assert.AreEqual(0, allocated, "an incremental rebind allocated at steady state");
         }

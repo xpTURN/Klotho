@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.19.3] - 2026-12-11
+
+### Fixed
+
+- **`FP64`, and every vector, matrix and shape built on it, no longer prints a decimal comma on machines whose
+  culture uses one.** `FP64.ToString()` formatted with the current culture, so on a de-DE or ru-RU machine it
+  printed `0,5000`, and the `ToString` of vectors, quaternions, matrices, shapes and contacts, which are built from
+  it, read `(1,0000, 0,0000, -3,0000)`. `FP64.ToString()` and `FP64.ToString(string format)` now format with the
+  invariant culture. To format with another culture, pass it to the new overload
+  `FP64.ToString(string format, IFormatProvider provider)`, for example `ToString("F2", CultureInfo.CurrentCulture)`;
+  a `null` provider means the invariant culture. Display only: no state hash, serialization or replay goes through
+  these strings. Two tests that failed on such machines out of the box now pass.
+  Contributed by @Skaiol in [#24](https://github.com/xpTURN/Klotho/pull/24).
+
 ## [0.19.2] - 2026-12-10
 
 ### Changed

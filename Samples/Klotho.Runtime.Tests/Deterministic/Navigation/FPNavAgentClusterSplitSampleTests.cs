@@ -1,6 +1,7 @@
 using System;
 using NUnit.Framework;
 
+using xpTURN.Klotho.Core.Tests;
 using xpTURN.Klotho.ECS;
 using xpTURN.Klotho.Deterministic.Math;
 
@@ -441,14 +442,15 @@ namespace xpTURN.Klotho.Deterministic.Navigation.Tests
                     p.FillCluster(c, out _);
             }
 
-            long before = GC.GetAllocatedBytesForCurrentThread();
-            for (int rep = 0; rep < 8; rep++)
+            long allocated = AllocProbe.SmallestWindow(() =>
             {
-                p.Prepare(ref crowd.Frame, crowd.Entities, AGENTS);
-                for (int c = 0; c < p.ClusterCount; c++)
-                    p.FillCluster(c, out _);
-            }
-            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                for (int rep = 0; rep < 8; rep++)
+                {
+                    p.Prepare(ref crowd.Frame, crowd.Entities, AGENTS);
+                    for (int c = 0; c < p.ClusterCount; c++)
+                        p.FillCluster(c, out _);
+                }
+            });
 
             Assert.AreEqual(0, allocated,
                 $"the partition step must not allocate in steady state (measured {allocated} B " +

@@ -169,7 +169,16 @@ namespace xpTURN.Klotho.Deterministic.Math
 
         public string ToString(string format)
         {
-            return ToDouble().ToString(format);
+            return ToString(format, null);
+        }
+
+        /// <summary>
+        /// Formats with the given culture. A null provider means the invariant culture, as ToString() and
+        /// ToString(string) use.
+        /// </summary>
+        public string ToString(string format, IFormatProvider provider)
+        {
+            return ToDouble().ToString(format, provider ?? System.Globalization.CultureInfo.InvariantCulture);
         }
     }
 

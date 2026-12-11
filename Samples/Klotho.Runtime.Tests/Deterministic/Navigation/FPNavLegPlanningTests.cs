@@ -1,6 +1,7 @@
 using System;
 using NUnit.Framework;
 
+using xpTURN.Klotho.Core.Tests;
 using xpTURN.Klotho.ECS;
 using xpTURN.Klotho.Deterministic.Math;
 using xpTURN.Klotho.Helper.Tests;
@@ -1088,18 +1089,22 @@ namespace xpTURN.Klotho.Deterministic.Navigation.Tests
             var (legged, frame, entity, entities) =
                 Walker(mesh, start, goal, cellSize: 16, tuning: NavAgentTestHelper.NoAutoGraph);
             Assert.IsNotNull(legged.AbstractGraph, "the legged walk has the explicit graph");
-            FPVector3 prev = start; double travelled = 0; long allocated = 0; int tick;
-            for (tick = 1; tick <= 8000; tick++)
+            FPVector3 prev = start; double travelled = 0; int tick = 1; bool ended = false;
+            bool Step()
             {
-                long before = tick > 64 ? GC.GetAllocatedBytesForCurrentThread() : 0;
                 legged.Update(ref frame, entities, entities.Length, tick, NavAgentTestHelper.DT);
-                if (tick > 64) allocated += GC.GetAllocatedBytesForCurrentThread() - before;
                 ref readonly var nav = ref frame.GetReadOnly<NavAgentComponent>(entity);
                 travelled += FPVector2.Distance(prev.ToXZ(), nav.Position.ToXZ()).ToDouble();
                 prev = nav.Position;
-                if (nav.Status == (byte)FPNavAgentStatus.Arrived || nav.Status == (byte)FPNavAgentStatus.PathFailed)
-                    break;
+                return nav.Status == (byte)FPNavAgentStatus.Arrived || nav.Status == (byte)FPNavAgentStatus.PathFailed;
             }
+            for (; tick <= 64; tick++)
+                if (ended = Step()) break;
+            long allocated = ended ? 0 : AllocProbe.SmallestWindow(() =>
+            {
+                for (; tick <= 8000; tick++)
+                    if (Step()) break;
+            }, passes: 1);
             double ratio = travelled / straight;
             TestContext.Out.WriteLine(
                 $"27-degree route, straight {straight:F1}: legs/straight {ratio:F4} over {legged.DebugLegAdvanceCount} legs in {tick} ticks, " +

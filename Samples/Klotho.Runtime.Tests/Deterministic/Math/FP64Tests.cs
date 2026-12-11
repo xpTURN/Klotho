@@ -95,6 +95,39 @@ namespace xpTURN.Klotho.Deterministic.Math.Tests
             }
         }
 
+        [Test]
+        public void ToStringFormat_DecimalCommaCulture_StillUsesInvariantDecimalDot()
+        {
+            var prev = System.Threading.Thread.CurrentThread.CurrentCulture;
+            try
+            {
+                System.Threading.Thread.CurrentThread.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
+                Assert.AreEqual("-0.50", FP64.FromFloat(-0.5f).ToString("F2"));
+            }
+            finally
+            {
+                System.Threading.Thread.CurrentThread.CurrentCulture = prev;
+            }
+        }
+
+        [Test]
+        public void ToStringFormatProvider_UsesGivenCulture_NullMeansInvariant()
+        {
+            var prev = System.Threading.Thread.CurrentThread.CurrentCulture;
+            try
+            {
+                System.Threading.Thread.CurrentThread.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
+                var v = FP64.FromFloat(-0.5f);
+                Assert.AreEqual("-0.50", v.ToString("F2", System.Globalization.CultureInfo.InvariantCulture));
+                Assert.AreEqual("-0,50", v.ToString("F2", new System.Globalization.CultureInfo("de-DE")));
+                Assert.AreEqual("-0.50", v.ToString("F2", null));
+            }
+            finally
+            {
+                System.Threading.Thread.CurrentThread.CurrentCulture = prev;
+            }
+        }
+
         #endregion
 
         #region Basic Operations

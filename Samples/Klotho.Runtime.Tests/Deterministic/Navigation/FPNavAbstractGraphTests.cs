@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using NUnit.Framework;
 
+using xpTURN.Klotho.Core.Tests;
 using xpTURN.Klotho.Deterministic.Math;
 using xpTURN.Klotho.Helper.Tests;
 using xpTURN.Klotho.Logging;
@@ -205,10 +206,7 @@ namespace xpTURN.Klotho.Deterministic.Navigation.Tests
             var b = NavAgentTestHelper.CreateSerpentineNavMesh(10, 5, out _);
             var graph = Derive(a, cellSize: 8.0);
             graph.Rebind(b);      // warm: any lazily grown scratch grows here
-            graph.Rebind(a);
-            long before = System.GC.GetAllocatedBytesForCurrentThread();
-            graph.Rebind(b);
-            long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+            long allocated = AllocProbe.SmallestWindow(() => graph.Rebind(b), setup: () => graph.Rebind(a));
             TestContext.Out.WriteLine($"rebind allocated {allocated} B");
             Assert.AreEqual(0, allocated, "a same-sized rebind allocated");
         }

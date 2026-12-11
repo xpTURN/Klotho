@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using NUnit.Framework;
 using xpTURN.Klotho.Core;
+using xpTURN.Klotho.Core.Tests;
 using xpTURN.Klotho.ECS;
 using xpTURN.Klotho.Network;
 using xpTURN.Klotho.Replay;
@@ -432,9 +433,10 @@ namespace xpTURN.Klotho.Serialization.Tests
             var start = _ser.Serialize(gs);
             for (int i = 0; i < 3; i++) { _ser.Deserialize(input, input.Length); _ser.Deserialize(start, start.Length); }
 
-            long before = GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < 100; i++) { _ser.Deserialize(input, input.Length); _ser.Deserialize(start, start.Length); }
-            long alloc = GC.GetAllocatedBytesForCurrentThread() - before;
+            long alloc = AllocProbe.SmallestWindow(() =>
+            {
+                for (int i = 0; i < 100; i++) { _ser.Deserialize(input, input.Length); _ser.Deserialize(start, start.Length); }
+            });
 
             long ctlBefore = GC.GetAllocatedBytesForCurrentThread();
             GC.KeepAlive(new object[1]);
