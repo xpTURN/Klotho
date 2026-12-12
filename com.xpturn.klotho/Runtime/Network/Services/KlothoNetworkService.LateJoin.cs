@@ -171,10 +171,9 @@ namespace xpTURN.Klotho.Network
             for (int tick = prefillStart; tick <= prefillEnd; tick++)
             {
                 _commandFactory.PopulateEmpty(_emptyCommandCache, LocalPlayerId, tick);
-                // Service-internal cache pattern — relies on SendCommand serializing the instance to
-                // bytes synchronously and not pool-returning it. Interface ownership contract exception
-                // (ILockstepNetworkService.SendCommand XML doc).
-                SendCommand(_emptyCommandCache);
+                // Service-internal cache pattern — BroadcastCommand serializes the instance to
+                // bytes synchronously and does not pool-return it (SendCommand would).
+                BroadcastCommand(_emptyCommandCache);
             }
             (_engine as KlothoEngine)?.SetLateJoinPrefillEnd(Math.Max(prefillEnd, _coldReconnectNewestHeldTick));
             _coldReconnectNewestHeldTick = int.MinValue;

@@ -119,7 +119,7 @@ Two design choices are doing the work here:
 
 2. **Clone by serialization.** A predicted command is produced by serializing and deserializing the historical one, so the predicted input is *byte-identical* to a real input of the same shape. This matters because mismatch detection (Section 6.1) is itself a byte comparison — the predictor and the verifier speak the same representation, so "did the guess match reality?" is exact, not heuristic.
 
-The predictor also tracks a running hit rate — 1 − (fraction of arrived predictions that forced a rollback) — exposed read-only as `IKlothoEngine.PredictionAccuracy` for diagnostics. It is a **P2P-only, sampled** metric: its sole feed is the P2P command receive path (SD re-prediction is not counted), and predictions cleared by a rollback before their real input arrived are not counted. *Sustained* low accuracy is a signal that the timing buffers are too thin, not that the model is wrong.
+The predictor also tracks a running hit rate — 1 − (fraction of arrived predictions that forced a rollback) — exposed read-only as `IKlothoEngine.PredictionAccuracy` for diagnostics. It is a **P2P-only, sampled** metric: its sole feed is the P2P command receive path (SD re-prediction is not counted), and predictions a rollback re-predicts before their real input arrives are not counted. *Sustained* low accuracy is a signal that the timing buffers are too thin, not that the model is wrong.
 
 **Why not a smarter predictor (velocity extrapolation, ML, etc.)?** Because a smarter predictor that is ever *wrong in a new way* still triggers the same rollback machinery, while adding state that itself must be deterministic and rolled back. "Repeat last input" is wrong predictably and recovers identically every time — it composes cleanly with rollback. Sophistication was spent on *recovery correctness*, not *guess cleverness*.
 
@@ -137,7 +137,7 @@ When a real remote input arrives and disagrees with what was predicted, the spec
 
 ### 6.1 Detecting the miss
 
-Predicted commands are held in `_pendingCommands`. When the real command for `(tick, playerId)` arrives, it is byte-compared against the prediction. Equal → the guess was right, nothing happens (the common case, and it costs only a comparison). Different → `RequestRollback(tick)` is queued. See [KlothoEngine.Rollback.cs](com.xpturn.klotho/Runtime/Core/Engine/KlothoEngine.Rollback.cs).
+Predicted commands are held in `_pendingCommands`. When the real command for `(tick, playerId)` arrives, it is byte-compared against the prediction. Equal → the guess was right, nothing happens (the common case, and it costs only a comparison). Different → `RequestRollback(tick)` is queued. A rollback changes only the predictions of the ticks it runs again: the state below the rollback tick stays, so the predictions between the verified tick and the rollback tick stay with it, and a real command that arrives later for one of those ticks is still compared with the prediction that ran there. See [KlothoEngine.Rollback.cs](com.xpturn.klotho/Runtime/Core/Engine/KlothoEngine.Rollback.cs).
 
 ### 6.2 Deferral and merge — rollback once per frame, to the earliest point
 

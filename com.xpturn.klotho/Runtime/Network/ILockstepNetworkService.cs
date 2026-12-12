@@ -136,12 +136,10 @@ namespace xpTURN.Klotho.Network
         /// returns — implementations may store it, return it to CommandPool, or hand it to the transport
         /// for serialization. Violating this contract risks pool poisoning.</para>
         ///
-        /// <para>Exception: service-internal cache patterns (e.g. <c>_emptyCommandCache</c> reused across
-        /// SendCommand calls) are safe when the implementation serializes the instance to bytes
-        /// synchronously before this method returns AND does not pool-return the instance — the caller's
-        /// retained reference is then no longer aliased to a buffer-stored or pool-returned instance. This
-        /// holds for the current P2P and SD client implementations but is an implementation property,
-        /// not a contract guarantee.</para>
+        /// <para>An implementation may return the instance to CommandPool once it has serialized it; the P2P
+        /// implementation does. A caller therefore never passes an instance it reuses (a service-internal
+        /// cache such as <c>_emptyCommandCache</c>) or one held elsewhere (a buffer-stored prediction): the
+        /// P2P implementation sends those internally through a path that does not pool-return them.</para>
         /// </summary>
         void SendCommand(ICommand command);
 

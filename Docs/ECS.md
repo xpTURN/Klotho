@@ -485,6 +485,9 @@ Optional interfaces let one class hook more than the per-tick update:
 | `ISignalOnComponentAdded<T>` / `ISignalOnComponentRemoved<T>` | `OnAdded` / `OnRemoved` | On `Frame.Add<T>` / `Frame.Remove<T>`. `OnAdded` fires **after** the insert with a `ref` into the storage slot (a listener may adjust what was just added); `OnRemoved` fires **before** the removal, by value. Read the rules below before implementing one. |
 | `ISyncEventSystem` | `EmitSyncEvents(ref Frame)` | On synced (verified) ticks only — for events that must fire once on the confirmed timeline, not on every predicted resim. |
 
+The command `OnCommand` receives belongs to the engine's command pool: copy what you need inside the call, because a
+command kept after it returns is handed out again and reads another tick's values.
+
 #### Component signals: five rules
 
 1. **They are not events — they fire on every *execution* of a tick, not once per tick.** A listener that

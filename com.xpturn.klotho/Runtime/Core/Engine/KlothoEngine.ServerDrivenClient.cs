@@ -49,6 +49,10 @@ namespace xpTURN.Klotho.Core
         // same-instance re-entry is closed by the Initialize/enqueue guards) — insurance.
         private readonly List<ICommand> _rejectedVerifiedCmdsCache = new List<ICommand>();
 
+        // The predictions and gap-tick empty commands a tick put into _tickCommandsCache, returned to
+        // CommandPool after that tick runs. The buffered commands in the same list belong to the input buffer.
+        private readonly List<ICommand> _sdPredictedCommands = new List<ICommand>();
+
 #if DEBUG || UNITY_EDITOR
         // Per-tick perf measurement. Logs only when an iteration exceeds TickIntervalMs.
         private readonly System.Diagnostics.Stopwatch _perfSw = new System.Diagnostics.Stopwatch();
@@ -327,6 +331,7 @@ namespace xpTURN.Klotho.Core
                     GetPreviousCommands(playerId, PREDICTION_HISTORY_COUNT);
                     var predicted = _inputPredictor.PredictInput(playerId, CurrentTick, _previousCommandsCache);
                     _tickCommandsCache.Add(predicted);
+                    _sdPredictedCommands.Add(predicted);
                     // On the SD path, prediction validation is replaced by the state hash, so _pendingCommands is not used.
 #if DEBUG || UNITY_EDITOR
                     // Ask the level before computing. KDebug's interpolated-string handler already skips
@@ -343,8 +348,11 @@ namespace xpTURN.Klotho.Core
             }
 
             _eventCollector.BeginTick(CurrentTick);
-            _tickCommandsCache.Sort(s_commandComparer);
+            CommandSort.Sort(_tickCommandsCache, s_commandComparer);
             _simulation.Tick(_tickCommandsCache);
+            for (int i = 0; i < _sdPredictedCommands.Count; i++)
+                CommandPool.Return(_sdPredictedCommands[i]);
+            _sdPredictedCommands.Clear();
 
 #if DEBUG || UNITY_EDITOR
             // Prediction-tick hash is dev-only diagnostics; NOT recorded into the history — the
@@ -585,7 +593,7 @@ namespace xpTURN.Klotho.Core
 
                 _logger?.KDebug($"[SD] Resim: executionTick={executionTick}, entry.Tick={entry.Tick}, frame.Tick before={_simulation.CurrentTick}, cmds={_tickCommandsCache.Count}");
                 _eventCollector.BeginTick(executionTick);
-                _tickCommandsCache.Sort(s_commandComparer);
+                CommandSort.Sort(_tickCommandsCache, s_commandComparer);
 #if DEBUG
                 _inputBuffer.SetResimulating(true);
 #endif
@@ -738,15 +746,19 @@ namespace xpTURN.Klotho.Core
                             GetPreviousCommands(playerId, PREDICTION_HISTORY_COUNT, resimTick);
                             var predicted = _inputPredictor.PredictInput(playerId, resimTick, _previousCommandsCache);
                             _tickCommandsCache.Add(predicted);
+                            _sdPredictedCommands.Add(predicted);
                         }
                     }
 
                     _eventCollector.BeginTick(resimTick);
-                    _tickCommandsCache.Sort(s_commandComparer);
+                    CommandSort.Sort(_tickCommandsCache, s_commandComparer);
 #if DEBUG
                     _inputBuffer.SetResimulating(true);
 #endif
                     _simulation.Tick(_tickCommandsCache);
+                    for (int i = 0; i < _sdPredictedCommands.Count; i++)
+                        CommandPool.Return(_sdPredictedCommands[i]);
+                    _sdPredictedCommands.Clear();
 #if DEBUG
                     _inputBuffer.SetResimulating(false);
 #endif
@@ -793,10 +805,11 @@ namespace xpTURN.Klotho.Core
                     empty.PlayerId = playerId;
                     empty.Tick = gapTick;
                     _tickCommandsCache.Add(empty);
+                    _sdPredictedCommands.Add(empty);
                 }
             }
 
-            _tickCommandsCache.Sort(s_commandComparer);
+            CommandSort.Sort(_tickCommandsCache, s_commandComparer);
             // Open the collector for this gap tick so RaiseEvent stamps evt.Tick correctly and any
             // stale residue from the prior path is cleared (mirrors every other Tick path).
             _eventCollector.BeginTick(gapTick);
@@ -804,6 +817,9 @@ namespace xpTURN.Klotho.Core
             _inputBuffer.SetResimulating(true);
 #endif
             _simulation.Tick(_tickCommandsCache);
+            for (int i = 0; i < _sdPredictedCommands.Count; i++)
+                CommandPool.Return(_sdPredictedCommands[i]);
+            _sdPredictedCommands.Clear();
 #if DEBUG
             _inputBuffer.SetResimulating(false);
 #endif
@@ -1111,15 +1127,19 @@ namespace xpTURN.Klotho.Core
                             GetPreviousCommands(playerId, PREDICTION_HISTORY_COUNT, resimTick);
                             var predicted = _inputPredictor.PredictInput(playerId, resimTick, _previousCommandsCache);
                             _tickCommandsCache.Add(predicted);
+                            _sdPredictedCommands.Add(predicted);
                         }
                     }
 
                     _eventCollector.BeginTick(resimTick);
-                    _tickCommandsCache.Sort(s_commandComparer);
+                    CommandSort.Sort(_tickCommandsCache, s_commandComparer);
 #if DEBUG
                     _inputBuffer.SetResimulating(true);
 #endif
                     _simulation.Tick(_tickCommandsCache);
+                    for (int i = 0; i < _sdPredictedCommands.Count; i++)
+                        CommandPool.Return(_sdPredictedCommands[i]);
+                    _sdPredictedCommands.Clear();
 #if DEBUG
                     _inputBuffer.SetResimulating(false);
 #endif

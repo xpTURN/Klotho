@@ -2385,7 +2385,7 @@ namespace xpTURN.Klotho.Core
             }
 
             _eventCollector.BeginTick(CurrentTick);
-            _tickCommandsCache.Sort(s_commandComparer);
+            CommandSort.Sort(_tickCommandsCache, s_commandComparer);
             _simulation.Tick(_tickCommandsCache);
 
 #if DEBUG || UNITY_EDITOR
@@ -2527,11 +2527,10 @@ namespace xpTURN.Klotho.Core
             }
             int systemCommandsBefore = SystemCommandCountBefore(command);
             // Checked add: the arrival is deserialize-born and unused by the network
-            // service after dispatch, so this handler is its sole owner. A sealed drop returns
-            // it to the pool at the end of ReconcileConfirmedAgainstPrediction (relocation of the
+            // service after dispatch, so this handler is its sole owner. A sealed or duplicate drop
+            // returns it to the pool at the end of ReconcileConfirmedAgainstPrediction (relocation of the
             // Return removed from the buffer's seal guard — placing it after the last field read
-            // there also closes the old pattern of reading a pool-returned instance). Duplicate
-            // drops stay GC-delegated.
+            // there also closes the old pattern of reading a pool-returned instance).
             var storeResult = _inputBuffer.AddCommandChecked(command);
             RollBackForLateSystemCommand(command, systemCommandsBefore, resyncOnDeepRollback: false);
             ReconcileConfirmedAgainstPrediction(command, storeResult, resyncOnDeepRollback: false);
@@ -2545,7 +2544,7 @@ namespace xpTURN.Klotho.Core
         // MaxRollbackTicks) falls back to FullStateResync instead of a partial clamp re-sim that cannot
         // correct the mispredicted gap tick; the normal arrival path passes false to keep the
         // existing clamp-and-continue behavior. storeResult is by-value — the overwrite branch's
-        // reassignment and the trailing DroppedSealed Return both read this local copy.
+        // reassignment and the trailing Dropped* Return both read this local copy.
         private void ReconcileConfirmedAgainstPrediction(ICommand command, CommandStoreResult storeResult, bool resyncOnDeepRollback)
         {
             // A reconnecting player's real input must overwrite an UNSEALED empty
@@ -2599,6 +2598,10 @@ namespace xpTURN.Klotho.Core
                     LogPredictionMismatch(predicted, command);
                     RequestRollbackOrResync(command.Tick, resyncOnDeepRollback);
                 }
+
+                // The pending list was the prediction's last holder (the tick's command list is refilled
+                // before it is read again).
+                CommandPool.Return(predicted);
             }
 
             // If we were Paused and can now progress again, return to Running.
@@ -2613,7 +2616,8 @@ namespace xpTURN.Klotho.Core
                 TryAdvanceVerifiedChain();
             }
 
-            if (storeResult == CommandStoreResult.DroppedSealed)
+            if (storeResult == CommandStoreResult.DroppedSealed
+                || storeResult == CommandStoreResult.DroppedDuplicate)
                 CommandPool.Return(command);
         }
 

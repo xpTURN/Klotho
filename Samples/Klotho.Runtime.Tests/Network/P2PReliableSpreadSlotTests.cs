@@ -168,10 +168,14 @@ namespace xpTURN.Klotho.Network.Tests
                 peer.NetworkService.MaxReliableCommandsPerTick = cap;
         }
 
-        static void IssueReliables(TestPeer sender, int count, List<InboundProbeReliableCommand> made)
+        static void IssueReliables(TestPeer sender, int count, List<(int Tick, int SequenceNumber)> made)
         {
             for (int i = 0; i < count; i++)
-                sender.Engine.IssueOnce(() => { var c = CommandPool.Get<InboundProbeReliableCommand>(); made.Add(c); return c; });
+            {
+                InboundProbeReliableCommand issued = null;
+                sender.Engine.IssueOnce(() => issued = CommandPool.Get<InboundProbeReliableCommand>());
+                made.Add((issued.Tick, issued.SequenceNumber));
+            }
         }
 
         sealed class Outcome
@@ -197,7 +201,7 @@ namespace xpTURN.Klotho.Network.Tests
             Start();
             var peer = SenderPeer(sender);
             SetCap(cap);
-            var made = new List<InboundProbeReliableCommand>();
+            var made = new List<(int Tick, int SequenceNumber)>();
             var outcome = new Outcome
             {
                 Sender = peer,
@@ -415,7 +419,7 @@ namespace xpTURN.Klotho.Network.Tests
             G1.Engine.ApplyExtraDelay(1000, ExtraDelaySource.DynamicPush);
             Run(10);
 
-            var made = new List<InboundProbeReliableCommand>();
+            var made = new List<(int Tick, int SequenceNumber)>();
             IssueReliables(G1, cap + 1, made);
             var outcome = new Outcome { Sender = G1, DisconnectsBefore = disconnects, PastDropsBefore = pastDrops };
             outcome.FirstTick = made.Min(m => m.Tick);
@@ -468,7 +472,7 @@ namespace xpTURN.Klotho.Network.Tests
                 sender.Engine.ApplyExtraDelay(1000, ExtraDelaySource.DynamicPush);
                 Run(10);
             }
-            var made = new List<InboundProbeReliableCommand>();
+            var made = new List<(int Tick, int SequenceNumber)>();
             bool issued = false;
             bool firstInputPath = false;
             bool heldFirstTick = true;

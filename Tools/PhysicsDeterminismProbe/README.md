@@ -22,8 +22,9 @@ across the server and client runtimes — a determinism bug.
   Parameters match `P2pSample` (gravity (0,-10,0), dt 0.025s, box halfExt 0.5 @ y=1,
   ground box 10x0.2x10 @ y=-0.1).
 
-As of 2026-05-29 every line is **bit-identical** between CoreCLR and Unity 6.3 Mono —
-i.e. the physics layer is cross-runtime deterministic. (The divergence that motivated this
+Last checked on 2026-12-11 against the Mono of Unity 6000.0, 6000.3 and 6000.6 (Apple
+silicon): every line is **bit-identical** — i.e. the physics layer is cross-runtime
+deterministic. (The divergence that motivated this
 probe was outside the physics step: the SD client never registered the static ground collider.)
 
 ## Run
@@ -33,7 +34,7 @@ cd Tools/PhysicsDeterminismProbe
 dotnet build -f net8.0  -c Release
 dotnet build -f net472  -c Release   # needs System.Memory (restored automatically)
 
-MONO="/Applications/Unity/Hub/Editor/6000.3.9f1/Unity.app/Contents/Resources/Scripting/MonoBleedingEdge/bin/mono"
+MONO="/Applications/Unity/Hub/Editor/<version>/Unity.app/Contents/Resources/Scripting/MonoBleedingEdge/bin/mono"
 dotnet bin/Release/net8.0/PhysicsDeterminismProbe.dll out_coreclr.txt
 "$MONO"     bin/Release/net472/PhysicsDeterminismProbe.exe out_mono.txt
 
@@ -41,8 +42,9 @@ diff <(grep -v '^#' out_coreclr.txt) <(grep -v '^#' out_mono.txt) \
   && echo "IDENTICAL (deterministic)" || echo "DIVERGENCE — investigate"
 ```
 
-(Adjust the `MONO` path to the Unity version in use — any installed editor's
-`Contents/Resources/Scripting/MonoBleedingEdge/bin/mono`.)
+(Replace `<version>` with an installed editor. From Unity 6000.3 the editor's `mono` is at
+`Unity.app/Contents/Resources/Scripting/MonoBleedingEdge/bin/mono`; in Unity 6000.0 it is at
+`Unity.app/Contents/MonoBleedingEdge/bin/mono`.)
 
 ## Caveats
 
@@ -54,5 +56,7 @@ diff <(grep -v '^#' out_coreclr.txt) <(grep -v '^#' out_mono.txt) \
   `GetHashCode()`, never on the measured path).
 - Sources are glob-linked from the package, so a `Deterministic/*` API change can break
   the build — that is expected; update the probe alongside.
-- Not wired into CI. To promote to a real regression test, swap the stubs for the real
-  Serialization and add it to a CI step (or the existing `Tools/DeterminismVerification`).
+- CI builds both targets (so an API change that breaks the probe fails the check); the
+  CoreCLR–Mono comparison itself needs a Unity install and stays a manual run. To promote to
+  a real regression test, swap the stubs for the real Serialization and add it to a CI step
+  (or the existing `Tools/DeterminismVerification`).

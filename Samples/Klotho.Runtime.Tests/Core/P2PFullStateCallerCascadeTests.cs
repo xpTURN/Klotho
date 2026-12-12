@@ -127,7 +127,12 @@ namespace xpTURN.Klotho.Core.Tests
             var pending = ReadPendingCommands(engine);
             pending.Clear();
             for (int i = 0; i < count; i++)
-                pending.Add(new EmptyCommand(playerId: 1, tick: 100 + i));
+            {
+                var e = CommandPool.Get<EmptyCommand>();
+                e.PlayerId = 1;
+                e.Tick = 100 + i;
+                pending.Add(e);
+            }
         }
 
         private LogCapture _log;

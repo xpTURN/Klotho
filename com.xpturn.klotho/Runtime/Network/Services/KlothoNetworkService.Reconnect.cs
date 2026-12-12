@@ -126,7 +126,7 @@ namespace xpTURN.Klotho.Network
         /// Path A: pre-insertion — invoked once per frame from Update().
         /// Proactively fills each disconnected player's still-empty slots
         /// up to the input frontier (currentTick + InputDelay + RecommendedExtraDelay) — the same
-        /// lead the local player's own input lands at — and broadcasts them via SendCommand().
+        /// lead the local player's own input lands at — and broadcasts them via BroadcastCommand().
         /// Previously this filled only the current tick, so the proxy fill trailed the verified
         /// frontier by `lead`: the guest verified chain sat one tick behind and ChainBreak spammed
         /// ("host proactive-fill is ~1 tick behind"). Filling ahead lets CanAdvanceTick pass without
@@ -174,10 +174,10 @@ namespace xpTURN.Klotho.Network
                     if (_engine != null && _engine.HasCommand(t, info.PlayerId))
                         continue;
                     _commandFactory.PopulateEmpty(_emptyCommandCache, info.PlayerId, t);
-                    // _emptyCommandCache reuse: ILockstepNetworkService.SendCommand exception.
+                    // _emptyCommandCache reuse: sent through BroadcastCommand, which does not pool-return it.
                     // proxy fill — carries host timing, must not vote for info.PlayerId.
                     _proxyTimingPending = true;
-                    SendCommand(_emptyCommandCache);
+                    BroadcastCommand(_emptyCommandCache);
                 }
 
                 // PredictedTickCount drives the disconnect timeout and counts FRAMES of proxy fill,
@@ -246,10 +246,10 @@ namespace xpTURN.Klotho.Network
                 if (_localTick >= injectStartTick)
                 {
                     _commandFactory.PopulateEmpty(_emptyCommandCache, info.PlayerId, _localTick);
-                    // _emptyCommandCache reuse: ILockstepNetworkService.SendCommand exception.
+                    // _emptyCommandCache reuse: sent through BroadcastCommand, which does not pool-return it.
                     // catchup proxy fill — carries host timing, must not vote for info.PlayerId.
                     _proxyTimingPending = true;
-                    SendCommand(_emptyCommandCache);
+                    BroadcastCommand(_emptyCommandCache);
                 }
             }
         }
@@ -262,7 +262,7 @@ namespace xpTURN.Klotho.Network
         /// </summary>
         private void HandleDisconnectedInputNeeded(int tick)
         {
-            // Host-only — pool is host-only managed. Also guards SendCommand inside
+            // Host-only — pool is host-only managed. Also guards BroadcastCommand inside
             // FillAndBroadcastDisconnectedRange from running on guests.
             if (!IsHost || _engine == null) return;
 
@@ -298,10 +298,10 @@ namespace xpTURN.Klotho.Network
             for (int t = fromTick; t <= toTick; t++)
             {
                 _commandFactory.PopulateEmpty(_emptyCommandCache, playerId, t);
-                // _emptyCommandCache reuse: ILockstepNetworkService.SendCommand exception.
+                // _emptyCommandCache reuse: sent through BroadcastCommand, which does not pool-return it.
                 // reactive range proxy fill — carries host timing, must not vote for playerId.
                 _proxyTimingPending = true;
-                SendCommand(_emptyCommandCache);
+                BroadcastCommand(_emptyCommandCache);
             }
         }
 
@@ -332,7 +332,7 @@ namespace xpTURN.Klotho.Network
                 }
                 // Carries host timing, must not vote for playerId (as the range fill above).
                 _proxyTimingPending = true;
-                SendCommand(command);
+                BroadcastCommand(command);
             }
             _presumedDropFill.Clear();
         }

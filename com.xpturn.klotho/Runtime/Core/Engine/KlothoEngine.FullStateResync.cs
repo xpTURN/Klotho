@@ -641,6 +641,8 @@ namespace xpTURN.Klotho.Core
         /// </summary>
         private void ResetTransientSyncStateAfterFullState(int tick)
         {
+            for (int i = 0; i < _pendingCommands.Count; i++)
+                CommandPool.Return(_pendingCommands[i]);
             _pendingCommands.Clear();
             // State-jump watermark, NOT a promotion — does not call RecordVerifiedTick.
             // For corrective reset / resync, recording has already been truncated (StopRecording) BEFORE

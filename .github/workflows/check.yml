@@ -92,14 +92,14 @@ jobs:
           exit ${overall}
 
       # The console tools under Tools/ have no tests, so nothing else compiles them; building them
-      # here fails the check when an API change breaks one. Tools/PhysicsDeterminismProbe does not
-      # build at the moment and is not listed.
+      # here fails the check when an API change breaks one.
       - name: Build tools
         run: |
           set -euo pipefail
           tools=(
             "Tools/RtsNavBench/RtsNavBench.csproj"
             "Tools/DeterminismVerification/DeterminismVerification.csproj"
+            "Tools/PhysicsDeterminismProbe/PhysicsDeterminismProbe.csproj"
           )
           for proj in "${tools[@]}"; do
             name="$(basename "$(dirname "${proj}")")"

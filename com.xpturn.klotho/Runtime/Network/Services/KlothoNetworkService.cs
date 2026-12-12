@@ -452,9 +452,9 @@ namespace xpTURN.Klotho.Network
         // each tick from the engine and stamped into CommandMessage.SenderAdvantage.
         private int _localAdvantage;
 
-        // Set immediately before a proxy-fill SendCommand (host filling for a
+        // Set immediately before a proxy-fill BroadcastCommand (host filling for a
         // disconnected / catching-up player) so the broadcast carries IsProxyTiming and receivers
-        // skip the timing vote. Consumed (cleared) inside SendCommand.
+        // skip the timing vote. Consumed (cleared) inside BroadcastCommand.
         private bool _proxyTimingPending;
 
         // CommandMessage.TimingFlags bit0.
@@ -1211,6 +1211,15 @@ namespace xpTURN.Klotho.Network
         }
 
         public void SendCommand(ICommand command)
+        {
+            BroadcastCommand(command);
+            // Serialized and self-processed into a fresh copy: the instance is no longer read here.
+            CommandPool.Return(command);
+        }
+
+        // Sends without returning the instance — for the service's own reused cache and
+        // buffer-held predictions.
+        private void BroadcastCommand(ICommand command)
         {
             int cmdSize = command.GetSerializedSize();
             var cmdBuf = StreamPool.GetBuffer(cmdSize);

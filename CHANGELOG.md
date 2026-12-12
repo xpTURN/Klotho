@@ -1,5 +1,65 @@
 # Changelog
 
+## [0.19.5] - 2026-12-12
+
+### Fixed
+
+- **A peer-to-peer rollback no longer drops the predictions below the tick it rolls back to.** A rollback cleared
+  every prediction a peer held and predicted again only the ticks it ran again. The state below the rollback tick
+  stayed as those predictions had made it, but when another player's real command for such a tick arrived later there
+  was no prediction left to compare it with: no rollback followed, and the peer verified the tick it had run on the
+  prediction. This happened whenever two remote players' commands reached a peer late by different amounts — a host
+  that stalls while a late joiner connects, or guests on links that the extra delay does not cover — as the shallower
+  rollback dropped the deeper player's predictions. The sync check reported a desync, which a rollback below the
+  verified tick or a full state resync repaired, and at worst the peers ended in different states. A rollback now
+  keeps the predictions between the verified tick and the rollback tick, so a late command is compared with the
+  prediction that ran there and rolls the peer back when they differ; it still drops the predictions of the ticks
+  it runs again and those at or below the verified tick. `IKlothoEngine.PredictionAccuracy` now counts a kept
+  prediction when its real command arrives.
+- **Predicted commands go back to the command pool.** The engine fills a player's missing input with a predicted
+  command taken from `CommandPool` and never handed it back: once the pool ran dry, every prediction allocated a new
+  command, and in Debug builds and the Unity editor the pool's ownership check held each one until the session ended.
+  A peer-to-peer peer now returns a prediction when it leaves the pending list — compared with the real command,
+  dropped by a rollback, or cleared by a full state, a late join or a spectator reset — and a server-driven client
+  and a spectator return theirs after the tick that ran them. The per-tick command sorts no longer allocate. A system
+  that keeps a command after `ICommandSystem.OnCommand` returns now reads another tick's values; copy what it needs.
+- **Sent commands go back to the command pool.** The peer-to-peer network service never returned a command it sent —
+  the game's command passed to `InputCommand`, an empty command filling ticks that a rise of the extra delay skipped,
+  or the host's `PlayerJoinCommand` for a late joiner — and the engine never returned a confirmed command it dropped
+  because it already held one for that tick and player. Both were left to the garbage collector, and in Debug builds
+  and the Unity editor the pool's ownership check held each one until the session ended. The service now returns a
+  command to `CommandPool` once it has serialized it and processed its own copy, and the engine returns a dropped
+  duplicate. A command made with `new` and passed to `InputCommand` now meets the ownership check in those builds: it
+  stays out of the pool, and a logger set with `CommandPool.SetDiagnosticLogger` reports it.
+
+### Tests
+
+- **A rollback keeps the predictions below the tick it rolls back to.** One hundred twenty-six new dotnet tests; on
+  0.19.4 forty-six fail. With a host that stalls while a late joiner connects and with guests on links of different
+  lengths, no peer reports a desync, rolls back below the tick it verified or requests a full state, and the peers end
+  in the same state. Over 3,000-frame matches in which a guest stays, leaves or stops its loop, no peer reports a
+  desync, and the prediction list never holds a tick and player twice or a prediction at or below the verified tick.
+  A rollback keeps exactly the predictions between the verified tick and its own, and allocates the same with more
+  of them kept.
+- **Predicted commands go back to the command pool.** Thirteen new dotnet tests; without the change the nine that
+  run fail. Over 4,000-frame peer-to-peer, server-driven and spectator matches, a few command instances serve every
+  prediction and none goes back to the pool twice. A full state, a late join and a spectator reset hand back the
+  predictions they clear. The per-tick sorts make no comparison delegate, allocate nothing and keep the order
+  `List.Sort` gives.
+- **Sent commands go back to the command pool.** Ten new dotnet tests; without the change seven fail. Over 4,000-frame
+  peer-to-peer matches the pool hands the commands the game sends back to it, so the game sees at most one instance
+  for every ten sends. The empty commands that fill skipped ticks, the host's `PlayerJoinCommand` and a duplicate
+  dropped on arrival or in a catch-up go back to the pool. The empty command the network service reuses for its own
+  fills never reaches the pool or an input buffer, and no command goes back twice.
+
+### Tooling
+
+- **`Tools/PhysicsDeterminismProbe` builds again.** It compiles the package's deterministic math, geometry and
+  physics sources for .NET 8 and for .NET Framework 4.7.2, so the same code runs under CoreCLR and under the Mono
+  runtime that Unity ships, and the two outputs are compared bit for bit. Since `FPHash` gained its `FixedString32`
+  and `FixedString64` overloads the probe had not compiled; it now links the file that defines them, and CI builds
+  it. Re-run against the Mono of Unity 6000.0, 6000.3 and 6000.6: every line is identical to CoreCLR.
+
 ## [0.19.4] - 2026-12-11
 
 ### Tooling

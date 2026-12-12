@@ -352,6 +352,8 @@ namespace xpTURN.Klotho.Core
             _lateSystemCommandFloorTick = tick;
             _accumulator = 0;
             _inputBuffer.Clear();
+            for (int i = 0; i < _pendingCommands.Count; i++)
+                CommandPool.Return(_pendingCommands[i]);
             _pendingCommands.Clear();
             if (_simulation is xpTURN.Klotho.ECS.EcsSimulation ecsSim)
                 ecsSim.ClearSnapshots();
@@ -415,6 +417,9 @@ namespace xpTURN.Klotho.Core
 
             _eventCollector.BeginTick(CurrentTick);
             _simulation.Tick(_tickCommandsCache);
+            // Every command of a predicted tick is a prediction, and nothing reads them after the tick.
+            for (int i = 0; i < _tickCommandsCache.Count; i++)
+                CommandPool.Return(_tickCommandsCache[i]);
 
             _eventBuffer.ClearTick(CurrentTick);
             for (int ei = 0; ei < _eventCollector.Count; ei++)

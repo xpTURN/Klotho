@@ -285,8 +285,8 @@ namespace xpTURN.Klotho.Network
             for (int tick = firstOwnTick; tick <= prefillEnd; tick++)
             {
                 _commandFactory.PopulateEmpty(_emptyCommandCache, LocalPlayerId, tick);
-                // _emptyCommandCache reuse: ILockstepNetworkService.SendCommand exception.
-                SendCommand(_emptyCommandCache);
+                // _emptyCommandCache reuse: sent through BroadcastCommand, which does not pool-return it.
+                BroadcastCommand(_emptyCommandCache);
             }
             engine?.SetLateJoinPrefillEnd(prefillEnd);
             _logger?.KInformation($"[KlothoNetworkService][Reconnect] Own commands start past the host's stand-in: tick={currentTick}, joinTick={joinTick}, firstOwnTick={firstOwnTick}, prefillEnd={prefillEnd}, standInEnd={standInEnd}");

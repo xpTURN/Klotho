@@ -82,7 +82,7 @@ namespace xpTURN.Klotho.Core
             // 2. Run simulation.
             _logger?.KDebug($"[KlothoEngine][SD] ServerTick: CurrentTick={CurrentTick}, frame.Tick before={_simulation.CurrentTick}, cmds={commands.Count}");
             _eventCollector.BeginTick(CurrentTick);
-            commands.Sort(s_commandComparer);
+            CommandSort.Sort(commands, s_commandComparer);
 
             // 3. Record replay (optional) — recorded AFTER the sort: replay re-runs the recorded byte
             // order without re-sorting, so the recorded order must equal the executed (sorted) order,

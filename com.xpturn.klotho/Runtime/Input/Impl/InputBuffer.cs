@@ -701,12 +701,12 @@ namespace xpTURN.Klotho.Input
             {
                 foreach (var cmd in tickCommands.Values)
                     _commandListCache.Add(cmd);
-                _commandListCache.Sort(s_playerCommandComparer);
+                CommandSort.Sort(_commandListCache, s_playerCommandComparer);
             }
             // System commands (deterministic order by OrderKey)
             if (_systemCommands.TryGetValue(tick, out var sysCmds))
             {
-                sysCmds.Sort(CompareSystemCommands);
+                CommandSort.Sort(sysCmds, s_systemCommandComparer);
                 for (int i = 0; i < sysCmds.Count; i++)
                     _commandListCache.Add(sysCmds[i]);
             }
@@ -723,8 +723,13 @@ namespace xpTURN.Klotho.Input
 
         // Single source of truth for system/reliable ordering (shared with KlothoEngine's
         // server-sim/replay comparer) — total-order key chain, see Core.CommandOrdering.
-        private static int CompareSystemCommands(ICommand a, ICommand b)
-            => Core.CommandOrdering.Compare(a, b);
+        private static readonly SystemCommandComparer s_systemCommandComparer = new();
+
+        private sealed class SystemCommandComparer : IComparer<ICommand>
+        {
+            public int Compare(ICommand a, ICommand b)
+                => Core.CommandOrdering.Compare(a, b);
+        }
     }
 
     /// <summary>

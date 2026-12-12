@@ -326,6 +326,8 @@ namespace xpTURN.Klotho.Core
             ApplyFullState(tick, stateData, stateHash, ApplyReason.LateJoin);
 
             _inputBuffer.Clear();
+            for (int i = 0; i < _pendingCommands.Count; i++)
+                CommandPool.Return(_pendingCommands[i]);
             _pendingCommands.Clear();
 
             _lastVerifiedTick = tick;
