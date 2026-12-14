@@ -44,9 +44,9 @@ func _exit_tree() -> void:
     remove_context_menu_plugin(_context_menu)
     remove_tool_menu_item(VISUALIZER_MENU)
     remove_tool_menu_item(STATICVIEWER_MENU)
-    if _vis:
+    if _can_run(_vis):
         _vis.Shutdown()
-    if _scviewer:
+    if _can_run(_scviewer):
         _scviewer.Shutdown()
     _tool = null
     _context_menu = null
@@ -54,7 +54,7 @@ func _exit_tree() -> void:
     _scviewer = null
 
 func _on_convert() -> void:
-    if _tool:
+    if _can_run(_tool):
         _tool.ConvertSelected()
 
 func _export_navmesh() -> void:
@@ -74,22 +74,38 @@ func _export_static_colliders() -> void:
     exporter.ExportStaticColliders()
 
 func _toggle_visualizer() -> void:
-    if _vis:
+    if _ensure_ready(_vis):
         _vis.ToggleActive()
 
 func _toggle_static_viewer() -> void:
-    if _scviewer:
+    if _ensure_ready(_scviewer):
         _scviewer.ToggleActive()
 
 func _forward_3d_gui_input(camera, event) -> int:
-    if _vis and _vis.IsActive():
+    if _can_run(_vis) and _vis.IsActive():
         return _vis.HandleInput(camera, event)
     return AFTER_GUI_INPUT_PASS
 
 func _forward_3d_force_draw_over_viewport(overlay) -> void:
-    if _vis and _vis.IsActive():
+    if _can_run(_vis) and _vis.IsActive():
         _vis.DrawLabels(overlay)
 
 func _process(delta) -> void:
-    if _vis:
+    if _can_run(_vis):
         _vis.OnProcess(delta)
+
+# False while the editor has failed to unload the C# assemblies: the tools are non-null placeholders then, and every
+# call into them is a script error. A later build that reloads makes them callable again.
+func _can_run(tool) -> bool:
+    if tool == null:
+        return false
+    var script = tool.get_script()
+    return script != null and script.can_instantiate()
+
+# A C# reload shuts the tools down (OnBeforeSerialize), so one is set up again when its menu is used.
+func _ensure_ready(tool) -> bool:
+    if not _can_run(tool):
+        return false
+    if not tool.IsReady():
+        tool.Init(self)
+    return true

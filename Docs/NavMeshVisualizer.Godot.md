@@ -22,6 +22,7 @@ An editor tool that visualizes a serialized `FPNavMesh` (`.bytes`) in the Godot 
 - Click the top menu **`Project > Tools > Klotho: NavMesh Visualizer`** to toggle it.
 - When on, an **`FPNavMesh`** dock appears on the right and the 3D viewport overlay and input become active.
 - Clicking again removes the dock and overlay and stops intercepting input (the editor returns to default behavior).
+- Building the C# project while the editor is open closes the tool. Open it again from the menu and load the file again.
 
 > While the tool is off it does not intervene in 3D viewport input/drawing at all.
 

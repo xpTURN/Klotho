@@ -31,7 +31,7 @@ namespace xpTURN.Klotho.Godot
 
         private void OnConvert(string[] paths)
         {
-            _tool?.ConvertSelected();
+            (_tool ??= new KlothoDataAssetConvertTool()).ConvertSelected();
         }
     }
 }

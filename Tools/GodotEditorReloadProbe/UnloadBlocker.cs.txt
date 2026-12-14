@@ -1,0 +1,19 @@
+// Copied into the project under test as UnloadBlocker.cs. While the file named by KLOTHO_UNLOAD_BLOCKER exists, a thread
+// of this assembly keeps running, so the Godot editor fails to unload the C# assemblies.
+using System;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Threading;
+
+internal static class UnloadBlocker
+{
+#pragma warning disable CA2255
+    [ModuleInitializer]
+#pragma warning restore CA2255
+    internal static void Start()
+    {
+        string flag = Environment.GetEnvironmentVariable("KLOTHO_UNLOAD_BLOCKER");
+        if (string.IsNullOrEmpty(flag) || !File.Exists(flag)) return;
+        new Thread(() => { while (File.Exists(flag)) Thread.Sleep(50); }) { IsBackground = true }.Start();
+    }
+}

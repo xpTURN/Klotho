@@ -25,6 +25,12 @@
     <ProjectReference Include="../../com.xpturn.klotho/Server~/xpTURN.Klotho.Runtime/xpTURN.Klotho.Runtime.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The DataAsset JSON reader is a separate assembly in Unity and part of the core DLL in the Godot addon; the
+         Server~ mirror leaves it out, so its sources are compiled into the tests. -->
+    <Compile Include="../../com.xpturn.klotho/Runtime/ECS/DataAsset/Json/**/*.cs" LinkBase="DataAssetJson" />
+  </ItemGroup>
+
   <!-- KlothoGenerator source generator: some tests declare their own [KlothoComponent] partial structs
        and rely on it to emit the IComponent members. In Unity the generator runs on the test asmdef;
        analyzers do not flow through ProjectReference, so it must be wired in explicitly here too. -->

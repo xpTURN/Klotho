@@ -12,7 +12,7 @@ namespace xpTURN.Klotho.Godot
 {
     [Tool]
     [GlobalClass]
-    public partial class GodotFPNavMeshVisualizer : RefCounted
+    public partial class GodotFPNavMeshVisualizer : RefCounted, ISerializationListener
     {
         private const float LabelMaxDist = 40f;
 
@@ -85,6 +85,13 @@ namespace xpTURN.Klotho.Godot
             _dock = null;
         }
 
+        public bool IsReady() => _dock != null;
+
+        // A C# reload restores only the fields Godot can store, so the tool closes while its state is still whole.
+        public void OnBeforeSerialize() => Shutdown();
+
+        public void OnAfterDeserialize() { }
+
         public bool IsActive() => _active;
 
         public void ToggleActive()
@@ -113,6 +120,8 @@ namespace xpTURN.Klotho.Godot
 #pragma warning disable CS0618
             _plugin.RemoveControlFromDocks(_dockScroll);
 #pragma warning restore CS0618
+            // Godot 4.6 frees the dock it wraps around the control without taking the control out first.
+            _dockScroll.GetParent()?.RemoveChild(_dockScroll);
             _active = false;
             _plugin.UpdateOverlays();
         }

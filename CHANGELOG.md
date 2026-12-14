@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.19.6] - 2026-12-14
+
+### Fixed
+
+- **Converting a DataAsset JSON in the Godot editor no longer breaks C# reloading.** After one use of *Klotho: Convert
+  DataAsset JSON -> bytes*, the next C# build ended in `.NET: Failed to unload assemblies`, and the editor had to be
+  restarted. Json.NET looked up a string converter for each project type, and .NET's type descriptor cache then kept
+  those types, and so the project's assemblies, alive. The DataAsset JSON reader now skips that lookup for types the
+  editor can unload. Games, dedicated servers and Unity read as before.
+- **The Godot editor plugin no longer logs an error every frame after a failed C# reload.** It calls its C# tools only
+  while their scripts can run, and they work again once a later build reloads. Reported by @Muteless in #25.
+- **The Godot editor tools work after a C# build.** A reload left the NavMesh Visualizer and the Static Collider Viewer
+  without their state: their menus and buttons threw, and their docks and overlays could stay until the editor was
+  restarted. They now close before the reload, and the menu opens them again. The FileSystem menu's JSON conversion,
+  which did nothing after a failed reload and a later successful one, works there too.
+- **The NavMesh Visualizer and the Static Collider Viewer open again after being closed on Godot 4.6.** That version
+  frees a plugin's control along with the dock it removes; the tools now take theirs back first.
+
+### Tests
+
+- **DataAsset JSON leaves a collectible load context free to unload.** Eight new dotnet tests; without the change the
+  three that read JSON and unload fail. The other checks pin that such a context picks the same JSON contracts and
+  gives the same output as the default one.
+
+### Tooling
+
+- **`Tools/check-godot-editor-reload.sh`** drives the Godot editor tools in a headless editor through closing and
+  reopening, C# builds, and a failed unload, and checks the docks, the overlays and the log after each step.
+
 ## [0.19.5] - 2026-12-12
 
 ### Fixed

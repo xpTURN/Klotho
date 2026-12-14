@@ -90,7 +90,7 @@ An **editor** tool (menu + dock) that loads exported static colliders and draws 
 1. Toggle **`Project > Tools > Klotho: Static Collider Viewer`** → an **`FPStaticColliders`** dock appears on the right and an overlay is attached under the edited scene root. (A 3D scene must be open.)
 2. In the dock, enter the `.bytes` `res://` path produced by `Klotho: Export Static Colliders` (e.g. `res://<scene>.StaticColliders.bytes`) and click **`Load`** (**`Unload`** clears).
 3. **`Shape`** / **`AABB`** checkboxes toggle the wireframe / bounds; the collider count is shown.
-4. Toggle the menu again to remove the dock and overlay.
+4. Toggle the menu again to remove the dock and overlay. Building the C# project while the editor is open also closes the tool; open it again from the menu and load the file again.
 
 > Wire-only — it needs no 3D input/label forwarding (simpler than the NavMesh tool). The overlay `MeshInstance3D` is a temporary node under the edited scene root (`owner=null`, freed on toggle-off), so it is not serialized into the scene.
 

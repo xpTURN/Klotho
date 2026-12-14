@@ -19,7 +19,7 @@ namespace xpTURN.Klotho.Godot
 {
     [Tool]
     [GlobalClass]
-    public partial class GodotFPStaticColliderViewer : RefCounted
+    public partial class GodotFPStaticColliderViewer : RefCounted, ISerializationListener
     {
         public Color ShapeColor = new Color(0f, 0.8f, 1f, 0.8f);
         public Color AabbColor = new Color(0f, 1f, 0f, 0.3f);
@@ -55,6 +55,13 @@ namespace xpTURN.Klotho.Godot
             _dock = null;
         }
 
+        public bool IsReady() => _dock != null;
+
+        // A C# reload restores only the fields Godot can store, so the tool closes while its state is still whole.
+        public void OnBeforeSerialize() => Shutdown();
+
+        public void OnAfterDeserialize() { }
+
         public bool IsActive() => _active;
 
         public void ToggleActive()
@@ -79,6 +86,8 @@ namespace xpTURN.Klotho.Godot
 #pragma warning disable CS0618
             _plugin.RemoveControlFromDocks(_dock);
 #pragma warning restore CS0618
+            // Godot 4.6 frees the dock it wraps around the control without taking the control out first.
+            _dock.GetParent()?.RemoveChild(_dock);
             _active = false;
         }
 
