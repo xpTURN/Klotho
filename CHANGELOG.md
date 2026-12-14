@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.19.7] - 2026-12-15
+
+### Fixed
+
+- **The Static Collider Viewer no longer logs an error on C# builds in the Godot editor.** When it had not been opened
+  since the previous build, a build logged `ObjectDisposedException … 'Godot.LineEdit'`: closing the tool before a
+  reload freed its dock but kept references to the controls in it, and the next reload tried to save them. The tools
+  kept working. Introduced in 0.19.6.
+
+### Tooling
+
+- **`Tools/check-godot-editor-reload.sh`** has a new scenario, `idle`: C# builds in a row without opening the tools in
+  between.
+
 ## [0.19.6] - 2026-12-14
 
 ### Fixed

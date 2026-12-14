@@ -8,6 +8,7 @@
 #
 #   reopen   open, close, open again, Load, disable and enable the plugin — no reload
 #   reload   three C# builds with the tools open, a DataAsset JSON conversion before each — every unload succeeds
+#   idle     C# builds in a row without opening the tools in between, before and after using them
 #   failed   an unload that fails (a thread keeps the assembly alive), then one that succeeds
 #   convert  Samples/GodotSdSample: conversion, build, conversion
 #
@@ -45,14 +46,14 @@ SCENARIOS=()
 KEEP=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    reopen|reload|failed|convert) SCENARIOS+=("$1") ;;
+    reopen|reload|idle|failed|convert) SCENARIOS+=("$1") ;;
     --keep) KEEP=1 ;;
     -h|--help) sed -n '3,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
   esac
   shift
 done
-[ ${#SCENARIOS[@]} -gt 0 ] || SCENARIOS=(reopen reload failed convert)
+[ ${#SCENARIOS[@]} -gt 0 ] || SCENARIOS=(reopen reload idle failed convert)
 
 GODOTS=()
 if [ -n "${GODOT_PATH:-}" ]; then
@@ -201,6 +202,19 @@ scenario_reload() {
   open_both
 }
 
+scenario_idle() {
+  rebuild ok
+  step state "$NONE tools=live"
+  rebuild ok
+  step state "$NONE tools=live"
+  open_both
+  rebuild ok
+  step state "$NONE tools=live"
+  rebuild ok
+  step state "$NONE tools=live"
+  open_both
+}
+
 scenario_failed() {
   open_both
   rebuild fail
@@ -232,6 +246,7 @@ run_scenario() {  # <godot> <label> <scenario>
   BLOCKER="$dir/blocker"
   case "$name" in
     reload) unloads=3 ;;
+    idle) unloads=4 ;;
     failed) unloads=2; failures=1 ;;
     convert) unloads=1; sample=GodotSdSample; json=Data/SdAssets.json ;;
   esac

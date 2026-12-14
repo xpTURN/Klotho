@@ -51,8 +51,13 @@ namespace xpTURN.Klotho.Godot
         public void Shutdown()
         {
             if (_active) Deactivate();
-            _dock?.QueueFree();
+            _dock?.QueueFree();   // frees its controls too
             _dock = null;
+            // A C# reload saves every field, and saving a freed control throws.
+            _pathField = null;
+            _showShape = null;
+            _showAABB = null;
+            _info = null;
         }
 
         public bool IsReady() => _dock != null;
