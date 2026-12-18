@@ -186,6 +186,7 @@ namespace xpTURN.Klotho.Network
             _logger?.KInformation($"[KlothoNetworkService] FullStateResponse received: tick={msg.Tick}, size={msg.StateData?.Length ?? 0}");
             FullStateNewestHeldTick = msg.NewestHeldTick;
             OnFullStateReceived?.Invoke(msg.Tick, msg.StateData, msg.StateHash, msg.KindEnum);
+            bool applied = (_engine as KlothoEngine)?.LastFullStateApplied ?? true;
 
             // AFTER the apply — see the same ordering (and the reasoning) in
             // ServerDrivenClientService.HandleFullStateResponse. The invoke above is a plain event
@@ -237,12 +238,17 @@ namespace xpTURN.Klotho.Network
             // Guarded so a concurrent late-join (CatchingUp) is not downgraded.
             if (_expectingResyncFullState)
             {
-                _expectingResyncFullState = false;
                 if (_lateJoinState != LateJoinState.CatchingUp && _lateJoinState != LateJoinState.Active)
                     _lateJoinState = LateJoinState.Active;
-                // As after a reconnect. A concurrent late join's catch-up sends its own when it ends.
-                if (_lateJoinState == LateJoinState.Active)
-                    SendCatchupComplete(_engine.CurrentTick);
+                // A state the engine did not apply (the retreat guard skipped it) is not the one awaited: the wait
+                // goes on, and the marker goes with the state that is applied.
+                if (applied)
+                {
+                    _expectingResyncFullState = false;
+                    // As after a reconnect. A concurrent late join's catch-up sends its own when it ends.
+                    if (_lateJoinState == LateJoinState.Active)
+                        SendCatchupComplete(_engine.CurrentTick);
+                }
             }
         }
 

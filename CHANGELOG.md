@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.19.8] - 2026-12-18
+
+### Fixed
+
+- **A late joiner that leaves before its join tick no longer stalls a session without prediction.** Every peer
+  added the late joiner to the players it required at its join tick even after it had left, so with
+  `UsePrediction` off the session waited there for a command that never came. A peer-to-peer peer now leaves out a
+  late joiner the session no longer lists, as the join notification and a rollback already did.
+- **An in-session resync's `CatchupComplete` goes with the full state the guest applies.** A guest awaiting its
+  resync sent the marker on any full state it received, including one its retreat guard skipped, so the host took
+  the tick of a state the guest had not applied as its first own tick, and no marker followed the state it did
+  apply. The guest now keeps waiting after a skipped state and sends the marker once the awaited state is applied,
+  or when it gives the resync up, so the host's catch-up for it, which keeps its watchdog off that player, ends.
+- **A late joiner's verified chain no longer stops at its own commands below its command floor.** Until its join
+  command reached the input buffer, the chain required the late joiner's own commands at ticks before its join,
+  which the engine never takes, while the roster, the advance gate and prediction already left them out. The chain
+  now judges join ticks as they do, and so does the Debug chain-break log.
+- **`Stop` clears the rest of the session's state.** An engine reused for another session kept its last sent tick,
+  its late-join command floor and prefill end, the follow window, the catch-up match, a resync in flight and the
+  late system-command floor of the session before: the next session's first commands could be clamped above that
+  tick or floor, its bootstrap state taken as a resync, and its late system commands below the old floor skipped.
+  `Stop` now returns them to a new engine's values.
+
+### Tests
+
+- **Session edges.** Eighteen new dotnet tests; on 0.19.7 nine fail. A late joiner that leaves before its join
+  tick does not stall a session without prediction, and one that stays is in the roster at its join tick; a skipped
+  resync state keeps the guest waiting and the marker carries the tick of the state it applies; a guest that gives
+  its resync up ends the host's catch-up with or without a corrective reset; the verified chain passes the ticks
+  below a late joiner's own command floor; `Stop` clears the session's state.
+
 ## [0.19.7] - 2026-12-15
 
 ### Fixed

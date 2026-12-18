@@ -64,6 +64,23 @@ namespace xpTURN.Klotho.Core
                 _replaySystem.RecordTick(tick, _inputBuffer.GetCommandList(tick));
         }
 
+        // The verified chain's HasAllCommands: a player in _activePlayerIds is not required at a tick before its join
+        // tick, as IsBeforeJoinTick reads it — this peer's own is its command floor until the input buffer holds the
+        // join. GC-free.
+        private bool HasAllJoinedCommands(int tick)
+        {
+            if (!_inputBuffer.HasCommandForTick(tick))
+                return false;
+            for (int i = 0; i < _activePlayerIds.Count; i++)
+            {
+                int playerId = _activePlayerIds[i];
+                if (_inputBuffer.HasCommandForTick(tick, playerId) || IsBeforeJoinTick(tick, playerId))
+                    continue;
+                return false;
+            }
+            return true;
+        }
+
         private void TryAdvanceVerifiedChain()
         {
             int tick = _lastVerifiedTick + 1;
@@ -71,7 +88,7 @@ namespace xpTURN.Klotho.Core
             {
                 // The current roster may hold a late joiner past a rollback below its join tick; it is not
                 // required before that tick (HasAllJoinedCommands).
-                if (!_inputBuffer.HasAllJoinedCommands(tick, _activePlayerIds))
+                if (!HasAllJoinedCommands(tick))
                 {
                     OnChainAdvanceBreak?.Invoke();
 #if DEBUG || UNITY_EDITOR
@@ -121,7 +138,7 @@ namespace xpTURN.Klotho.Core
             for (int pi = 0; pi < _activePlayerIds.Count; pi++)
             {
                 int pid = _activePlayerIds[pi];
-                if (_inputBuffer.HasCommandForTick(tick, pid) || tick < _inputBuffer.JoinTickOf(pid)) continue;
+                if (_inputBuffer.HasCommandForTick(tick, pid) || IsBeforeJoinTick(tick, pid)) continue;
                 if (pi < 64) missingMask |= 1UL << pi;
                 if (!_disconnectedPlayerIds.Contains(pid))
                     anyMissingNotDisconnected = true;

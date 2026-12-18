@@ -2175,6 +2175,27 @@ namespace xpTURN.Klotho.Core
             // A late joiner's join tick belongs to this session; the next one may give the id to another player.
             _inputBuffer.ClearJoinTicks();
 
+            // This session's own sent ticks, late-join floor and prefill, follow window and catch-up match: the next
+            // session starts from a new engine's values.
+            _lastSentCmdTick = int.MinValue;
+            _sentTickAtCorrectiveReset = -1;
+            _lateJoinCommandFloorTick = 0;
+            _lateJoinPrefillEndTick = int.MinValue;
+            CloseFollowWindow();
+            _followWindowWarm = false;
+            _followWindowElapsedMs = 0f;
+            _followWindowTickCreditMs = 0f;
+            EndCatchupMatch();
+
+            // A resync in flight and the late system command floor: the next session's bootstrap state is not a
+            // resync or a late join, and its system commands roll back from its own floor.
+            _resyncState = ResyncState.None;
+            _resyncElapsedMs = 0f;
+            _resyncRetryCount = 0;
+            _expectingFullState = false;
+            _lastFullStateApplied = false;
+            _lateSystemCommandFloorTick = int.MinValue;
+
             _initialized = false;
         }
 
@@ -2194,8 +2215,9 @@ namespace xpTURN.Klotho.Core
 
         // The players required and predicted at tick: _activePlayerIds without a late joiner whose join tick is
         // after it, and with a late joiner whose join tick is that tick — its join command adds it to _activePlayerIds
-        // only when the tick runs, and its command there arrives as late as any other. GC-free — the list is reused,
-        // so read it before the next call.
+        // only when the tick runs, and its command there arrives as late as any other. Peer-to-peer, a late joiner the
+        // session no longer lists left before its join tick and nobody sends its inputs, so it stays out, as the join
+        // notification and a rollback leave it out. GC-free — the list is reused, so read it before the next call.
         private List<int> RosterAt(int tick)
         {
             _rosterAtTickCache.Clear();
@@ -2205,7 +2227,16 @@ namespace xpTURN.Klotho.Core
                 if (!IsBeforeJoinTick(tick, playerId))
                     _rosterAtTickCache.Add(playerId);
             }
+            int active = _rosterAtTickCache.Count;
             _inputBuffer.AddPlayersJoiningAt(tick, _rosterAtTickCache);
+            if (_simConfig.Mode != NetworkMode.ServerDriven && _networkService != null)
+            {
+                for (int i = _rosterAtTickCache.Count - 1; i >= active; i--)
+                {
+                    if (!IsListedPlayer(_networkService.Players, _rosterAtTickCache[i]))
+                        _rosterAtTickCache.RemoveAt(i);
+                }
+            }
             return _rosterAtTickCache;
         }
 

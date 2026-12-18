@@ -1349,6 +1349,14 @@ namespace xpTURN.Klotho.Network
         public void SendResyncFailureReport(int tick, ResyncFailureReason reason, long localHash, long remoteHash)
         {
             if (IsHost) return; // host handles its own state locally — reports are guest → host
+            // The engine gave up the resync this guest awaited: the host's catch-up for it ends with the marker, as on
+            // an applied state, and the wait ends. A concurrent late join's catch-up sends its own when it ends.
+            if (reason == ResyncFailureReason.RetryExhausted && _expectingResyncFullState)
+            {
+                _expectingResyncFullState = false;
+                if (_lateJoinState != LateJoinState.CatchingUp)
+                    SendCatchupComplete(_engine.CurrentTick);
+            }
             var msg = new ResyncFailureReportMessage
             {
                 PlayerId = LocalPlayerId,

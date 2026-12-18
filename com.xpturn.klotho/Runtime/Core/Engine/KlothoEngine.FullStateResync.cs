@@ -42,6 +42,10 @@ namespace xpTURN.Klotho.Core
         // HandleFullStateReceived (received outside Requested / expectingFullState state).
         // Exposed to the network-service telemetry emitter.
         private int _unexpectedFullStateDropCount;
+
+        // Whether the last full state received was applied: false when it was ignored or the retreat guard skipped it.
+        private bool _lastFullStateApplied;
+        internal bool LastFullStateApplied => _lastFullStateApplied;
         internal int UnexpectedFullStateDropCount => _unexpectedFullStateDropCount;
 
         // Local tick-0 state hash, for the bootstrap-FullState comparison in HandleFullStateReceived.
@@ -890,6 +894,7 @@ namespace xpTURN.Klotho.Core
 
         private void HandleFullStateReceived(int tick, byte[] stateData, long stateHash, FullStateKind kind)
         {
+            _lastFullStateApplied = false;
             bool isResync = _resyncState == ResyncState.Requested;
             bool isCorrectiveReset = kind == FullStateKind.CorrectiveReset;
 
@@ -955,6 +960,7 @@ namespace xpTURN.Klotho.Core
                 _logger?.KWarning($"[KlothoEngine][FullStateResync] apply skipped (retreat guard) at tick={tick}; awaiting timeout retry");
                 return;
             }
+            _lastFullStateApplied = true;
 
             // DerivativeRebuildFailed counts as matched here because it IS matched — the restored
             // state and its hash are sound, only this peer's out-of-hash derivative rebuild failed.
