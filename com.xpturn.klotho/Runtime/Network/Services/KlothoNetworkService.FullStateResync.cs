@@ -149,11 +149,12 @@ namespace xpTURN.Klotho.Network
             // path (HandleReconnectRequest). desync-resync clears the guest's input buffer and seeds
             // _lastVerifiedTick = servedTick-1, so the guest needs servedTick's other-player inputs
             // replayed or its verified chain stalls permanently at servedTick. The snapshot is served
-            // at the host's CurrentTick (above, via OnFullStateRequested), NOT msg.RequestTick — so
-            // the catchup starts there: LastSentTick = CurrentTick-1. IsReconnect=true skips the
+            // at the tick the engine took (above, via OnFullStateRequested) — the host's CurrentTick or,
+            // on a P2P host, the end of its verified ticks — NOT msg.RequestTick, so the catchup starts
+            // there: LastSentTick = servedTick-1. IsReconnect=true skips the
             // PlayerJoinCommand insertion (the peer is an existing player).
             //
-            // The host has also sent out or relayed commands for later ticks — a player whose lead is
+            // The host has also sent out or relayed commands for the served tick and later — a player whose lead is
             // longer than the host's, a late joiner's pre-join empty input, a pending PlayerJoinCommand —
             // and the guest cleared those too. They follow the full state in one batch, so the guest holds
             // them before it predicts those ticks; the verified batches repeat them and the guest keeps
@@ -168,15 +169,26 @@ namespace xpTURN.Klotho.Network
                 {
                     PeerId = peerId,
                     PlayerId = resyncPlayerId,
-                    LastSentTick = currentTick - 1,
+                    LastSentTick = ServedFullStateTickOr(currentTick) - 1,
                     JoinTick = joinTick,
                     CatchupEndTick = catchupRegistered ? CatchupEndTickFor(joinTick) : joinTick,
                     IsReconnect = true,
                     IsInSessionResync = true,
                 };
                 if (!catchupRegistered)
-                    SendHeldInputs(peerId, currentTick);
+                    SendHeldInputs(peerId, ServedFullStateTickOr(currentTick));
             }
+        }
+
+        // The tick of the full state the engine served in this call, which a P2P host may take below its current tick
+        // (the end of its verified ticks); currentTick when the engine served none at this tick.
+        private int ServedFullStateTickOr(int currentTick)
+        {
+            var engine = _engine as KlothoEngine;
+            if (engine == null || engine.LastServedFullStateAtTick != currentTick)
+                return currentTick;
+            int served = engine.LastServedFullStateTick;
+            return served >= 0 && served <= currentTick ? served : currentTick;
         }
 
         private void HandleFullStateResponse(FullStateResponseMessage msg)

@@ -161,6 +161,14 @@ namespace xpTURN.Klotho.Network.Tests
             Start(2, sim: new SimulationConfig { CatchupMaxTicksPerFrame = 5 }, session: () => new SessionConfig { LateJoinDelayTicks = 10 });
             foreach (var p in _h.AllPeers) p.Transport.LinkLatencyFrames = link;
             foreach (var p in _h.AllPeers) SendInputs(p);
+            // The test simulation's full state carries no tick: every peer sets it to the engine's tick after a state
+            // replaces its own, so its snapshots are keyed as the other peers' are.
+            foreach (var p in _h.AllPeers)
+            {
+                var q = p;
+                q.Engine.OnResyncCompleted += t => q.Simulation.AlignTick(q.Engine.CurrentTick);
+                q.Engine.OnMatchReset += r => q.Simulation.AlignTick(q.Engine.CurrentTick);
+            }
             for (int i = 0; i < 60; i++) _h.Tick();
             _log.Clear();
             return _h.Guests[0];

@@ -6,7 +6,7 @@ using xpTURN.Klotho.Input;
 
 namespace xpTURN.Klotho.Helper.Tests
 {
-    internal class TestSimulation : ISimulation, IParticipantSource
+    internal class TestSimulation : ISimulation, IParticipantSource, IFullStateHistory
     {
         private int _playerCount;
         public int CurrentTick { get; private set; }
@@ -310,6 +310,35 @@ namespace xpTURN.Klotho.Helper.Tests
         {
             long hash = GetStateHash();
             return (SerializeFullState(), hash);
+        }
+
+        /// <summary>
+        /// When true (default), with the deterministic hash on, the full state of a tick the snapshots still hold is
+        /// served from them. When false, the simulation serves none, as one that does not implement
+        /// <see cref="IFullStateHistory"/>: a host serves its current tick.
+        /// </summary>
+        public bool ServesHistory { get; set; } = true;
+
+        public bool TrySerializeFullStateAt(int tick, out byte[] data, out long hash)
+        {
+            data = null;
+            hash = 0;
+            if (!ServesHistory || !UseDeterministicHash || !_stateSnapshots.ContainsKey(tick))
+                return false;
+            int liveTick = CurrentTick;
+            long liveState = _deterministicState;
+            bool liveEnded = MatchEnded;
+            int liveWinner = MatchWinnerId;
+            var liveParticipants = _participants.ToArray();
+            Rollback(tick);
+            (data, hash) = SerializeFullStateWithHash();
+            CurrentTick = liveTick;
+            _deterministicState = liveState;
+            MatchEnded = liveEnded;
+            MatchWinnerId = liveWinner;
+            _participants.Clear();
+            _participants.AddRange(liveParticipants);
+            return true;
         }
 
         public void EmitSyncEvents() { }

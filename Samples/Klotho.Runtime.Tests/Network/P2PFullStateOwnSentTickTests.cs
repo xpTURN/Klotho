@@ -732,6 +732,9 @@ namespace xpTURN.Klotho.Network.Tests
         {
             const int latencyAt = 100, requestAt = 120;
             StartWithALateJoiner("alt", "alt");
+            // The host serves its current tick, as with a simulation that keeps no full-state history: a state served
+            // at the end of its verified ticks holds the late joiner's commands up to that tick.
+            Host.Simulation.ServesHistory = false;
             var served = WatchTheHostServe(_late);
             var received = WatchTheFullStates(_late.Transport);
 
@@ -814,6 +817,9 @@ namespace xpTURN.Klotho.Network.Tests
         {
             const int latencyAt = 100, requestAt = 120;
             StartWithALateJoiner("alt", "alt");
+            // The host serves its current tick, as with a simulation that keeps no full-state history: a state served
+            // at the end of its verified ticks holds the late joiner's commands up to that tick.
+            Host.Simulation.ServesHistory = false;
             int playerId = _late.LocalPlayerId;
             int sentAtRequest = int.MinValue;
             bool hostLackedTheTicksBelowTheFullState = false;

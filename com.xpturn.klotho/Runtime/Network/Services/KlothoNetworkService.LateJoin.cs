@@ -430,15 +430,16 @@ namespace xpTURN.Klotho.Network
             {
                 PeerId = peerId,
                 PlayerId = newPlayerId,
-                // The FullState is served at the host's CurrentTick, which is a START-of-tick snapshot
-                // (state after CurrentTick-1, still needs CurrentTick's input to advance). The joiner
-                // restores CurrentTick and re-executes that tick during catchup, so it needs that tick's
+                // The FullState is served at the tick the engine took (the host's CurrentTick or, on a P2P
+                // host, the end of its verified ticks), which is a START-of-tick snapshot (state after
+                // servedTick-1, still needs servedTick's input to advance). The joiner
+                // restores servedTick and re-executes that tick during catchup, so it needs that tick's
                 // other-player inputs replayed — otherwise it runs the tick with empty input and its
                 // verified chain diverges/stalls at the served tick. Backfill therefore starts AT the
-                // served tick: LastSentTick = CurrentTick-1 (the send loop uses LastSentTick+1). This
+                // served tick: LastSentTick = servedTick-1 (the send loop uses LastSentTick+1). This
                 // matches the reconnect / desync-resync paths (KlothoNetworkService.Reconnect.cs,
                 // KlothoNetworkService.FullStateResync.cs) which enforce the same contract.
-                LastSentTick = _engine.CurrentTick - 1,
+                LastSentTick = ServedFullStateTickOr(_engine.CurrentTick) - 1,
                 JoinTick = joinTick,
                 // The existing players' input reaches past the join tick when their lead is longer than
                 // LateJoinDelayTicks, and it was sent before the joiner connected.

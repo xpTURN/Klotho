@@ -48,6 +48,11 @@ namespace xpTURN.Klotho.Core
         internal bool LastFullStateApplied => _lastFullStateApplied;
         internal int UnexpectedFullStateDropCount => _unexpectedFullStateDropCount;
 
+        // The tick of the last full state this host served, and its current tick then. The network service registers
+        // the requester's catch-up from the served tick.
+        internal int LastServedFullStateTick { get; private set; } = -1;
+        internal int LastServedFullStateAtTick { get; private set; } = -1;
+
         // Local tick-0 state hash, for the bootstrap-FullState comparison in HandleFullStateReceived.
         // 0 = unavailable (see where it is written), and the comparison is then skipped.
         private long _bootstrapStateHash;
@@ -952,9 +957,9 @@ namespace xpTURN.Klotho.Core
             {
                 // Retreat guard rejected the state — NOTHING was applied. Skip all post-processing
                 // (clearing input history here would stall the chain with the state unapplied,
-                // and re-arm the retry path: the host replies with its CurrentTick,
-                // so a timeout retry (~5s ≈ 200 ticks later) overtakes _lastVerifiedTick and
-                // passes the guard.
+                // and re-arm the retry path: the host replies with its CurrentTick, or a P2P host
+                // with the end of its verified ticks, which lies past every tick this guest verified,
+                // so a timeout retry (~5s ≈ 200 ticks later) passes the guard.
                 if (isResync)
                     _resyncState = ResyncState.Requested;
                 _logger?.KWarning($"[KlothoEngine][FullStateResync] apply skipped (retreat guard) at tick={tick}; awaiting timeout retry");
@@ -1060,6 +1065,25 @@ namespace xpTURN.Klotho.Core
         {
             if (!_networkService.IsHost) return;
 
+            LastServedFullStateAtTick = CurrentTick;
+
+            // A P2P host's ticks past its verified tick ran on predicted inputs — of the requester above all, whose
+            // commands reach it a link late. It serves the state at the end of its verified ticks when the simulation
+            // still holds it and it lies within half the rollback window: the requester's commands from that tick on
+            // then reach every peer within its rollback window.
+            int verifiedEnd = _lastVerifiedTick + 1;
+            if (_simConfig.Mode == NetworkMode.P2P
+                && verifiedEnd < CurrentTick
+                && CurrentTick - verifiedEnd <= _simConfig.MaxRollbackTicks / 2
+                && _simulation is IFullStateHistory history
+                && history.TrySerializeFullStateAt(verifiedEnd, out byte[] verifiedData, out long verifiedHash))
+            {
+                LastServedFullStateTick = verifiedEnd;
+                _networkService.SendFullStateResponse(peerId, verifiedEnd, verifiedData, verifiedHash);
+                _logger?.KWarning($"[KlothoEngine][FullStateResync] FullState sent: peer={peerId}, servedTick={verifiedEnd}, currentTick={CurrentTick}, requestTick={requestTick}, size={verifiedData.Length}");
+                return;
+            }
+
             // Reuse the serialized result for the same tick (caching)
             if (_cachedFullStateTick != CurrentTick)
             {
@@ -1069,14 +1093,14 @@ namespace xpTURN.Klotho.Core
                 _cachedFullStateTick = CurrentTick;
             }
 
+            LastServedFullStateTick = CurrentTick;
             _networkService.SendFullStateResponse(peerId, CurrentTick, _cachedFullState, _cachedFullStateHash);
 
-            // requestTick is logged, never acted on: the state is always served from CurrentTick
-            // (provider invariant — the requester's catchup is computed from the served tick, not
-            // the asked-for one). Its meaning varies by caller, so it is not a "divergence tick":
-            // an SD desync sends the diverged tick, a retry sends the verified frontier, a P2P
-            // guest sends its own CurrentTick. servedTick - requestTick shows how far behind the
-            // requester was.
+            // requestTick is logged, never acted on: the state is served from the host's own ticks (provider
+            // invariant — the requester's catchup is computed from the served tick, not the asked-for one). Its
+            // meaning varies by caller, so it is not a "divergence tick": an SD desync sends the diverged tick, a
+            // retry sends the verified frontier, a P2P guest sends its own CurrentTick. servedTick - requestTick
+            // shows how far behind the requester was.
             _logger?.KWarning($"[KlothoEngine][FullStateResync] FullState sent: peer={peerId}, servedTick={CurrentTick}, requestTick={requestTick}, size={_cachedFullState.Length}");
         }
 

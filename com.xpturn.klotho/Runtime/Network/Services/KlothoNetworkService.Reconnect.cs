@@ -1141,8 +1141,8 @@ namespace xpTURN.Klotho.Network
             // 9. Register cold-start catchup so SpectatorInputMessage batches flow to the reconnecting peer.
             //    JoinTick = CurrentTick (immediate — existing PlayerId, no PlayerJoinCommand).
             //    IsReconnect=true skips OnLateJoinPlayerAdded (= PlayerJoinCommand insertion).
-            //    LastSentTick = currentTick - 1 so the catchup batch starts at currentTick
-            //    (= FullStateTick). Reconnect receiver's _lastVerifiedTick lands at FullStateTick - 1,
+            //    LastSentTick = FullStateTick - 1 so the catchup batch starts at FullStateTick (the
+            //    host's currentTick or, on a P2P host, the end of its verified ticks). Reconnect receiver's _lastVerifiedTick lands at FullStateTick - 1,
             //    so it needs FullStateTick's quorum to advance — but the receiver is still in
             //    _activePlayerIds (unlike a brand-new LateJoin player), so without this off-by-one
             //    fix the catchup misses sending FullStateTick's [other-player inputs] entirely and
@@ -1162,7 +1162,7 @@ namespace xpTURN.Klotho.Network
             {
                 PeerId = peerId,
                 PlayerId = msg.PlayerId,
-                LastSentTick = currentTick - 1,
+                LastSentTick = ServedFullStateTickOr(currentTick) - 1,
                 JoinTick = joinTick,
                 CatchupEndTick = CatchupEndTickFor(joinTick),
                 IsReconnect = true,

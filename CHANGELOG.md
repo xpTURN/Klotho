@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.19.9] - 2026-12-19
+
+### Fixed
+
+- **A peer-to-peer host no longer serves an in-session resync or a late join a state holding its predictions.** The
+  host serialized its current tick, which can run past its verified ticks on predicted inputs, above all of the
+  requester, whose commands reach it a link late. Once the real commands came, the host rolled back below the
+  served tick and the requester, holding no snapshots there, could not: their states diverged, and a second resync
+  followed. The host now serves the state at the end of its verified ticks when its simulation still holds it and
+  it lies within half the rollback window, and the requester's catch-up starts there, the commands the host holds
+  from that tick with it. A reconnect and a spectator's request take the same state.
+
+### Added
+
+- **`IFullStateHistory`**, an optional interface for an `ISimulation` that can serialize the full state of a tick
+  it holds a rollback snapshot of. `EcsSimulation` implements it. A simulation that does not is served at the
+  host's current tick, as before.
+
+### Tests
+
+- **A resync's and a late join's served state.** Twenty new dotnet tests; on 0.19.8 fifteen fail and two need the
+  new interface. A resync and a late join on a link the host's verified tick lags behind leave no desync and are
+  served at the end of the host's verified ticks, past every tick the requester verified, and a resync's requester
+  gets the held commands from that tick on; `EcsSimulation` serves a past tick with its hash and keeps its live
+  state. Tests that rely on a state served at the current tick serve it so, and the resync marker tests set the
+  test simulation's tick after a state replaces it.
+
 ## [0.19.8] - 2026-12-18
 
 ### Fixed

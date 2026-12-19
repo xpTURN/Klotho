@@ -13,7 +13,7 @@ namespace xpTURN.Klotho.ECS
     /// ISimulation implementation — owns Frame + SystemRunner.
     /// Can be injected via the ISimulation interface without modifying KlothoEngine code.
     /// </summary>
-    public class EcsSimulation : ISimulation, IParticipantSource
+    public class EcsSimulation : ISimulation, IParticipantSource, IFullStateHistory
     {
         private IKLogger _logger;
         private readonly FrameLayout _layout;
@@ -682,6 +682,29 @@ namespace xpTURN.Klotho.ECS
             _ringBuffer.SaveFrame(_frame.Tick, _frame);
             if (_snapshotParticipants.Count > 0)
                 _ringBuffer.SaveSystemState(_frame.Tick, _snapshotParticipants);
+        }
+
+        // The live state while TrySerializeFullStateAt serializes a ring tick; made on its first call and reused.
+        private Frame _historyLiveFrame;
+        private byte[] _historyLiveSystemState;
+
+        /// <summary>
+        /// Serializes the full state the ring holds for <paramref name="tick"/>: the live frame and system state are
+        /// set aside, the ring tick is restored and serialized, and the live state is put back.
+        /// </summary>
+        public bool TrySerializeFullStateAt(int tick, out byte[] data, out long hash)
+        {
+            data = null;
+            hash = 0;
+            if (!_ringBuffer.HasFrame(tick, _frame.Tick))
+                return false;
+            if (_historyLiveFrame == null)
+                _historyLiveFrame = new Frame(Layout, null);
+            CaptureStateTo(_historyLiveFrame, ref _historyLiveSystemState);
+            Rollback(tick);
+            (data, hash) = SerializeFullStateWithHash();
+            RestoreStateFrom(_historyLiveFrame, _historyLiveSystemState);
+            return true;
         }
 
         public bool HasSnapshot(int tick)
