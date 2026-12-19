@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.19.10] - 2026-12-19
+
+### Fixed
+
+- **A peer-to-peer host no longer confirms a dropped player's slots with commands no peer ran.** With the quorum-miss
+  watchdog off, a player that leaves for good is dropped only when the transport times out. Until then every peer
+  ran the player's slots on its prediction — its last continuous command, then the empty command — but the host
+  filled them with empty commands. Past the rollback window the peers could not roll back: they reported desyncs
+  and asked for full states, or, past every window, held a state the verified commands do not give, so a replay
+  of them diverged. The host now fills the slots below the tick it learned of the drop with that prediction, and
+  tells the guests of the drop after that fill, so a guest never runs those slots on the empty command.
+
+### Tests
+
+- **A dropped player's fill with the watchdog off.** Eighty-eight new dotnet tests; on 0.19.9 fifty-eight fail. A
+  drop heard after the leave takes no peer back past its rollback window, every peer verifies the commands it ran
+  and those run again give its state, the fill is the prediction, with the watchdog on nothing changes, and a guest
+  told of the drop already holds the fill below it, so a rollback it takes then runs no slot below the drop empty.
+
 ## [0.19.9] - 2026-12-19
 
 ### Fixed

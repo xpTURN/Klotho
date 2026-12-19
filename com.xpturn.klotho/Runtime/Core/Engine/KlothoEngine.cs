@@ -2484,11 +2484,13 @@ namespace xpTURN.Klotho.Core
         }
 
         // Prediction for a missing player's input. A confirmed-disconnected peer
-        // (_disconnectedPlayerIds — populated on guests via propagation) has its slot
-        // filled by the host with empty (and sealed); predict empty to match so the host's empty
+        // (_disconnectedPlayerIds — populated on guests via propagation) has its slots from the tick
+        // the host learned of the drop on filled by the host with empty; predict empty to match so the host's empty
         // fill does not mismatch a repeat-last prediction and force a rollback every tick for the
         // whole disconnect window, which also pollutes the reactive DynamicInputDelay
-        // escalation. Speculative only: the prediction goes into _pendingCommands and the
+        // escalation. The slots below that tick the host fills with its prediction of the player, and a guest is
+        // told of the drop only after that fill, so it holds them and does not predict them here.
+        // Speculative only: the prediction goes into _pendingCommands and the
         // verified chain uses the host's authoritative fill — the choice (empty vs repeat-last)
         // cannot change the verified result/StateHash, only whether a rollback is requested.
         // empty must be a fresh pooled EmptyCommand (NOT the CreateEmptyCommand reuse-template):

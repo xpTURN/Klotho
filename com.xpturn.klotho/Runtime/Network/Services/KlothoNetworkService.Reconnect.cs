@@ -156,7 +156,7 @@ namespace xpTURN.Klotho.Network
                     && info.PredictedTickCount >= DISCONNECT_INPUT_PREDICTION_LIMIT)
                     continue;
 
-                FillBelowTheCurrentTick(info.PlayerId, currentTick);
+                FillBelowTheCurrentTick(info.PlayerId, currentTick, info.LastConfirmedTick);
 
                 // Fill every still-empty slot in [currentTick, frontier]. dedup via the public
                 // HasCommand wrapper — proactive fills are NOT sealed (unlike Path B's
@@ -180,6 +180,15 @@ namespace xpTURN.Klotho.Network
                     BroadcastCommand(_emptyCommandCache);
                 }
 
+                // The Disconnected notification follows the first fill on the same ordered channel: a guest holds the
+                // player's commands up to the frontier before it predicts the player empty, so a rollback in between
+                // does not run the slots below the drop on the empty command.
+                if (info.AnnouncePending)
+                {
+                    info.AnnouncePending = false;
+                    BroadcastPlayerState(info.PlayerId, PlayerStateChange.Disconnected);
+                }
+
                 // PredictedTickCount drives the disconnect timeout and counts FRAMES of proxy fill,
                 // not ticks filled — increment once per frame (not inside the tick loop) so the
                 // wider range fill does not falsely accelerate the timeout.
@@ -194,7 +203,12 @@ namespace xpTURN.Klotho.Network
         // [max(verified + 1, join tick), currentTick - 1] is filled and sealed like the reactive fill: a slot the host
         // has passed is confirmed with the fill, and a late real for it must not replace that on one peer only. In the
         // steady state there is no such slot, and the scan asks HasCommand at most lag times per frame.
-        private void FillBelowTheCurrentTick(int playerId, int currentTick)
+        // Below predictedThrough — the host's current tick when it learned of the drop, before which no peer knew of
+        // it — every peer ran these slots on its prediction of the player, so they are filled with that prediction
+        // (FillAndBroadcastPresumedDropRange): a fill past a peer's rollback window then changes no tick it ran, and
+        // the verified commands are the ones it ran. Past it — and the tick itself when the frontier fill of the frame
+        // that learned of the drop reached it first — with the empty command.
+        private void FillBelowTheCurrentTick(int playerId, int currentTick, int predictedThrough)
         {
             if (_engine == null)
                 return;
@@ -209,12 +223,23 @@ namespace xpTURN.Klotho.Network
                 }
                 else if (runStart != int.MinValue)
                 {
-                    FillAndBroadcastDisconnectedRange(playerId, runStart, t - 1);
+                    FillRunBelowTheCurrentTick(playerId, runStart, t - 1, predictedThrough);
                     runStart = int.MinValue;
                 }
             }
             if (runStart != int.MinValue)
-                FillAndBroadcastDisconnectedRange(playerId, runStart, currentTick - 1);
+                FillRunBelowTheCurrentTick(playerId, runStart, currentTick - 1, predictedThrough);
+        }
+
+        private void FillRunBelowTheCurrentTick(int playerId, int fromTick, int toTick, int predictedThrough)
+        {
+            int predictedEnd = System.Math.Min(toTick, predictedThrough);
+            if (predictedEnd >= fromTick)
+            {
+                FillAndBroadcastPresumedDropRange(playerId, fromTick, predictedEnd);
+                fromTick = predictedEnd + 1;
+            }
+            FillAndBroadcastDisconnectedRange(playerId, fromTick, toTick);
         }
 
         private void InjectCatchupPlayerInputs()
@@ -308,7 +333,8 @@ namespace xpTURN.Klotho.Network
         // Per-tick commands of the watchdog's activation fill, reused.
         private readonly List<ICommand> _presumedDropFill = new List<ICommand>();
 
-        // The quorum-miss watchdog's activation fill: inserts the player's predicted commands
+        // The quorum-miss watchdog's activation fill, and the fill of a dropped player's slots below the tick the host
+        // learned of the drop (FillBelowTheCurrentTick): inserts the player's predicted commands
         // (KlothoEngine.ForceInsertPredictedCommandsRange) and sends each as FillAndBroadcastDisconnectedRange sends its
         // empty commands, the empty command at a tick where none was inserted. Host-only.
         private void FillAndBroadcastPresumedDropRange(int playerId, int fromTick, int toTick)

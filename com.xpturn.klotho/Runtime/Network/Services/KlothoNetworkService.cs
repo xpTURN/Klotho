@@ -65,6 +65,9 @@ namespace xpTURN.Klotho.Network
         // True when this entry was added by the quorum-miss watchdog before transport-level
         // detection. Cleared once transport disconnect confirms or real input arrival rolls back.
         public bool IsPresumedDrop;
+        // True from a transport-reported drop until the first fill of the player's slots has been sent: the
+        // Disconnected notification goes out after it (InjectDisconnectedPlayerInputs).
+        public bool AnnouncePending;
 
         public bool IsActive => PlayerId != 0;
 
@@ -78,6 +81,7 @@ namespace xpTURN.Klotho.Network
             DeviceId = null;
             LastAvgRtt = 0;
             IsPresumedDrop = false;
+            AnnouncePending = false;
         }
     }
 

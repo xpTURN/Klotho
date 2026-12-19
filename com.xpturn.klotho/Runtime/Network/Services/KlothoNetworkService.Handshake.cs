@@ -424,7 +424,9 @@ namespace xpTURN.Klotho.Network
                                 _disconnectedPlayerCount++;
                                 _engine?.NotifyPlayerDisconnected(playerId);
                                 OnPlayerDisconnected?.Invoke(player);
-                                BroadcastPlayerState(playerId, PlayerStateChange.Disconnected);
+                                // Guests are told after the first fill of the player's slots (InjectDisconnectedPlayerInputs),
+                                // so a guest holds the fill before it predicts the player empty.
+                                info.AnnouncePending = true;
                                 // Do not remove from _players — keep the slot
                             }
                         }
