@@ -31,10 +31,17 @@ namespace xpTURN.Klotho.Core
         // advantage estimate reads it as behind. The window counts the frames' delta time (before the DEBUG accumulator
         // clamp) in tick intervals, so it lasts as long and runs as fast at any frame rate.
         // Warm-up: the samples first cover a round trip of the time before the jump, so the estimate starts after a
-        // full sample window of intervals, from cleared samples.
+        // full sample window of intervals, from cleared samples. A guest far behind with no full state opens the window
+        // too (OpenFollowWindowWhenFarBehind).
         private const int FOLLOW_WINDOW_WARMUP_INTERVALS = xpTURN.Klotho.Network.TimeSyncService.FRAME_WINDOW_SIZE;
         private const int FOLLOW_WINDOW_MAX_INTERVALS = 4 * xpTURN.Klotho.Network.TimeSyncService.FRAME_WINDOW_SIZE;
         private const float FOLLOW_WINDOW_MIN_BEHIND = 1f;
+        // How far a P2P guest may trail the others' ticks — the median of the ticks their commands were sent at, as the
+        // throttle reads them — before it opens the follow window with no full state: a guest whose loop stood still
+        // comes back behind by the time it lost, and while the others press inputs the throttle never makes it up. A
+        // shorter lag is left as the throttle leaves it. The ticks the commands are for are not compared: each peer adds
+        // its own extra delay to them.
+        private const int FOLLOW_WINDOW_FAR_BEHIND_TICKS = 20;
         private bool _followWindowOpen;
         private bool _followWindowWarm;            // the warm-up has passed and cleared the samples
         private float _followWindowElapsedMs;      // time since the window opened
@@ -161,6 +168,17 @@ namespace xpTURN.Klotho.Core
             _followWindowElapsedMs = 0f;
             _followWindowTickCreditMs = 0f;
             _followWindowQuota = 0;
+        }
+
+        // Once per frame, after the follow window's tick: a P2P guest far behind the others opens the window as after a
+        // full state (FOLLOW_WINDOW_FAR_BEHIND_TICKS). The window's own estimate then decides how far it follows.
+        private void OpenFollowWindowWhenFarBehind()
+        {
+            if (_followWindowOpen || !_timeSyncEnabled || _simConfig.Mode != NetworkMode.P2P
+                || _networkService == null || _networkService.IsHost || State != KlothoState.Running)
+                return;
+            if (-CalculateLocalAdvantage() > FOLLOW_WINDOW_FAR_BEHIND_TICKS)
+                OpenFollowWindow();
         }
 
         private void CloseFollowWindow()

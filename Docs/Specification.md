@@ -1309,6 +1309,18 @@ applied drops the mismatches held for the state it replaces. A host that serves 
 and a guest that applies a resync for tick T, no longer compare that player's, or the host's, hashes for ticks
 before T: the state replaces them.
 
+**A guest held up past the rollback window (P2P).** A guest whose loop stands still for longer than the rollback
+window — before it applies the full state of a resync or of an in-session reconnect, or with no full state at all —
+sends commands for ticks the other peers ran on their prediction of it and can no longer roll back to: desyncs are
+reported and resyncs follow. The promise is recovery. The host answers a resync request that comes inside its
+per-peer response cooldown (`ResyncPolicy.RESYNC_RESPONSE_COOLDOWN_MS`, 2 s) when the cooldown ends — it holds the
+newest such request of each guest and drops it with the guest, and every guest's when it sends a corrective reset —
+so the guest does not wait out its own retry timeout. A guest that trails the others by more than 20 ticks — the
+median of the ticks their commands were sent at, as the throttle reads them — opens the follow window it opens after a
+full state, so it makes up the time it lost while the others keep pressing inputs. The desyncs end soon after the
+guest is back, the peers end on one state, the quorum-miss watchdog lets the guest go, and the guest's own commands are
+the ones verified.
+
 **Localizing a mismatch.** The single 64-bit value says *that* peers diverged, not *what* or *when*.
 Two peer-local aids narrow it down (both configured in §2.2, both off-by-default-free):
 

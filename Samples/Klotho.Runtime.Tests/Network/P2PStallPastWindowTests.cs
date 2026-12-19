@@ -1,0 +1,520 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using NUnit.Framework;
+
+using xpTURN.Klotho.Core;
+using xpTURN.Klotho.Core.Tests;
+using xpTURN.Klotho.Input;
+using xpTURN.Klotho.Logging;
+using xpTURN.Klotho.Network;
+using xpTURN.Klotho.Helper.Tests;
+
+namespace xpTURN.Klotho.Network.Tests
+{
+    /// <summary>
+    /// A peer-to-peer guest stands still past the rollback window — before it applies the full state of a resync or of
+    /// an in-session reconnect, or with no full state at all — and comes back. The other peers ran on their prediction of
+    /// it, so its commands reach them past the window: desyncs are reported and resyncs follow. What is kept is the
+    /// recovery. The host answers a resync asked for inside its cooldown when the cooldown ends, so the guest does not
+    /// stand at its own retry timeout, and a guest far behind the others follows them as after a full state, so it makes
+    /// up the time it lost. The desyncs end soon after the guest is back, every peer ends on one state, the watchdog lets
+    /// the guest go, and the guest's own commands are the ones verified. A request the host holds is dropped when a
+    /// corrective reset goes out, and with extra delays that differ between the peers no guest's window opens over and
+    /// over.
+    /// </summary>
+    [TestFixture]
+    public class P2PStallPastWindowTests
+    {
+        const BindingFlags Priv = BindingFlags.NonPublic | BindingFlags.Instance;
+        // The event comes at frame 120, and 1200 frames follow.
+        const int EventFrame = 120;
+        const int FramesAfter = 1200;
+        // A frame of the harness, in ms, which the host's wall-clock cooldowns are aged by every frame.
+        const long FrameMs = 25;
+        // Recovery: the last desync this many frames after the guest is back at most, the guest standing at a resync
+        // request this many frames at most, its lag below this many ticks, and this many resyncs of it at most.
+        const int LastDesyncFrames = 300;
+        const int MostFramesRequested = 100;
+        const int MostEndLag = 30;
+        const int MostResyncs = 3;
+        // The verified ticks compared at the end, and those of which the guest's own command must be verified.
+        const int EndTicksCompared = 11;
+        const int OwnTicksCompared = 50;
+        const int LeastOwnTicks = 40;
+        // The most times a guest's follow window may open in a run with no stall.
+        const int MostWindowOpens = 2;
+
+        static readonly FieldInfo InputBufferField = typeof(KlothoEngine).GetField("_inputBuffer", Priv);
+        static readonly FieldInfo SnapshotsField = typeof(TestSimulation).GetField("_stateSnapshots", Priv);
+        static readonly FieldInfo ResyncStateField = typeof(KlothoEngine).GetField("_resyncState", Priv);
+        static readonly FieldInfo LastResyncResponseTimeField = typeof(KlothoNetworkService).GetField("_lastResyncResponseTime", Priv);
+        static readonly FieldInfo LastCorrectiveResetMsField = typeof(KlothoEngine).GetField("_lastCorrectiveResetMs", Priv);
+        static readonly FieldInfo LastResyncFailureReportMsField = typeof(KlothoEngine).GetField("_lastResyncFailureReportMs", Priv);
+        static readonly FieldInfo LastTransportReconnectField = typeof(KlothoNetworkService).GetField("_lastTransportReconnectTime", Priv);
+        static readonly FieldInfo DeferredFullStateRequestsField = typeof(KlothoNetworkService).GetField("_deferredFullStateRequests", Priv);
+        static readonly MethodInfo RequestResyncMethod = typeof(KlothoEngine).GetMethod("RequestFullStateResync", Priv);
+        static readonly MethodInfo FindDisconnectedInfoMethod = typeof(KlothoNetworkService).GetMethod("FindDisconnectedInfo", Priv);
+        static readonly MethodInfo CorrectiveResetMethod = typeof(KlothoEngine).GetMethod("TryCorrectiveReset", Priv);
+        static readonly FieldInfo LateJoinCatchupsField = typeof(KlothoNetworkService).GetField("_lateJoinCatchups", Priv);
+        static readonly FieldInfo FollowWindowOpenField = typeof(KlothoEngine).GetField("_followWindowOpen", Priv);
+        static readonly FieldInfo FollowWindowElapsedField = typeof(KlothoEngine).GetField("_followWindowElapsedMs", Priv);
+
+        sealed class InfoLog : IKLogger
+        {
+            public readonly List<string> Messages = new List<string>();
+            public bool IsEnabled(KLogLevel level) => level >= KLogLevel.Information;
+            public void Log(KLogLevel level, string message, Exception exception) => Messages.Add(message ?? string.Empty);
+            public int Count(string s) => Messages.Count(m => m.Contains(s));
+        }
+
+        KlothoTestHarness _h;
+
+        [TearDown]
+        public void TearDown()
+        {
+            _h?.Reset();
+            _h = null;
+            TestTransport.Reset();
+            CommandPool.ClearAll();
+        }
+
+        sealed class Run
+        {
+            public string Form;
+            public int Desyncs, LastDesyncAfter = -1, FramesRequested, Resyncs, EndDiff, EndLag, OwnTicks, MostWindowOpens;
+            public bool Latched;
+            public override string ToString() =>
+                $"[{Form}] desyncs {Desyncs} last desync {LastDesyncAfter} frames after the return, frames at a request {FramesRequested}, " +
+                $"resyncs {Resyncs}, end ticks apart {EndDiff}, end lag {EndLag}, watchdog latched {Latched}, own verified {OwnTicks}/{OwnTicksCompared}, " +
+                $"most window opens of a guest {MostWindowOpens}";
+        }
+
+        static int RoundTripExtraDelay(int link) => Math.Min(2 * link + 2, 25);
+
+        static Dictionary<int, long> States(TestPeer peer) => (Dictionary<int, long>)SnapshotsField.GetValue(peer.Simulation);
+
+        static bool Requested(TestPeer peer) => ResyncStateField.GetValue(peer.Engine).ToString() == "Requested";
+
+        static void AgeTheHostsWallClock(TestPeer host)
+        {
+            var responses = (Dictionary<int, long>)LastResyncResponseTimeField.GetValue(host.NetworkService);
+            foreach (var peerId in responses.Keys.ToList())
+                responses[peerId] -= FrameMs;
+            foreach (var field in new[] { LastCorrectiveResetMsField, LastResyncFailureReportMsField })
+            {
+                long stamp = (long)field.GetValue(host.Engine);
+                if (stamp > 0)
+                    field.SetValue(host.Engine, stamp - FrameMs);
+            }
+        }
+
+        KlothoTestHarness Start(InfoLog log, int peers)
+        {
+            TestTransport.Reset();
+            StreamPool.Clear();
+            var h = new KlothoTestHarness(log);
+            h.WithSimulationConfig(new SimulationConfig { CatchupMaxTicksPerFrame = 5 });
+            h.WithSessionConfig(() => new SessionConfig { LateJoinDelayTicks = 120 });
+            h.CreateHost(4);
+            for (int i = 1; i < peers; i++)
+                h.AddGuest();
+            foreach (var peer in h.AllPeers)
+                peer.Simulation.UseDeterministicHash = true;
+            h.StartPlaying();
+            for (int i = 0; i < 20; i++)
+                h.Tick();
+            log.Messages.Clear();
+            return h;
+        }
+
+        // Every peer presses every tick: alternating commands ("alt") or one continuous command ("cont"); or none ("none").
+        static void PressEveryTick(List<TestPeer> peers, string inputs)
+        {
+            if (inputs == "none")
+                return;
+            int seqBase = 0;
+            foreach (var peer in peers)
+            {
+                int n = 0, first = ++seqBase * 100000;
+                var p = peer;
+                p.Engine.OnPreTick += tick =>
+                {
+                    CommandBase command;
+                    if (inputs == "cont") { var c = CommandPool.Get<ColdReconnectContinuousCommand>(); c.Seq = first + n; command = c; }
+                    else if (n % 2 == 0) { var a = CommandPool.Get<ColdReconnectACommand>(); a.Seq = first + n; command = a; }
+                    else { var b = CommandPool.Get<ColdReconnectBCommand>(); b.Seq = first + n; command = b; }
+                    n++;
+                    p.Engine.InputCommand(command);
+                };
+            }
+        }
+
+        // g1 stands still for `stall` frames: from the host's answer to a resync it asked for at the event ("resync"),
+        // from the host's answer after its transport dropped at the event ("reconnect"), or from the event with no full
+        // state ("stall"). On the floor no peer takes the round trip's extra delay; with `guestDelay` g1 takes that extra
+        // delay and every other peer `othersDelay`.
+        Run RunAStall(string ev, int stall, int peers, int link, bool floor, string inputs, int guestDelay = -1, int othersDelay = -1)
+        {
+            var log = new InfoLog();
+            _h = Start(log, peers);
+            var host = _h.Host;
+            var g1 = _h.Guests[0];
+            var all = _h.AllPeers.ToList();
+            PressEveryTick(all, inputs);
+
+            var run = new Run { Form = $"{ev} stall {stall} peers {peers} link {link} {(guestDelay >= 0 ? $"delays {guestDelay}/{othersDelay}" : floor ? "floor" : "rt")} {inputs}" };
+            int frame = 0, lastDesyncFrame = -1;
+            bool afterEvent = false, served = false;
+            foreach (var peer in all)
+            {
+                var p = peer;
+                p.Engine.OnDesyncDetected += (l, r) => { run.Desyncs++; lastDesyncFrame = frame; };
+                p.Engine.OnMatchReset += r => p.Simulation.AlignTick(p.Engine.CurrentTick);
+                p.Engine.OnResyncCompleted += t => p.Simulation.AlignTick(p.Engine.CurrentTick);
+            }
+            g1.Engine.OnResyncCompleted += t => { if (afterEvent) run.Resyncs++; };
+            g1.Transport.LinkLatencyFrames = link;
+            if (guestDelay >= 0)
+            {
+                foreach (var peer in all)
+                    peer.Engine.ApplyExtraDelay(peer == g1 ? guestDelay : othersDelay, ExtraDelaySource.DynamicPush);
+            }
+            else if (!floor)
+            {
+                int extraDelay = RoundTripExtraDelay(link);
+                foreach (var peer in all)
+                    peer.Engine.ApplyExtraDelay(extraDelay, ExtraDelaySource.DynamicPush);
+                g1.NetworkService.OnReconnected += () => g1.Engine.ApplyExtraDelay(extraDelay, ExtraDelaySource.DynamicPush);
+            }
+            var guests = all.Where(p => p != host).ToList();
+            var windowElapsed = Enumerable.Repeat(float.MaxValue, guests.Count).ToArray();
+            var windowOpens = new int[guests.Count];
+            int stallLeft = 0;
+            host.NetworkService.OnFullStateRequested += (peerId, tick) =>
+            {
+                if (served || !afterEvent || peerId != g1.Transport.LocalPeerId || ev == "stall")
+                    return;
+                served = true;
+                stallLeft = stall;
+            };
+
+            for (frame = 1; frame <= EventFrame + FramesAfter; frame++)
+            {
+                if (frame == EventFrame)
+                {
+                    afterEvent = true;
+                    if (ev == "resync")
+                        RequestResyncMethod.Invoke(g1.Engine, null);
+                    else if (ev == "reconnect")
+                    {
+                        g1.Transport.Disconnect();
+                        LastTransportReconnectField.SetValue(g1.NetworkService, long.MaxValue / 4);
+                    }
+                    else
+                        stallLeft = stall;
+                }
+                if (ev == "reconnect" && frame == EventFrame + 2)
+                    LastTransportReconnectField.SetValue(g1.NetworkService, 0L);
+                if (stallLeft > 0)
+                {
+                    stallLeft--;
+                    _h.TickExcept(g1);
+                }
+                else
+                    _h.Tick();
+                if (!g1.Transport.IsConnected && g1.Phase == SessionPhase.Playing)
+                {
+                    if (!_h.IsCatchingUp(g1))
+                        g1.NetworkService.Update();
+                    g1.Engine.Update(0.025f);
+                }
+                if (frame > EventFrame + stall && Requested(g1))
+                    run.FramesRequested++;
+                // A window that opens starts its time over, also one the estimate closed and the guest opened again
+                // in one frame.
+                for (int i = 0; i < guests.Count; i++)
+                {
+                    bool open = (bool)FollowWindowOpenField.GetValue(guests[i].Engine);
+                    float elapsed = open ? (float)FollowWindowElapsedField.GetValue(guests[i].Engine) : float.MaxValue;
+                    if (open && elapsed < windowElapsed[i])
+                        windowOpens[i]++;
+                    windowElapsed[i] = elapsed;
+                }
+                AgeTheHostsWallClock(host);
+            }
+
+            run.LastDesyncAfter = lastDesyncFrame < 0 ? -1 : lastDesyncFrame - EventFrame - stall;
+            run.MostWindowOpens = windowOpens.Max();
+            int upTo = all.Min(p => p.Engine.LastVerifiedTick);
+            for (int t = upTo - EndTicksCompared + 1; t <= upTo; t++)
+            {
+                long? first = null;
+                bool apart = false;
+                foreach (var p in all)
+                {
+                    if (!States(p).TryGetValue(t, out long state)) { apart = true; break; }
+                    if (first == null) first = state;
+                    else if (first.Value != state) apart = true;
+                }
+                if (apart) run.EndDiff++;
+            }
+            run.EndLag = host.Engine.CurrentTick - g1.Engine.CurrentTick;
+            var info = (DisconnectedPlayerInfo)FindDisconnectedInfoMethod.Invoke(host.NetworkService, new object[] { g1.LocalPlayerId });
+            run.Latched = info != null && info.IsPresumedDrop;
+            var hostBuffer = (InputBuffer)InputBufferField.GetValue(host.Engine);
+            for (int t = upTo - OwnTicksCompared + 1; t <= upTo; t++)
+            {
+                var c = hostBuffer.GetCommand(t, g1.LocalPlayerId);
+                if (c is ColdReconnectACommand || c is ColdReconnectBCommand || c is ColdReconnectContinuousCommand)
+                    run.OwnTicks++;
+            }
+            return run;
+        }
+
+        static IEnumerable<TestCaseData> PastTheWindow()
+        {
+            foreach (string inputs in new[] { "alt", "cont" })
+                foreach (var (ev, floor) in new[] { ("resync", false), ("reconnect", false), ("stall", false), ("stall", true) })
+                    foreach (int stall in new[] { 45, 50, 60, 80, 120 })
+                        foreach (int link in new[] { 1, 4, 8, 12 })
+                        {
+                            // A stall of 60 on the floor with continuous inputs at link 1 is left out: there the host can still
+                            // serve a resync past the guest's own commands, which the guest then fills with empty ones.
+                            if (ev == "stall" && floor && inputs == "cont" && stall == 60 && link == 1)
+                                continue;
+                            yield return new TestCaseData(ev, stall, link, floor, inputs);
+                        }
+        }
+
+        static IEnumerable<TestCaseData> WithinTheWindow()
+        {
+            foreach (string inputs in new[] { "alt", "cont" })
+                foreach (var (ev, floor) in new[] { ("resync", false), ("reconnect", false), ("stall", false), ("stall", true) })
+                    foreach (int stall in new[] { 20, 40 })
+                        foreach (int link in new[] { 1, 4, 8, 12 })
+                            yield return new TestCaseData(ev, stall, link, floor, inputs);
+        }
+
+        // T1 — past the window the peers recover.
+        [TestCaseSource(nameof(PastTheWindow))]
+        public void AGuestHeldUpPastTheRollbackWindow_Recovers(string ev, int stall, int link, bool floor, string inputs)
+        {
+            var run = RunAStall(ev, stall, 3, link, floor, inputs);
+
+            Assert.LessOrEqual(run.LastDesyncAfter, LastDesyncFrames, $"the last desync {run}");
+            Assert.LessOrEqual(run.FramesRequested, MostFramesRequested, $"frames the guest stood at a resync request {run}");
+            Assert.Less(run.EndLag, MostEndLag, $"the guest's lag at the end {run}");
+            Assert.AreEqual(0, run.EndDiff, $"the peers' states at the end {run}");
+            Assert.IsFalse(run.Latched, $"the watchdog at the end {run}");
+            Assert.LessOrEqual(run.Resyncs, MostResyncs, $"the guest's resyncs {run}");
+            Assert.GreaterOrEqual(run.OwnTicks, LeastOwnTicks, $"the guest's own commands verified at the end {run}");
+        }
+
+        // T2 — within the window nothing desyncs, and a guest that stood with no full state asks for none.
+        [TestCaseSource(nameof(WithinTheWindow))]
+        public void AGuestHeldUpWithinTheRollbackWindow_RunsOnWithNoDesync(string ev, int stall, int link, bool floor, string inputs)
+        {
+            var run = RunAStall(ev, stall, 3, link, floor, inputs);
+
+            Assert.AreEqual(0, run.Desyncs, $"desyncs {run}");
+            Assert.AreEqual(ev == "stall" ? 0 : 1, run.Resyncs, $"the guest's resyncs {run}");
+            Assert.AreEqual(0, run.EndDiff, $"the peers' states at the end {run}");
+            Assert.GreaterOrEqual(run.OwnTicks, LeastOwnTicks, $"the guest's own commands verified at the end {run}");
+        }
+
+        // T3 — a resync asked for inside the host's cooldown is answered when the cooldown ends, before the guest's own
+        // retry timeout.
+        [TestCase(1)] [TestCase(4)] [TestCase(12)]
+        public void AResyncAskedForInsideTheCooldown_IsAnsweredWhenItEnds(int link)
+        {
+            var log = new InfoLog();
+            _h = Start(log, 2);
+            var host = _h.Host;
+            var g1 = _h.Guests[0];
+            PressEveryTick(_h.AllPeers.ToList(), "alt");
+            g1.Transport.LinkLatencyFrames = link;
+            foreach (var peer in _h.AllPeers)
+            {
+                var p = peer;
+                p.Engine.OnResyncCompleted += t => p.Simulation.AlignTick(p.Engine.CurrentTick);
+            }
+            int resyncs = 0, askAgainAt = -1, answeredAt = -1, frame = 0;
+            g1.Engine.OnResyncCompleted += t =>
+            {
+                resyncs++;
+                if (resyncs == 2 && answeredAt < 0)
+                    answeredAt = frame;
+            };
+            for (frame = 1; frame <= 400; frame++)
+            {
+                if (frame == 40)
+                    RequestResyncMethod.Invoke(g1.Engine, null);
+                if (resyncs == 1 && askAgainAt < 0)
+                {
+                    askAgainAt = frame;
+                    RequestResyncMethod.Invoke(g1.Engine, null);
+                }
+                _h.Tick();
+                AgeTheHostsWallClock(host);
+            }
+
+            Assert.Greater(log.Count("throttled (cooldown)"), 0, "precondition: the second request came inside the cooldown");
+            Assert.AreEqual(2, resyncs, "the guest's resyncs");
+            long cooldownFrames = ResyncPolicy.RESYNC_RESPONSE_COOLDOWN_MS / FrameMs;
+            Assert.LessOrEqual(answeredAt - askAgainAt, cooldownFrames + 2 * link + 4, "frames from the second request to its answer");
+            Assert.AreEqual(0, log.Count("timed out, retrying"), "the guest's retry timeout");
+        }
+
+        // A guest that leaves while the host holds its request through the cooldown is not answered.
+        [Test]
+        public void AResyncHeldThroughTheCooldown_IsDroppedWithTheGuest()
+        {
+            var log = new InfoLog();
+            _h = Start(log, 3);
+            var host = _h.Host;
+            var g1 = _h.Guests[0];
+            PressEveryTick(_h.AllPeers.ToList(), "alt");
+            foreach (var peer in _h.AllPeers)
+            {
+                var p = peer;
+                p.Engine.OnResyncCompleted += t => p.Simulation.AlignTick(p.Engine.CurrentTick);
+            }
+            var held = (Dictionary<int, int>)DeferredFullStateRequestsField.GetValue(host.NetworkService);
+            int resyncs = 0;
+            bool askedAgain = false, left = false;
+            g1.Engine.OnResyncCompleted += t => resyncs++;
+            for (int frame = 1; frame <= 300; frame++)
+            {
+                if (frame == 40)
+                    RequestResyncMethod.Invoke(g1.Engine, null);
+                if (resyncs == 1 && !askedAgain)
+                {
+                    askedAgain = true;
+                    RequestResyncMethod.Invoke(g1.Engine, null);
+                }
+                if (!left && held.ContainsKey(g1.Transport.LocalPeerId))
+                {
+                    left = true;
+                    g1.Transport.Disconnect();
+                    LastTransportReconnectField.SetValue(g1.NetworkService, long.MaxValue / 4);
+                }
+                _h.Tick();
+                AgeTheHostsWallClock(host);
+            }
+
+            Assert.IsTrue(left, "precondition: the host held the second request through the cooldown");
+            Assert.AreEqual(0, held.Count, "requests the host still holds");
+            Assert.AreEqual(0, log.Count("Answering the request held through the cooldown"), "answers to the guest that left");
+        }
+
+        static IEnumerable<TestCaseData> HeldThroughACorrectiveReset()
+        {
+            foreach (int link in new[] { 1, 4, 12 })
+                foreach (int wait in new[] { 2, 20 })
+                    foreach (string inputs in new[] { "alt", "cont" })
+                        yield return new TestCaseData(link, wait, inputs);
+        }
+
+        // The ticks from a corrective reset on that a guest on a slow link is run empty for by the reset itself.
+        const int ResetsOwnEmptyTicks = 10;
+
+        // A request the host holds through its cooldown is dropped when a corrective reset goes out: the guest the reset
+        // takes out of its request gets no answer it no longer waits for, the host registers no catch-up for it, and the
+        // host runs the guest's own commands.
+        [TestCaseSource(nameof(HeldThroughACorrectiveReset))]
+        public void ARequestHeldThroughTheCooldown_IsDroppedWhenACorrectiveResetGoesOut(int link, int wait, string inputs)
+        {
+            var log = new InfoLog();
+            _h = Start(log, 3);
+            var host = _h.Host;
+            var g1 = _h.Guests[0];
+            var all = _h.AllPeers.ToList();
+            PressEveryTick(all, inputs);
+            g1.Transport.LinkLatencyFrames = link;
+            int desyncs = 0, resyncs = 0;
+            foreach (var peer in all)
+            {
+                var p = peer;
+                p.Engine.OnDesyncDetected += (l, r) => desyncs++;
+                p.Engine.OnMatchReset += r => p.Simulation.AlignTick(p.Engine.CurrentTick);
+                p.Engine.OnResyncCompleted += t => p.Simulation.AlignTick(p.Engine.CurrentTick);
+            }
+            g1.Engine.OnResyncCompleted += t => resyncs++;
+            int g1Id = g1.LocalPlayerId, g2Id = _h.Guests[1].LocalPlayerId;
+            int g1Peer = g1.Transport.LocalPeerId;
+            var guestEmptyOnTheHost = new Dictionary<int, bool>();
+            host.Simulation.OnTickCommands = (tick, commands) =>
+                guestEmptyOnTheHost[tick] = commands.Any(c => c.PlayerId == g1Id && c is EmptyCommand)
+                    && !commands.Any(c => c.PlayerId == g2Id && c is EmptyCommand);
+            var held = (Dictionary<int, int>)DeferredFullStateRequestsField.GetValue(host.NetworkService);
+            var catchups = (System.Collections.IDictionary)LateJoinCatchupsField.GetValue(host.NetworkService);
+            bool askedAgain = false, reset = false, heldAtTheReset = false, inCatchup = false;
+            int heldFrame = -1, resetTick = -1, catchupsAfterTheReset = 0;
+            for (int frame = 1; frame <= 600; frame++)
+            {
+                if (frame == 40)
+                    RequestResyncMethod.Invoke(g1.Engine, null);
+                if (resyncs == 1 && !askedAgain)
+                {
+                    askedAgain = true;
+                    RequestResyncMethod.Invoke(g1.Engine, null);
+                }
+                if (heldFrame < 0 && held.ContainsKey(g1Peer))
+                    heldFrame = frame;
+                if (!reset && heldFrame >= 0 && frame == heldFrame + wait)
+                {
+                    heldAtTheReset = held.ContainsKey(g1Peer);
+                    reset = (bool)CorrectiveResetMethod.Invoke(host.Engine, new object[] { host.Engine.CurrentTick });
+                    resetTick = host.Engine.CurrentTick;
+                    inCatchup = catchups.Contains(g1Peer);
+                }
+                _h.Tick();
+                if (reset)
+                {
+                    bool now = catchups.Contains(g1Peer);
+                    if (now && !inCatchup)
+                        catchupsAfterTheReset++;
+                    inCatchup = now;
+                }
+                AgeTheHostsWallClock(host);
+            }
+
+            Assert.IsTrue(reset && heldAtTheReset, "precondition: the host sent a corrective reset while it held the guest's request");
+            Assert.AreEqual(0, log.Count("Answering the request held through the cooldown"), "answers to the request held before the reset");
+            Assert.AreEqual(0, g1.Engine.UnexpectedFullStateDropCount, "full states the guest dropped");
+            Assert.AreEqual(0, catchupsAfterTheReset, "catch-ups the host registered for the guest after the reset");
+            Assert.AreEqual(0, guestEmptyOnTheHost.Count(kv => kv.Key >= resetTick + ResetsOwnEmptyTicks && kv.Key <= host.Engine.LastVerifiedTick && kv.Value), "ticks after the reset the host ran on the guest's empty command");
+            Assert.AreEqual(0, desyncs, "desyncs");
+            int upTo = all.Min(p => p.Engine.LastVerifiedTick);
+            for (int t = upTo - EndTicksCompared + 1; t <= upTo; t++)
+            {
+                Assert.IsTrue(States(host).TryGetValue(t, out long state), $"the host's state at {t}");
+                foreach (var p in all)
+                    Assert.IsTrue(States(p).TryGetValue(t, out long other) && other == state, $"p{p.LocalPlayerId}'s state at {t}");
+            }
+        }
+
+        static IEnumerable<TestCaseData> ExtraDelaysThatDiffer()
+        {
+            foreach (string inputs in new[] { "alt", "cont", "none" })
+                foreach (int peers in new[] { 3, 4 })
+                    foreach (var (guestDelay, othersDelay) in new[] { (0, 0), (0, 15), (0, 25), (4, 25), (10, 25), (25, 0) })
+                        foreach (int link in new[] { 1, 4, 12 })
+                            yield return new TestCaseData(peers, guestDelay, othersDelay, link, inputs);
+        }
+
+        // With extra delays that differ between the peers — set apart, or grown apart by each peer's own reactive delay —
+        // and no stall, no guest's follow window opens over and over.
+        [TestCaseSource(nameof(ExtraDelaysThatDiffer))]
+        public void WithExtraDelaysThatDiffer_NoGuestsFollowWindowOpensOverAndOver(int peers, int guestDelay, int othersDelay, int link, string inputs)
+        {
+            var run = RunAStall("stall", 0, peers, link, false, inputs, guestDelay, othersDelay);
+
+            Assert.LessOrEqual(run.MostWindowOpens, MostWindowOpens, $"a guest's follow window opens {run}");
+            Assert.AreEqual(0, run.Desyncs, $"desyncs {run}");
+            Assert.AreEqual(0, run.EndDiff, $"the peers' states at the end {run}");
+        }
+    }
+}

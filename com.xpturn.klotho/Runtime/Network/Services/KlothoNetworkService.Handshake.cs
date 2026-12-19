@@ -361,6 +361,7 @@ namespace xpTURN.Klotho.Network
             // request is dropped — a reconnecting guest would then stall until its own resync timeout.
             // Unconditional (spectators and pending peers are throttled too, and are not in _peerToPlayer).
             _lastResyncResponseTime.Remove(peerId);
+            _deferredFullStateRequests.Remove(peerId);
             _probeServeState.Remove(peerId);
 
             if (_peerToPlayer.TryGetValue(peerId, out int playerId))

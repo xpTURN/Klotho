@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.19.11] - 2026-12-20
+
+### Fixed
+
+- **A peer-to-peer guest held up past the rollback window recovers.** A guest whose loop stood still longer than the
+  window, before a resync or reconnect full state or with no full state, sent commands the others could no longer
+  roll back to. The host dropped its resync request inside the response cooldown, so the guest stood at its retry
+  timeout, and the guest came back behind by the time it lost and never made it up while the others pressed inputs,
+  so desyncs and resyncs went on. The host now answers a request held through the cooldown when it ends, and drops
+  it with the guest or when a corrective reset goes out; a guest far behind the ticks the others send at follows
+  them as after a full state. The desyncs end soon after the guest is back and every peer ends on one state.
+
+### Tests
+
+- **A guest held up past the rollback window.** 347 new dotnet tests; on 0.19.10 sixty-six fail. Past the window
+  the peers recover — the last desync soon after the return, no long wait at a request, the lag made up, one state,
+  the watchdog released, the guest's commands verified; within it nothing desyncs; a request inside the cooldown is
+  answered when it ends, and not after the guest leaves or a corrective reset; with extra delays that differ between
+  the peers no guest's follow window opens over and over.
+
 ## [0.19.10] - 2026-12-19
 
 ### Fixed

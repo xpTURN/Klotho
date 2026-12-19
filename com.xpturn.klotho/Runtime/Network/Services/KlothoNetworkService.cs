@@ -958,6 +958,7 @@ namespace xpTURN.Klotho.Network
             RaiseAllPlayersReadyIfChanged(prevReady);
             _spectators.Clear();
             _peerToPlayer.Clear();
+            _deferredFullStateRequests.Clear();
             _forgedReadyWarnedPeers.Clear();
             _futureCommandWarnedPeers.Clear();
             _pastReliableWarnedPeers.Clear();
@@ -1526,6 +1527,8 @@ namespace xpTURN.Klotho.Network
             UpdateReconnect();
 
             if (!IsHost) return;
+
+            ServeDeferredFullStateRequests();
 
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 

@@ -10,6 +10,14 @@ namespace xpTURN.Klotho.Network
         // Full state resync rate limit (host side)
         private readonly Dictionary<int, long> _lastResyncResponseTime = new Dictionary<int, long>();
 
+        // A peer's request inside the cooldown, the newest per peer: answered in the frame the cooldown ends
+        // (ServeDeferredFullStateRequests), so the guest, which stops its ticks while it waits, is not left to its own
+        // retry timeout. Dropped with the peer, and with every peer's when a corrective reset goes out: a guest that
+        // applies it stops waiting, and an answer it no longer waits for would register a catch-up for it.
+        private readonly Dictionary<int, int> _deferredFullStateRequests = new Dictionary<int, int>();
+        private readonly List<int> _deferredFullStateRequestPeers = new List<int>();
+        private readonly FullStateRequestMessage _deferredFullStateRequestMessage = new FullStateRequestMessage();
+
         // Set when this guest sends a FullStateRequest (desync-resync), consumed in
         // HandleFullStateResponse to flip _lateJoinState to Active. Without it, the resync path
         // leaves _lateJoinState unchanged and HandleCatchupInputMessage silent-drops the host's
@@ -51,6 +59,8 @@ namespace xpTURN.Klotho.Network
                 return;
             }
             _logger?.KInformation($"[KlothoNetworkService][BroadcastFullState] tick={tick}, stateSize={stateData?.Length ?? 0}, stateHash=0x{stateHash:X16}");
+            if (kind == FullStateKind.CorrectiveReset)
+                _deferredFullStateRequests.Clear();
 
             var msg = new FullStateResponseMessage
             {
@@ -129,6 +139,29 @@ namespace xpTURN.Klotho.Network
             }
         }
 
+        // Host, once per Update: answers each deferred request whose peer's cooldown has ended.
+        private void ServeDeferredFullStateRequests()
+        {
+            if (_deferredFullStateRequests.Count == 0)
+                return;
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            _deferredFullStateRequestPeers.Clear();
+            foreach (var kvp in _deferredFullStateRequests)
+            {
+                if (!_lastResyncResponseTime.TryGetValue(kvp.Key, out long lastTime)
+                    || now - lastTime >= ResyncPolicy.RESYNC_RESPONSE_COOLDOWN_MS)
+                    _deferredFullStateRequestPeers.Add(kvp.Key);
+            }
+            for (int i = 0; i < _deferredFullStateRequestPeers.Count; i++)
+            {
+                int peerId = _deferredFullStateRequestPeers[i];
+                _deferredFullStateRequestMessage.RequestTick = _deferredFullStateRequests[peerId];
+                _deferredFullStateRequests.Remove(peerId);
+                _logger?.KInformation($"[KlothoNetworkService][HandleFullStateRequest] Answering the request held through the cooldown: peerId={peerId}, requestTick={_deferredFullStateRequestMessage.RequestTick}");
+                HandleFullStateRequest(peerId, _deferredFullStateRequestMessage);
+            }
+        }
+
         private void HandleFullStateRequest(int peerId, FullStateRequestMessage msg)
         {
             if (!IsHost) return;
@@ -139,6 +172,7 @@ namespace xpTURN.Klotho.Network
                 && now - lastTime < ResyncPolicy.RESYNC_RESPONSE_COOLDOWN_MS)
             {
                 _logger?.KWarning($"[KlothoNetworkService] FullStateRequest from peer {peerId} throttled (cooldown)");
+                _deferredFullStateRequests[peerId] = msg.RequestTick;
                 return;
             }
 

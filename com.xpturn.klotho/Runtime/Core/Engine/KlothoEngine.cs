@@ -1505,6 +1505,7 @@ namespace xpTURN.Klotho.Core
             }
 
             bool followTick = TakeFollowWindowTick(deltaTime);
+            OpenFollowWindowWhenFarBehind();
 
             _accumulator += deltaTime * 1000f; // accumulate in ms
 
