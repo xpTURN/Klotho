@@ -166,6 +166,57 @@ namespace xpTURN.Klotho.Core
             ForceInsertEmptyCommandsRange(playerId, fromTick, toTickInclusive);
         }
 
+        // Fill for the ticks a peer asking for a resync has not sent, below a full state the host serves at its current
+        // tick. The host ran each of them on its prediction of the player, and the served state holds that; at each tick
+        // in `ticks` this inserts the prediction the host ran there, taken from the pending predictions, so every peer
+        // verifies the command the state was run with. A tick with no pending prediction, or an empty one, gets the
+        // empty command, and one that holds an unsealed empty command keeps it. Every tick is sealed, and the chain
+        // advances once, as in ForceInsertEmptyCommandsRange.
+        // inserted receives per tick the command inserted there, or null for the empty one; the buffer owns those commands.
+        internal void ForceInsertRanPredictions(int playerId, List<int> ticks, List<ICommand> inserted)
+        {
+            inserted.Clear();
+            if (ticks.Count == 0 || _commandFactory == null) return;
+
+            for (int k = 0; k < ticks.Count; k++)
+            {
+                int t = ticks[k];
+                ICommand ran = null;
+                for (int i = 0; i < _pendingCommands.Count; i++)
+                {
+                    var pending = _pendingCommands[i];
+                    if (pending.Tick == t && pending.PlayerId == playerId)
+                    {
+                        ran = pending;
+                        _pendingCommands.RemoveAt(i);
+                        break;
+                    }
+                }
+                if (ran is EmptyCommand)
+                {
+                    CommandPool.Return(ran);
+                    ran = null;
+                }
+                inserted.Add(ran);
+            }
+
+            for (int i = 0; i < inserted.Count; i++)
+            {
+                var command = inserted[i];
+                if (command == null)
+                {
+                    if (HoldsUnsealedEmpty(ticks[i], playerId))
+                        _inputBuffer.SealEmpty(ticks[i], playerId);
+                    continue;
+                }
+                _inputBuffer.Unseal(command.Tick, playerId);
+                _inputBuffer.AddCommand(command);
+                _inputBuffer.SealEmpty(command.Tick, playerId);
+            }
+
+            ForceInsertEmptyCommandsRange(playerId, ticks[0], ticks[ticks.Count - 1]);
+        }
+
         public bool HasCommand(int tick, int playerId)
         {
             return _inputBuffer.HasCommandForTick(tick, playerId);

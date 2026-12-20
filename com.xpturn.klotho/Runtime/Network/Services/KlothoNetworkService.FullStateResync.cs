@@ -85,6 +85,57 @@ namespace xpTURN.Klotho.Network
             }
         }
 
+        private static int NewestHeldTickOf(KlothoEngine engine, int playerId)
+        {
+            int verifiedTick = engine.LastVerifiedTick;
+            for (int t = engine.NewestBufferedTick; t > verifiedTick; t--)
+            {
+                if (engine.HasCommand(t, playerId) && !engine.HoldsUnsealedEmpty(t, playerId))
+                    return t;
+            }
+            return verifiedTick;
+        }
+
+        private readonly List<int> _unsentTicks = new List<int>();
+
+        // Host, before it serves a peer the state at its current tick: the peer's ticks past the newest one the host holds
+        // of it, up to that tick, are ones the peer has not sent, and the host ran them on its prediction of the player or
+        // on an empty command it does not seal (a stand-in, or one the player sent). Each one the host holds nothing at
+        // is filled with the prediction it ran, and each unsealed empty one is kept (ForceInsertRanPredictions); all are
+        // sealed and sent to every peer, so every peer verifies what the served state was run with. A command the peer
+        // sent after its request reaches a sealed tick and is dropped from the relay. A late joiner's ticks before its
+        // join tick are left alone: no peer takes its commands there.
+        internal void ConfirmUnsentTicksBelow(int peerId, int tick)
+        {
+            if (!(_engine is KlothoEngine engine) || _commandFactory == null || !_peerToPlayer.TryGetValue(peerId, out int playerId))
+                return;
+            _unsentTicks.Clear();
+            int from = System.Math.Max(NewestHeldTickOf(engine, playerId) + 1, JoinTickOf(playerId));
+            for (int t = from; t < tick; t++)
+            {
+                if (!engine.HasCommand(t, playerId) || engine.HoldsUnsealedEmpty(t, playerId))
+                    _unsentTicks.Add(t);
+            }
+            if (_unsentTicks.Count == 0)
+                return;
+
+            engine.ForceInsertRanPredictions(playerId, _unsentTicks, _presumedDropFill);
+            for (int i = 0; i < _presumedDropFill.Count; i++)
+            {
+                var command = _presumedDropFill[i];
+                if (command == null)
+                {
+                    _commandFactory.PopulateEmpty(_emptyCommandCache, playerId, _unsentTicks[i]);
+                    command = _emptyCommandCache;
+                }
+                // Carries host timing, must not vote for playerId (as the presumed-drop fill).
+                _proxyTimingPending = true;
+                BroadcastCommand(command);
+            }
+            _presumedDropFill.Clear();
+            _unsentTicks.Clear();
+        }
+
         public void SendFullStateResponse(int peerId, int tick, byte[] stateData, long stateHash)
         {
             _logger?.KInformation($"[KlothoNetworkService][SendFullStateResponse] Full state response: peerId={peerId}, tick={tick}, stateSize={stateData?.Length ?? 0}, stateHash=0x{stateHash:X16}");
@@ -98,21 +149,11 @@ namespace xpTURN.Klotho.Network
             // player away, or an empty one the player sent, and a real input of that player replaces it on every peer.
             // A peer that asked for the resync itself sent all the host holds of it before the request, so this is no
             // later than that peer's last sent tick and may lie below `tick` — the host has not verified those ticks
-            // and needs the peer's commands there. A receiver with no player gets tick - 1.
+            // and needs the peer's commands there. Served at the host's current tick, the ticks it has not sent are
+            // confirmed first (ConfirmUnsentTicksBelow), and this is tick - 1. A receiver with no player gets tick - 1.
             int newestHeldTick = tick - 1;
             if (_engine is KlothoEngine engine && _peerToPlayer.TryGetValue(peerId, out int receivingPlayerId))
-            {
-                int verifiedTick = engine.LastVerifiedTick;
-                newestHeldTick = verifiedTick;
-                for (int t = engine.NewestBufferedTick; t > verifiedTick; t--)
-                {
-                    if (engine.HasCommand(t, receivingPlayerId) && !engine.HoldsUnsealedEmpty(t, receivingPlayerId))
-                    {
-                        newestHeldTick = t;
-                        break;
-                    }
-                }
-            }
+                newestHeldTick = NewestHeldTickOf(engine, receivingPlayerId);
 
             var msg = new FullStateResponseMessage
             {

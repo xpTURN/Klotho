@@ -182,7 +182,8 @@ namespace xpTURN.Klotho.Network.Tests
             }
         }
 
-        // Each pre-tick: A and B in turn ("alt"), A each time ("same"), one A on the first ("once"), or nothing ("none").
+        // Each pre-tick: A and B in turn ("alt"), A each time ("same"), a continuous input each time ("cont"), one A on the
+        // first ("once"), or nothing ("none").
         sealed class InputSource
         {
             public bool Marked;
@@ -206,9 +207,17 @@ namespace xpTURN.Klotho.Network.Tests
             {
                 if (mode == "once" && n > 0)
                     return;
-                ICommand command = (mode == "alt" && n % 2 == 1)
-                    ? (ICommand)CommandPool.Get<OwnSentTickBCommand>()
-                    : CommandPool.Get<OwnSentTickACommand>();
+                ICommand command;
+                if (mode == "cont")
+                {
+                    var continuous = CommandPool.Get<ColdReconnectContinuousCommand>();
+                    continuous.Seq = n;
+                    command = continuous;
+                }
+                else
+                    command = (mode == "alt" && n % 2 == 1)
+                        ? (ICommand)CommandPool.Get<OwnSentTickBCommand>()
+                        : CommandPool.Get<OwnSentTickACommand>();
                 n++;
                 if (source.Marked)
                 {
@@ -726,32 +735,80 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(served.Expected, fullState.NewestHeldTick);
         }
 
-        // The late joiner's commands reach the host late: the host holds none of them at the full-state tick.
-        [Test]
-        public void AResyncFullState_CarriesTheNewestTickTheHostHoldsOfThePeer_BelowTheFullStateTick()
+        // The late joiner's commands reach the host late, and the host serves its current tick past the last one the late
+        // joiner sent: it confirms the ticks between with what it ran, sealed, and the full state carries its tick - 1. With
+        // a continuous input the host ran the late joiner's last command there, with A and B in turn an empty one.
+        [TestCase("alt")]
+        [TestCase("cont")]
+        public void AResyncFullStatePastThePeersSentCommands_SealsTheTicksBelowIt_AndCarriesTheFullStateTickMinusOne(string lateJoinerInputs)
         {
             const int latencyAt = 100, requestAt = 120;
-            StartWithALateJoiner("alt", "alt");
+            StartWithALateJoiner("alt", lateJoinerInputs);
             // The host serves its current tick, as with a simulation that keeps no full-state history: a state served
             // at the end of its verified ticks holds the late joiner's commands up to that tick.
             Host.Simulation.ServesHistory = false;
+            int playerId = _late.LocalPlayerId;
             var served = WatchTheHostServe(_late);
             var received = WatchTheFullStates(_late.Transport);
+            int sentAtRequest = int.MinValue;
 
             for (int frame = 1; frame <= requestAt + 20; frame++)
             {
                 if (frame == latencyAt)
                     _late.Transport.LinkLatencyFrames = 5;
                 if (frame == requestAt)
+                {
+                    sentAtRequest = LastSentCmdTick(_late);
                     RequestResyncMethod.Invoke(_late.Engine, null);
+                }
                 _h.Tick();
                 AgeTheHostsWallClockCooldowns();
             }
 
-            AssertTheValueDiscriminates(served);
-            Assert.Less(served.Expected, served.Tick - 1, "precondition: the host holds the late joiner's command only below the full-state tick - 1");
+            Assert.GreaterOrEqual(served.Tick, 0, "precondition: the host served the late joiner a full state");
+            Assert.Less(sentAtRequest, served.Tick - 1, "precondition: the late joiner had sent no command up to the full-state tick - 1");
             var fullState = TheFullStateAt(received, served.Tick);
-            Assert.AreEqual(served.Expected, fullState.NewestHeldTick);
+            Assert.AreEqual(served.Tick - 1, fullState.NewestHeldTick);
+            int commandsRun = 0;
+            for (int t = sentAtRequest + 1; t < served.Tick; t++)
+            {
+                Assert.IsTrue(HostHolds(playerId, t) && Buffer(Host.Engine).IsSealed(t, playerId), $"the host holds the late joiner's tick {t}, sealed");
+                if (Buffer(Host.Engine).GetCommand(t, playerId) is ColdReconnectContinuousCommand)
+                    commandsRun++;
+            }
+            if (lateJoinerInputs == "cont")
+                Assert.Greater(commandsRun, 0, "precondition: the host ran the late joiner's command at a tick it had not sent");
+        }
+
+        // The ticks a late joiner has not sent below a full state served at the host's current tick are confirmed from its
+        // join tick on: no peer takes its commands before that tick, and the host holds none there either.
+        [Test]
+        public void ConfirmingALateJoinersUnsentTicks_LeavesTheTicksBeforeItsJoinTickEmpty()
+        {
+            StartWithALateJoiner("alt", "alt");
+            // A guest stands still, so the host runs past its verified tick.
+            for (int i = 0; i < 10; i++)
+            {
+                TestTransport.AdvanceFrame();
+                foreach (var p in _h.AllPeers)
+                    if (p != _late && p != G1 && !_h.IsCatchingUp(p))
+                        p.NetworkService.Update();
+                foreach (var p in _h.AllPeers)
+                    if (p != _late && p != G1 && p.Phase == SessionPhase.Playing)
+                        p.Engine.Update(0.025f);
+            }
+            int playerId = _late.LocalPlayerId;
+            int joinTick = Host.Engine.JoinTickOf(playerId);
+            int verified = Host.Engine.LastVerifiedTick, current = Host.Engine.CurrentTick;
+            Assert.Greater(joinTick, current, "precondition: the late joiner's join tick is past the host's current tick");
+            Assert.Less(verified + 1, current, "precondition: the host has ticks past its verified tick");
+            for (int t = verified + 1; t < current; t++)
+                Assert.IsFalse(HostHolds(playerId, t), $"precondition: the host holds no command of the late joiner at {t}");
+
+            Host.NetworkService.ConfirmUnsentTicksBelow(_late.Transport.LocalPeerId, current);
+
+            for (int t = verified + 1; t < current; t++)
+                Assert.IsFalse(HostHolds(playerId, t), $"the host holds a command of the late joiner at {t}, before its join tick");
         }
 
         [Test]
@@ -822,16 +879,16 @@ namespace xpTURN.Klotho.Network.Tests
             Host.Simulation.ServesHistory = false;
             int playerId = _late.LocalPlayerId;
             int sentAtRequest = int.MinValue;
-            bool hostLackedTheTicksBelowTheFullState = false;
+            bool hostLackedTheTicksBelowTheFullState = false, lackedBeforeThisFrame = false;
             bool served = false;
+            // The engine serves from the same event and subscribed first, so what the host held before it served is the
+            // value taken at the start of the frame.
             Host.NetworkService.OnFullStateRequested += (peerId, requestTick) =>
             {
                 if (served || peerId != _late.Transport.LocalPeerId || sentAtRequest == int.MinValue)
                     return;
                 served = true;
-                int fullStateTick = Host.Engine.CurrentTick;
-                for (int t = sentAtRequest + 1; t < fullStateTick; t++)
-                    hostLackedTheTicksBelowTheFullState |= !HostHolds(playerId, t);
+                hostLackedTheTicksBelowTheFullState = lackedBeforeThisFrame;
             };
             int resyncTick = -1;
             _late.Engine.OnResyncCompleted += t => { if (resyncTick < 0) resyncTick = t; };
@@ -844,6 +901,12 @@ namespace xpTURN.Klotho.Network.Tests
                 {
                     sentAtRequest = LastSentCmdTick(_late);
                     RequestResyncMethod.Invoke(_late.Engine, null);
+                }
+                if (sentAtRequest != int.MinValue && !served)
+                {
+                    lackedBeforeThisFrame = false;
+                    for (int t = sentAtRequest + 1; t < Host.Engine.CurrentTick; t++)
+                        lackedBeforeThisFrame |= !HostHolds(playerId, t);
                 }
                 _h.Tick();
                 AgeTheHostsWallClockCooldowns();

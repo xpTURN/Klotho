@@ -1094,6 +1094,10 @@ namespace xpTURN.Klotho.Core
             }
 
             LastServedFullStateTick = CurrentTick;
+            // The ticks of the requester below this one that it has not sent ran here on predictions of it, which the
+            // state holds: every peer confirms them with those, and the requester sends none there.
+            if (_simConfig.Mode == NetworkMode.P2P && _networkService is KlothoNetworkService p2pService)
+                p2pService.ConfirmUnsentTicksBelow(peerId, CurrentTick);
             _networkService.SendFullStateResponse(peerId, CurrentTick, _cachedFullState, _cachedFullStateHash);
 
             // requestTick is logged, never acted on: the state is served from the host's own ticks (provider

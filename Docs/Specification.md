@@ -1317,9 +1317,11 @@ per-peer response cooldown (`ResyncPolicy.RESYNC_RESPONSE_COOLDOWN_MS`, 2 s) whe
 newest such request of each guest and drops it with the guest, and every guest's when it sends a corrective reset —
 so the guest does not wait out its own retry timeout. A guest that trails the others by more than 20 ticks — the
 median of the ticks their commands were sent at, as the throttle reads them — opens the follow window it opens after a
-full state, so it makes up the time it lost while the others keep pressing inputs. The desyncs end soon after the
-guest is back, the peers end on one state, the quorum-miss watchdog lets the guest go, and the guest's own commands are
-the ones verified.
+full state, so it makes up the time it lost while the others keep pressing inputs. When the host serves its current
+tick past the last command the guest sent, every peer confirms the guest's ticks between with the commands the host
+ran there, sealed, and the full state's `NewestHeldTick` is that tick − 1, so the guest sends nothing below it. The
+desyncs end soon after the guest is back, the peers end on one state, the quorum-miss watchdog lets the guest go, and
+the guest's own commands are the ones verified.
 
 **Localizing a mismatch.** The single 64-bit value says *that* peers diverged, not *what* or *when*.
 Two peer-local aids narrow it down (both configured in §2.2, both off-by-default-free):

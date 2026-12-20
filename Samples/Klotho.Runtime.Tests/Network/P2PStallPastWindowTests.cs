@@ -19,7 +19,8 @@ namespace xpTURN.Klotho.Network.Tests
     /// it, so its commands reach them past the window: desyncs are reported and resyncs follow. What is kept is the
     /// recovery. The host answers a resync asked for inside its cooldown when the cooldown ends, so the guest does not
     /// stand at its own retry timeout, and a guest far behind the others follows them as after a full state, so it makes
-    /// up the time it lost. The desyncs end soon after the guest is back, every peer ends on one state, the watchdog lets
+    /// up the time it lost. Served the host's current tick past the commands it sent, the guest takes the ticks between as
+    /// the host ran them. The desyncs end soon after the guest is back, every peer ends on one state, the watchdog lets
     /// the guest go, and the guest's own commands are the ones verified. A request the host holds is dropped when a
     /// corrective reset goes out, and with extra delays that differ between the peers no guest's window opens over and
     /// over.
@@ -279,13 +280,7 @@ namespace xpTURN.Klotho.Network.Tests
                 foreach (var (ev, floor) in new[] { ("resync", false), ("reconnect", false), ("stall", false), ("stall", true) })
                     foreach (int stall in new[] { 45, 50, 60, 80, 120 })
                         foreach (int link in new[] { 1, 4, 8, 12 })
-                        {
-                            // A stall of 60 on the floor with continuous inputs at link 1 is left out: there the host can still
-                            // serve a resync past the guest's own commands, which the guest then fills with empty ones.
-                            if (ev == "stall" && floor && inputs == "cont" && stall == 60 && link == 1)
-                                continue;
                             yield return new TestCaseData(ev, stall, link, floor, inputs);
-                        }
         }
 
         static IEnumerable<TestCaseData> WithinTheWindow()
@@ -322,6 +317,138 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(ev == "stall" ? 0 : 1, run.Resyncs, $"the guest's resyncs {run}");
             Assert.AreEqual(0, run.EndDiff, $"the peers' states at the end {run}");
             Assert.GreaterOrEqual(run.OwnTicks, LeastOwnTicks, $"the guest's own commands verified at the end {run}");
+        }
+
+        static void AssertTheGuestRecovered(Run run)
+        {
+            Assert.LessOrEqual(run.LastDesyncAfter, LastDesyncFrames, $"the last desync {run}");
+            Assert.LessOrEqual(run.FramesRequested, MostFramesRequested, $"frames the guest stood at a resync request {run}");
+            Assert.Less(run.EndLag, MostEndLag, $"the guest's lag at the end {run}");
+            Assert.AreEqual(0, run.EndDiff, $"the peers' states at the end {run}");
+            Assert.IsFalse(run.Latched, $"the watchdog at the end {run}");
+            Assert.LessOrEqual(run.Resyncs, MostResyncs, $"the guest's resyncs {run}");
+            Assert.GreaterOrEqual(run.OwnTicks, LeastOwnTicks, $"the guest's own commands verified at the end {run}");
+        }
+
+        // Past the window, with extra delays that differ between the peers, the peers recover.
+        [TestCase(3, 0, 25)] [TestCase(3, 0, 15)] [TestCase(3, 4, 25)]
+        [TestCase(4, 0, 25)] [TestCase(4, 0, 15)] [TestCase(4, 4, 25)]
+        public void WithExtraDelaysThatDiffer_AGuestHeldUpPastTheRollbackWindow_Recovers(int peers, int guestDelay, int othersDelay)
+        {
+            var run = RunAStall("stall", 60, peers, 1, false, "cont", guestDelay, othersDelay);
+
+            AssertTheGuestRecovered(run);
+        }
+
+        // A guest held up before the answer to its resync takes the host's state past the commands it sent, and the host
+        // confirms those ticks with what it ran: the guest needs no further resync after the next one.
+        [TestCase(3, 80, 8)] [TestCase(3, 120, 1)] [TestCase(3, 120, 8)]
+        [TestCase(4, 80, 8)] [TestCase(4, 120, 1)] [TestCase(4, 120, 8)]
+        public void AGuestHeldUpBeforeTheAnswerToItsResync_ResyncsAtMostTwice(int peers, int stall, int link)
+        {
+            var run = RunAStall("resync", stall, peers, link, false, "cont");
+
+            Assert.LessOrEqual(run.Resyncs, 2, $"the guest's resyncs {run}");
+            AssertTheGuestRecovered(run);
+        }
+
+        // The frames the guest's link stays down, from 5 frames after another guest stands still.
+        const int LinkDownFrames = 30;
+
+        // A guest whose link fails while another guest stands still is stood in for by the host with empty commands it
+        // does not seal. Served the host's current tick when it is back, the guest takes those ticks sealed with the rest
+        // past its last command below that tick, and the full state carries that tick - 1 at least.
+        [TestCase(3, 45, 1)] [TestCase(3, 45, 4)] [TestCase(3, 60, 1)] [TestCase(3, 60, 4)]
+        [TestCase(4, 45, 1)] [TestCase(4, 45, 4)] [TestCase(4, 60, 1)] [TestCase(4, 60, 4)]
+        public void AGuestBackFromALinkFailure_ServedTheHostsCurrentTick_TakesTheTicksStoodInForSealed(int peers, int stall, int link)
+        {
+            var log = new InfoLog();
+            _h = Start(log, peers);
+            var host = _h.Host;
+            var g1 = _h.Guests[0];
+            var g2 = _h.Guests[1];
+            var all = _h.AllPeers.ToList();
+            PressEveryTick(all, "cont");
+            foreach (var peer in all)
+            {
+                var p = peer;
+                p.Engine.OnMatchReset += r => p.Simulation.AlignTick(p.Engine.CurrentTick);
+                p.Engine.OnResyncCompleted += t => p.Simulation.AlignTick(p.Engine.CurrentTick);
+            }
+            g1.Transport.LinkLatencyFrames = link;
+            int g1Id = g1.LocalPlayerId;
+            var received = new List<(int Tick, int NewestHeldTick)>();
+            g1.Transport.OnDataReceived += (peerId, data, length) =>
+            {
+                // A serializer per message: a serializer hands back one cached instance per message type.
+                if (new MessageSerializer().Deserialize(data, length) is FullStateResponseMessage message)
+                    received.Add((message.Tick, message.NewestHeldTick));
+            };
+            // Taken at the start of each frame: the newest tick past the host's verified tick at which it holds a command
+            // the guest pressed (or the verified tick), and whether it holds an empty command of the guest it has not
+            // sealed past that tick, below its current tick.
+            var hostBuffer = (InputBuffer)InputBufferField.GetValue(host.Engine);
+            int pressedAtFrameStart = -1;
+            bool standInsAtFrameStart = false;
+            var servedAtTheCurrentTick = new List<int>();
+            int servedOverStandIns = 0, ticksLeftOpen = 0;
+            host.NetworkService.OnFullStateRequested += (peerId, tick) =>
+            {
+                if (peerId != g1.Transport.LocalPeerId || host.Engine.LastServedFullStateTick != host.Engine.CurrentTick)
+                    return;
+                int served = host.Engine.CurrentTick;
+                servedAtTheCurrentTick.Add(served);
+                if (standInsAtFrameStart)
+                    servedOverStandIns++;
+                for (int t = pressedAtFrameStart + 1; t < served; t++)
+                {
+                    if (!host.Engine.HasCommand(t, g1Id) || host.Engine.HoldsUnsealedEmpty(t, g1Id))
+                        ticksLeftOpen++;
+                }
+            };
+
+            for (int frame = 1; frame <= EventFrame + 400; frame++)
+            {
+                if (frame == EventFrame + 5)
+                {
+                    g1.Transport.Disconnect();
+                    LastTransportReconnectField.SetValue(g1.NetworkService, long.MaxValue / 4);
+                }
+                if (frame == EventFrame + 5 + LinkDownFrames)
+                    LastTransportReconnectField.SetValue(g1.NetworkService, 0L);
+                pressedAtFrameStart = host.Engine.LastVerifiedTick;
+                for (int t = host.Engine.CurrentTick - 1; t > host.Engine.LastVerifiedTick; t--)
+                {
+                    if (hostBuffer.GetCommand(t, g1Id) is ColdReconnectContinuousCommand)
+                    {
+                        pressedAtFrameStart = t;
+                        break;
+                    }
+                }
+                standInsAtFrameStart = false;
+                for (int t = pressedAtFrameStart + 1; t < host.Engine.CurrentTick && !standInsAtFrameStart; t++)
+                    standInsAtFrameStart = host.Engine.HoldsUnsealedEmpty(t, g1Id);
+                if (frame >= EventFrame && frame < EventFrame + stall)
+                    _h.TickExcept(g2);
+                else
+                    _h.Tick();
+                if (!g1.Transport.IsConnected && g1.Phase == SessionPhase.Playing)
+                {
+                    if (!_h.IsCatchingUp(g1))
+                        g1.NetworkService.Update();
+                    g1.Engine.Update(0.025f);
+                }
+                AgeTheHostsWallClock(host);
+            }
+
+            Assert.Greater(servedOverStandIns, 0, "precondition: the host served the guest its current tick over the empty commands it stood in with");
+            Assert.AreEqual(0, ticksLeftOpen, "the guest's ticks past its last command below a full state served at the host's current tick the host held unsealed or not at all");
+            foreach (int served in servedAtTheCurrentTick)
+            {
+                var atTick = received.Where(r => r.Tick == served).ToList();
+                Assert.AreEqual(1, atTick.Count, $"precondition: one full state at tick {served} reached the guest");
+                Assert.GreaterOrEqual(atTick[0].NewestHeldTick, served - 1, $"the newest held tick of the full state at {served}");
+            }
         }
 
         // T3 — a resync asked for inside the host's cooldown is answered when the cooldown ends, before the guest's own

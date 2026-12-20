@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.19.12] - 2026-12-20
+
+### Fixed
+
+- **A guest served a resync past the commands it sent no longer diverges.** A P2P host far behind on its verified
+  ticks serves its current tick, which holds the host's predictions of the guest for ticks the guest never sent.
+  The guest then sent empty commands there and the peers' states split. The host now confirms those ticks with the
+  commands it ran, sealed on every peer, and the full state's newest held tick is the tick before it.
+
+### Tests
+
+- **A guest served a resync past the commands it sent.** 24 new dotnet tests, replacing one; on 0.19.11 twenty
+  fail and one does not build. A guest held up past the rollback window recovers with continuous inputs at link 1
+  and with extra delays that differ between the peers; a guest held up before the answer to its resync resyncs at
+  most twice; the ticks below such a full state are sealed, also those the host stood in for, and it carries its
+  tick - 1; a late joiner's ticks before its join tick are not filled.
+
 ## [0.19.11] - 2026-12-20
 
 ### Fixed
