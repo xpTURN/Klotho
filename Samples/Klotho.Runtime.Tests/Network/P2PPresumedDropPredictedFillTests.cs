@@ -48,6 +48,8 @@ namespace xpTURN.Klotho.Network.Tests
         // The verified ticks compared at the end, and the frame after the leave at which g2 asks for a full state.
         const int EndTicksCompared = 20;
         const int ResyncFramesAfterTheLeave = 20;
+        // The frames after the leave at which g1's link drops.
+        const int LinkDropFramesAfterTheLeave = 60;
 
         static readonly FieldInfo InputBufferField = typeof(KlothoEngine).GetField("_inputBuffer", Priv);
         static readonly FieldInfo SnapshotsField = typeof(TestSimulation).GetField("_stateSnapshots", Priv);
@@ -94,12 +96,12 @@ namespace xpTURN.Klotho.Network.Tests
         // The extra delay a link measured at the accept gives every peer: its round trip, clamped to half the rollback window.
         static int RoundTripExtraDelay(int link) => Math.Min(2 * link + 2, 25);
 
-        KlothoTestHarness Start(InfoLog log, int peers)
+        KlothoTestHarness Start(InfoLog log, int peers, bool watchdogOff = false)
         {
             TestTransport.Reset();
             StreamPool.Clear();
             var h = new KlothoTestHarness(log);
-            h.WithSimulationConfig(new SimulationConfig { CatchupMaxTicksPerFrame = 5 });
+            h.WithSimulationConfig(new SimulationConfig { CatchupMaxTicksPerFrame = 5, QuorumMissDropTicks = watchdogOff ? 0 : QuorumMissDropTicks });
             h.CreateHost(4);
             for (int i = 1; i < peers; i++)
                 h.AddGuest();
@@ -202,31 +204,53 @@ namespace xpTURN.Klotho.Network.Tests
             public int ResyncTick = int.MinValue;
             public int FillTicksChecked, FillTicksMissing, FillTicksOff;
             public string FirstOff;
+            // The tick the watchdog found g1 stalled at, and over [StallTick, A]: the ticks the host verified a command
+            // of g1 other than the one it last ran there with, and those the live peers verified differently.
+            public int StallTick = int.MinValue;
+            public int HostRanTicksChecked, HostRanTicksOff, FillTicksDisagreeing;
+            public string FirstHostRanOff;
+            // The host's tick when it learned of g1's dropped link, and over (R, that tick): the ticks the host verified a
+            // command of g1 other than the one it had run there by then, those it had run g1 on a command other than the
+            // empty one at, and those the live peers verified differently.
+            public int NoticeTick = int.MinValue;
+            public int NoticeRanTicksChecked, NoticeRanTicksPredicted, NoticeRanTicksOff, NoticeTicksDisagreeing;
+            public string FirstNoticeRanOff;
 
             public override string ToString()
                 => $"[{Form}] watchdog activations {Activations} R {R} A {A} (A - R {A - R}) command at R {CommandAtR} " +
                    $"desyncs after the leave {DesyncsAfterTheLeave} clamped rollbacks {ClampedRollbacks} " +
                    $"full state requests {FullStateRequests} (forced {ForcedRequests}) resync tick {ResyncTick} " +
                    $"end ticks differing {EndTicksDiffering} of {EndTicksCompared} verified at the end {VerifiedAtTheEnd} " +
-                   $"fill ticks checked {FillTicksChecked} missing {FillTicksMissing} off {FillTicksOff} first off {FirstOff}";
+                   $"fill ticks checked {FillTicksChecked} missing {FillTicksMissing} off {FillTicksOff} first off {FirstOff} " +
+                   $"stall tick {StallTick} host ran ticks checked {HostRanTicksChecked} off {HostRanTicksOff} first off {FirstHostRanOff} " +
+                   $"fill ticks the peers verified differently {FillTicksDisagreeing} " +
+                   $"notice tick {NoticeTick} ticks checked against the notice {NoticeRanTicksChecked} (predicted {NoticeRanTicksPredicted}) " +
+                   $"off {NoticeRanTicksOff} first off {FirstNoticeRanOff} the peers verified differently {NoticeTicksDisagreeing}";
         }
 
-        static string FormKey(int peers, int link, bool floor, int stall, int otherLink, string inputs, int resyncAfter)
+        static string FormKey(int peers, int link, bool floor, int stall, int otherLink, string inputs, int resyncAfter, int leaveFrame,
+            int dropAfter, bool hostDrops, bool watchdogOff)
             => $"peers {peers} link {link} {(floor ? "floor" : "round trip")} stall {stall} other {otherLink} {inputs}" +
-               $"{(resyncAfter >= 0 ? $" resync {resyncAfter} frames after the leave" : "")}";
+               $"{(resyncAfter >= 0 ? $" resync {resyncAfter} frames after the leave" : "")}" +
+               $"{(leaveFrame != LeaveFrame ? $" leave at frame {leaveFrame}" : "")}" +
+               $"{(dropAfter >= 0 ? $" link drops {dropAfter} frames after the leave{(hostDrops ? " on the host's side" : "")}" : "")}" +
+               $"{(watchdogOff ? " watchdog off" : "")}";
 
         // `peers` (host included). g1 on a link of `link` frames, the other guests on `otherLink`. With a round trip every
         // peer runs at the extra delay of g1's round trip; on the floor no extra delay is pushed. g1's loop stops for `stall`
-        // frames from frame 60, and g1 leaves for good at frame 160; with `resyncAfter`, g2 asks for a full state that many
-        // frames after. The commands every live peer verifies for g1 are read as each tick is verified.
-        Run RunAForm(int peers, int link, bool floor, int stall, int otherLink, string inputs = "continuous", int resyncAfter = -1)
+        // frames from frame 60, and g1 leaves for good at `leaveFrame`; with `resyncAfter`, g2 asks for a full state that many
+        // frames after. With `dropAfter`, g1's link drops that many frames after the leave: on g1's side, the host learning
+        // of it at once, or with `hostDrops` by the host, which learns of it at its next poll. The commands every live peer
+        // verifies for g1 are read as each tick is verified, and the command the host runs g1 with as it runs each tick.
+        Run RunAForm(int peers, int link, bool floor, int stall, int otherLink, string inputs = "continuous", int resyncAfter = -1,
+            int leaveFrame = LeaveFrame, int dropAfter = -1, bool hostDrops = false, bool watchdogOff = false)
         {
-            string key = FormKey(peers, link, floor, stall, otherLink, inputs, resyncAfter);
+            string key = FormKey(peers, link, floor, stall, otherLink, inputs, resyncAfter, leaveFrame, dropAfter, hostDrops, watchdogOff);
             if (Runs.TryGetValue(key, out var cached))
                 return cached;
 
             var log = new InfoLog();
-            _h = Start(log, peers);
+            _h = Start(log, peers, watchdogOff);
             var run = new Run { Form = key };
             var host = _h.Host;
             var g1 = _h.Guests[0];
@@ -262,21 +286,55 @@ namespace xpTURN.Klotho.Network.Tests
                 var commands = verified[i];
                 live[i].Engine.OnFrameVerified += t => commands[t] = Describe(buffer.GetCommand(t, g1Player));
             }
-
-            for (int frame = 1; frame <= LeaveFrame + FramesAfter; frame++)
+            var hostRan = new Dictionary<int, string>();
+            host.Simulation.OnTickCommands = (t, tickCommands) =>
             {
-                if (resyncAfter >= 0 && frame == LeaveFrame + resyncAfter)
+                ICommand ran = null;
+                for (int c = 0; c < tickCommands.Count; c++)
+                {
+                    if (tickCommands[c].PlayerId == g1Player)
+                    {
+                        ran = tickCommands[c];
+                        break;
+                    }
+                }
+                hostRan[t] = Describe(ran);
+            };
+            // What the host had run g1 with when it learned of the dropped link, and its tick then.
+            Dictionary<int, string> ranAtTheNotice = null;
+            if (dropAfter >= 0)
+            {
+                host.Transport.DeferPeerDisconnected = hostDrops;
+                host.NetworkService.OnPlayerDisconnected += player =>
+                {
+                    if (ranAtTheNotice != null)
+                        return;
+                    ranAtTheNotice = new Dictionary<int, string>(hostRan);
+                    run.NoticeTick = host.Engine.CurrentTick;
+                };
+            }
+
+            for (int frame = 1; frame <= leaveFrame + FramesAfter; frame++)
+            {
+                if (resyncAfter >= 0 && frame == leaveFrame + resyncAfter)
                 {
                     RequestResyncMethod.Invoke(g2.Engine, null);
                     forced = true;
                     run.ForcedRequests = 1;
                 }
-                if (frame == LeaveFrame)
+                if (frame == leaveFrame)
                 {
                     left = true;
                     log.Messages.Clear();
                 }
-                if (frame >= LeaveFrame || (frame >= StallFrame && frame < StallFrame + stall))
+                if (dropAfter >= 0 && frame == leaveFrame + dropAfter)
+                {
+                    if (hostDrops)
+                        _h.DisconnectPeer(g1);
+                    else
+                        g1.Transport.Disconnect();
+                }
+                if (frame >= leaveFrame || (frame >= StallFrame && frame < StallFrame + stall))
                     _h.TickExcept(g1);
                 else
                     _h.Tick();
@@ -289,7 +347,10 @@ namespace xpTURN.Klotho.Network.Tests
             run.FullStateRequests = log.Count("Full state request: currentTick");
             var g1Activation = activations.FirstOrDefault(m => m.Contains($"playerId={g1Player},"));
             if (g1Activation != null)
-                run.A = IntAfter(g1Activation, "stallTick=") - 1 + IntAfter(g1Activation, "lag=");
+            {
+                run.StallTick = IntAfter(g1Activation, "stallTick=");
+                run.A = run.StallTick - 1 + IntAfter(g1Activation, "lag=");
+            }
 
             // R: the first tick of g1's newest command the host verified — the fill repeats its number past it.
             var hostVerified = verified[live.IndexOf(host)];
@@ -305,6 +366,24 @@ namespace xpTURN.Klotho.Network.Tests
             }
             if (run.R != int.MinValue)
                 run.CommandAtR = hostVerified[run.R];
+            if (ranAtTheNotice != null && run.R != int.MinValue)
+            {
+                for (int t = run.R + 1; t < run.NoticeTick; t++)
+                {
+                    if (!hostVerified.TryGetValue(t, out var held) || !ranAtTheNotice.TryGetValue(t, out var ran))
+                        continue;
+                    run.NoticeRanTicksChecked++;
+                    if (ran != "E")
+                        run.NoticeRanTicksPredicted++;
+                    if (held != ran)
+                    {
+                        run.NoticeRanTicksOff++;
+                        run.FirstNoticeRanOff ??= $"the host verified {held} at tick {t}, and had run {ran} by the notice";
+                    }
+                    if (verified.Where(v => v.ContainsKey(t)).Select(v => v[t]).Distinct().Count() > 1)
+                        run.NoticeTicksDisagreeing++;
+                }
+            }
             if (run.A != int.MinValue && run.R != int.MinValue)
             {
                 for (int t = run.R + 1; t <= run.A; t++)
@@ -324,6 +403,26 @@ namespace xpTURN.Klotho.Network.Tests
                             run.FirstOff ??= $"p{live[i].LocalPlayerId} verified {held} at tick {t}, not {predicted}";
                         }
                     }
+                }
+            }
+
+            if (run.StallTick != int.MinValue)
+            {
+                var hostVerifiedFill = verified[live.IndexOf(host)];
+                for (int t = run.StallTick; t <= run.A; t++)
+                {
+                    if (hostVerifiedFill.TryGetValue(t, out var held) && hostRan.TryGetValue(t, out var ran))
+                    {
+                        run.HostRanTicksChecked++;
+                        if (held != ran)
+                        {
+                            run.HostRanTicksOff++;
+                            run.FirstHostRanOff ??= $"the host verified {held} at tick {t}, and ran {ran}";
+                        }
+                    }
+                    var heldByThePeers = verified.Where(v => v.ContainsKey(t)).Select(v => v[t]).Distinct().Count();
+                    if (heldByThePeers > 1)
+                        run.FillTicksDisagreeing++;
                 }
             }
 
@@ -443,6 +542,43 @@ namespace xpTURN.Klotho.Network.Tests
             AssertNoPeerIsLeftBehindItsWindow(run);
         }
 
+        // g1 stops for `stall` frames, shorter than the watchdog's silence gate, and leaves one frame after it resumes.
+        // With no extra delay on its link, the commands it sends on resuming reach the host past the host's rollback
+        // window: the host's rollback stops at the window's edge, and the ticks below it keep the prediction it ran
+        // them with, made before those commands arrived.
+        static IEnumerable<TestCaseData> LeavesRightAfterAStall()
+        {
+            foreach (var (link, stall) in new[] { (15, 44), (25, 40), (25, 44), (30, 40), (30, 44) })
+                foreach (int peers in new[] { 3, 4 })
+                    yield return new TestCaseData(peers, link, stall);
+        }
+
+        Run RunLeavingRightAfterAStall(int peers, int link, int stall)
+            => RunAForm(peers, link, true, stall, 2, leaveFrame: StallFrame + stall + 1);
+
+        // T10 — the watchdog fills the ticks the host passed with the predictions it ran them with: the host verifies for
+        // g1 at each tick from the stall tick to the watchdog's tick the command it last ran there, past its rollback
+        // window too, and every live peer verifies the same commands.
+        [TestCaseSource(nameof(LeavesRightAfterAStall))]
+        public void AGuestThatLeavesRightAfterAStall_IsVerifiedWithTheCommandsTheHostRan(int peers, int link, int stall)
+        {
+            var run = RunLeavingRightAfterAStall(peers, link, stall);
+            AssertTheWatchdogFilled(run);
+            Assert.Greater(run.A - run.StallTick, MaxRollbackTicks, $"precondition: the fill reaches past the host's rollback window {run}");
+            Assert.AreEqual(run.A - run.StallTick + 1, run.HostRanTicksChecked, $"precondition: the host ran and verified every filled tick {run}");
+            Assert.AreEqual(0, run.HostRanTicksOff, $"filled ticks the host verified a command other than the one it ran at {run}");
+            Assert.AreEqual(0, run.FillTicksDisagreeing, $"filled ticks the live peers verified different commands at {run}");
+        }
+
+        // T11 — the same forms end with every live peer on the same state.
+        [TestCaseSource(nameof(LeavesRightAfterAStall))]
+        public void AGuestThatLeavesRightAfterAStall_EndsInTheSameState(int peers, int link, int stall)
+        {
+            var run = RunLeavingRightAfterAStall(peers, link, stall);
+            AssertTheWatchdogFilled(run);
+            Assert.AreEqual(0, run.EndTicksDiffering, $"verified ticks the live peers hold different states for at the end {run}");
+        }
+
         // ── Regressions ──
 
         // T5 — commands that are not continuous: every peer predicted g1 empty, and the fill is empty.
@@ -524,6 +660,33 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(0, differing, $"verified ticks the peers hold different states for at the end {form}");
             if (noDesync)
                 Assert.AreEqual(0, desyncs, $"desyncs {form}");
+        }
+
+        // g1 on a link of one frame with no extra delay leaves at frame 160, and its link drops 60 frames later with the
+        // watchdog off, so the host learns of g1 only from the link.
+        static IEnumerable<TestCaseData> LinkDropsAfterTheLeave()
+        {
+            foreach (int peers in new[] { 3, 4 })
+                foreach (bool hostDrops in new[] { false, true })
+                    foreach (int otherLink in new[] { 2, 8 })
+                        yield return new TestCaseData(peers, hostDrops, otherLink);
+        }
+
+        // T12 — the host fills the ticks from g1's last command to the one it learned of the dropped link at with the
+        // predictions it had run them with by then: it verifies there the commands it had run when it learned of it, every
+        // live peer verifies the same commands, and every live peer ends on one state.
+        [TestCaseSource(nameof(LinkDropsAfterTheLeave))]
+        public void ALinkThatDropsAfterTheLeave_IsFilledWithTheCommandsTheHostHadRun(int peers, bool hostDrops, int otherLink)
+        {
+            var run = RunAForm(peers, 1, true, 0, otherLink, dropAfter: LinkDropFramesAfterTheLeave, hostDrops: hostDrops, watchdogOff: true);
+            Assert.AreNotEqual(int.MinValue, run.NoticeTick, $"precondition: the host learned of g1's dropped link {run}");
+            Assert.AreNotEqual(int.MinValue, run.R, $"precondition: the host verified a command of g1 {run}");
+            Assert.AreEqual(run.NoticeTick - run.R - 1, run.NoticeRanTicksChecked, $"precondition: the host ran and verified every tick from g1's last command to the notice {run}");
+            Assert.Greater(run.NoticeRanTicksPredicted, 0, $"precondition: the host ran g1 there on a command other than the empty one {run}");
+            Assert.AreEqual(0, run.NoticeRanTicksOff, $"ticks the host verified a command of g1 other than the one it had run by the notice at {run}");
+            Assert.AreEqual(0, run.NoticeTicksDisagreeing, $"ticks the live peers verified different commands at {run}");
+            Assert.Greater(run.EndTicksCompared, 0, $"precondition: verified ticks to compare at the end {run}");
+            Assert.AreEqual(0, run.EndTicksDiffering, $"verified ticks the live peers hold different states for at the end {run}");
         }
 
         // T9 — once warm, the watchdog's fill of a player's predicted commands allocates nothing: the predictions, the inserts

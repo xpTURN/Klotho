@@ -125,13 +125,21 @@ namespace xpTURN.Klotho.Core
         private ICommand _engineEmptyCommandCache;
 
         // Range fill for a player the quorum-miss watchdog presumes dropped. The watchdog tells no other peer, so each
-        // ran these ticks on its prediction of the player; at each tick in [fromTick, toTickInclusive] this inserts that
-        // prediction, and the fill reaches no peer as a mispredicted input, past its rollback window or not. Every
-        // prediction is taken before any is inserted (an inserted one would be read as the player's newest command and
-        // repeat it past the end of the prediction), on the prediction path, past the disconnected check. A tick already
-        // held is skipped, and one predicted empty gets the empty command; every inserted tick is sealed, and the chain
-        // advances once, as in ForceInsertEmptyCommandsRange. inserted receives per tick the predicted command inserted
-        // there, or null; the buffer owns those commands.
+        // ran these ticks on its prediction of the player; at each tick in [fromTick, toTickInclusive] this inserts
+        // that prediction, and the verified command is the one the host ran. At a tick below the current tick it is the
+        // prediction the host ran there, taken from the pending predictions: a late command of the player that reached
+        // the host past its rollback window changes the prediction made now, while the ticks below the window's edge
+        // keep the one they ran with. A peer whose rollback window reached further back than the host's ran such a tick
+        // again on that late command and keeps what it ran there; its state there already differs from the host's,
+        // whatever the fill. No tick or rollback runs between the host marking the player disconnected and its fill of
+        // the ticks below the one it marked it at, so each pending prediction taken there was made from the player's
+        // commands, never the empty command a disconnected player is predicted with. At the current tick, and at a tick
+        // with no pending prediction, the player is predicted now. Every prediction is taken before any is inserted (an
+        // inserted one would be read as the player's newest command and repeat it past the end of the prediction); one
+        // made now is made on the prediction path, past the disconnected check. A tick already held is skipped, and one
+        // predicted empty gets the empty command; every inserted tick is sealed, and the chain advances once, as in
+        // ForceInsertEmptyCommandsRange.
+        // inserted receives per tick the predicted command inserted there, or null; the buffer owns those commands.
         internal void ForceInsertPredictedCommandsRange(int playerId, int fromTick, int toTickInclusive, List<ICommand> inserted)
         {
             inserted.Clear();
@@ -142,8 +150,24 @@ namespace xpTURN.Klotho.Core
                 ICommand predicted = null;
                 if (!_inputBuffer.HasCommandForTick(t, playerId))
                 {
-                    GetPreviousCommands(playerId, PREDICTION_HISTORY_COUNT, t);
-                    predicted = _inputPredictor.PredictInput(playerId, t, _previousCommandsCache);
+                    if (t < CurrentTick)
+                    {
+                        for (int i = 0; i < _pendingCommands.Count; i++)
+                        {
+                            var pending = _pendingCommands[i];
+                            if (pending.Tick == t && pending.PlayerId == playerId)
+                            {
+                                predicted = pending;
+                                _pendingCommands.RemoveAt(i);
+                                break;
+                            }
+                        }
+                    }
+                    if (predicted == null)
+                    {
+                        GetPreviousCommands(playerId, PREDICTION_HISTORY_COUNT, t);
+                        predicted = _inputPredictor.PredictInput(playerId, t, _previousCommandsCache);
+                    }
                     if (predicted is EmptyCommand)
                     {
                         CommandPool.Return(predicted);

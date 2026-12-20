@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.19.13] - 2026-12-20
+
+### Fixed
+
+- **The quorum-miss watchdog confirms the commands the host ran.** When a P2P guest's commands reached the host past
+  its rollback window and the guest then left, the watchdog filled the ticks below with a prediction made anew, which
+  repeated the late command, while the host had run those ticks on the earlier prediction. The verified commands, and
+  a replay recorded from them, then differed from the match the host ran. The host now fills the ticks it has run
+  with the predictions it ran them with.
+
+### Tests
+
+- **The watchdog's fill after a late command.** 20 new dotnet tests; on 0.19.12 ten fail. A guest that leaves right
+  after a stall on a link with no extra delay is verified with the commands the host ran, the same on every peer,
+  and every peer ends on one state.
+- **The fill after a dropped link.** Eight new dotnet tests; none fail on 0.19.12. When a guest's link drops after it
+  leaves, the ticks from its last command are verified with the commands the host had run when it learned of the
+  drop, the same on every peer.
+
 ## [0.19.12] - 2026-12-20
 
 ### Fixed
