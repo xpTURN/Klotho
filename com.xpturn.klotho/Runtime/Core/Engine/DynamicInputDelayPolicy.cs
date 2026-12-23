@@ -52,7 +52,6 @@ namespace xpTURN.Klotho.Core
 
         internal void Detach()
         {
-            if (_engine.IsHost) return;
             _engine.OnCommandRejected   -= HandleCommandRejected;
             _engine.OnRollbackExecuted  -= HandleRollback;
             _engine.OnExtraDelayChanged -= HandleExtraDelayChanged;
@@ -87,6 +86,7 @@ namespace xpTURN.Klotho.Core
 
         private void HandleCommandRejected(int tick, int cmdTypeId, RejectionReason reason)
         {
+            if (_engine.IsHost) return;
             if (reason != RejectionReason.PastTick) return;
             HandleReactivePastTick(tick, cmdTypeId);
         }
@@ -138,6 +138,7 @@ namespace xpTURN.Klotho.Core
 
         private void HandleRollback(int fromTick, int toTick)
         {
+            if (_engine.IsHost) return;
             var cfg = _engine.SimulationConfig;
             if (_engine.RecommendedExtraDelay >= cfg.ReactiveMax) return;
 

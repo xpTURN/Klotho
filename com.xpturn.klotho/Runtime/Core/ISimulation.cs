@@ -10,7 +10,7 @@ namespace xpTURN.Klotho.Core
     public interface ISimulation
     {
         /// <summary>
-        /// Current simulation tick.
+        /// Current simulation tick. After <see cref="RestoreFromFullState"/> it is the tick the full state was taken at.
         /// </summary>
         int CurrentTick { get; }
 
@@ -64,6 +64,10 @@ namespace xpTURN.Klotho.Core
         /// </summary>
         void Reset();
 
+        /// <summary>
+        /// Replace the state with a full state. Afterwards <see cref="CurrentTick"/> is the tick the state was taken at:
+        /// the engine calls <see cref="SaveSnapshot"/> right after the restore, so that snapshot is keyed by that tick.
+        /// </summary>
         void RestoreFromFullState(byte[] stateData);
 
         byte[] SerializeFullState();

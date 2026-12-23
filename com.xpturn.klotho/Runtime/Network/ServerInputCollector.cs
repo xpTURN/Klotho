@@ -295,10 +295,11 @@ namespace xpTURN.Klotho.Network
             // server-side invariant guarding any future sender / regression. Never let an arriving
             // EmptyCommand replace a stored non-Empty (real) cmd — last-write-wins would eat the button.
             // real-over-empty / real-over-real / empty-over-empty keep the existing last-write behavior.
-            // The skipped empty is left to GC, matching how a displaced cmd is handled on overwrite.
+            // The skipped empty goes back to the pool, as a displaced cmd does on overwrite.
             if (overwrite && command is EmptyCommand && !(existing is EmptyCommand))
             {
                 _logger?.KDebug($"[Server][DIAG] Empty-no-overwrite-real: tick={tick}, pid={playerId}, kept={existing.GetType().Name}, droppedEmpty");
+                CommandPool.Return(command);
                 return true;
             }
 
@@ -315,6 +316,8 @@ namespace xpTURN.Klotho.Network
             tickInputs[playerId] = command;
             if (!overwrite)
                 _acceptedCount++;
+            else if (!ReferenceEquals(existing, command))
+                CommandPool.Return(existing);
             _logger?.KDebug($"[Server][DIAG] Accept: tick={tick}, lastExec={_lastExecutedTick}, pid={playerId}, cmd={command.GetType().Name}, overwrite={overwrite}, slotCount={tickInputs.Count}");
             return true;
         }

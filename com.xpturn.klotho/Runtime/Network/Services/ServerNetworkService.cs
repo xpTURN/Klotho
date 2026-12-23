@@ -97,8 +97,9 @@ namespace xpTURN.Klotho.Network
         // Reused scratch for the pending-peer sweep (collect-then-remove without mutating during iteration).
         private readonly List<int> _expiredPendingPeers = new List<int>();
 
-        // Injectable clock for the pending-peer sweep (deterministic unit tests). Defaults to wall clock;
-        // Initialize may override. Only the sweep path (Update's `now` + HandlePeerConnected anchor) uses it.
+        // Injectable clock (deterministic unit tests); wall clock by default. Update's `now` (handshake and
+        // pending-peer timeouts, identity validations, the bootstrap window, the ping schedule and each ping's send
+        // time), the HandlePeerConnected anchor, the desync-probe rate limit and a pong's round trip read it.
         private Func<long> _nowProvider = () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         // Spectators
@@ -122,6 +123,15 @@ namespace xpTURN.Klotho.Network
         private int _randomSeed;
         private long _lastPingTime;
         private int _pingSequence;
+        // The sequence and send time of the last SENT_PING_SLOTS pings, at sequence % SENT_PING_SLOTS.
+        private const int SENT_PING_SLOTS = 8;
+        private readonly int[] _sentPingSequences = new int[SENT_PING_SLOTS];
+        private readonly long[] _sentPingTimes = new long[SENT_PING_SLOTS];
+        // The nonce each of those pings carried as its timestamp, which a client echoes: drawn from a cryptographic
+        // source, so a client cannot answer a ping before it went out.
+        private readonly long[] _sentPingNonces = new long[SENT_PING_SLOTS];
+        // The latest ping sequence each peer answered.
+        private readonly Dictionary<int, int> _lastAnsweredPingSequences = new Dictionary<int, int>();
         private long _gameStartTime;
 
         // RTT metrics (match identification)
@@ -140,9 +150,17 @@ namespace xpTURN.Klotho.Network
         // Seed entries written at CompletePeerSync to avoid redundant first push.
         private readonly Dictionary<int, int> _lastPushedExtraDelay = new Dictionary<int, int>();
         private readonly Dictionary<int, long> _lastPushTimeMs = new Dictionary<int, long>();
-        // Per-peer reported effective extra-delay (client reactive absorption). Folded into
-        // the RTT-based baseline (max). Reset on disconnect / handshake — same lifecycle as above.
-        private readonly Dictionary<int, int> _reportedEffective = new Dictionary<int, int>();
+        // Per-peer reported effective extra-delay (client reactive absorption) and the server tick it was last reported or
+        // stepped down at. Folded into the RTT-based baseline (max). Reset on disconnect / handshake — same lifecycle as above.
+        private readonly Dictionary<int, (int Value, int Tick)> _reportedEffective = new Dictionary<int, (int Value, int Tick)>();
+        // Each peer's decay interval, once its report has stepped down, and the server tick of that step (-1 once a
+        // raise has answered it). A raise is a report above both the last one and the value last pushed to the peer, so
+        // a peer echoing a push is not one. Same lifecycle as _reportedEffective.
+        private readonly Dictionary<int, (int Interval, int DecayTick)> _reportDecays = new Dictionary<int, (int Interval, int DecayTick)>();
+        // The first raise within this many server ticks of a step down doubles that peer's decay interval, up to
+        // REPORT_DECAY_MAX_FACTOR times ReactiveDeEscalateStableTicks; a later first raise puts it back.
+        private const int REPORT_DECAY_BACKOFF_TICKS = 400;
+        private const int REPORT_DECAY_MAX_FACTOR = 8;
         private const int EXTRA_DELAY_PUSH_THRESHOLD_UP = 2;       // ticks — fast UP response (storm prevention)
         private const int EXTRA_DELAY_PUSH_THRESHOLD_DOWN = 4;     // ticks — conservative DOWN (oscillation buffer)
         private const long MIN_PUSH_INTERVAL_MS = 500;             // per-peer push frequency cap
@@ -260,6 +278,8 @@ namespace xpTURN.Klotho.Network
                     _lastPushedExtraDelay.Clear();
                     _lastPushTimeMs.Clear();
                     _reportedEffective.Clear();
+                    _reportDecays.Clear();
+                    _lastAnsweredPingSequences.Clear();
                     // Final flush of any in-progress PastTick bursts before clearing.
                     foreach (var kvp in _pastTickBursts)
                         EmitBurstDuration(kvp.Key, kvp.Value);
@@ -406,9 +426,9 @@ namespace xpTURN.Klotho.Network
             _transport.OnPeerDisconnected += HandlePeerDisconnected;
         }
 
-        /// <summary>Test seam: override the clock used by the pending-peer eviction sweep (Update's `now` and
-        /// the HandlePeerConnected anchor) so the timeout can be unit-tested deterministically. No-op for a
-        /// null argument; production never calls this (default = wall clock).</summary>
+        /// <summary>Test seam: override the server's injectable clock (see _nowProvider) so its timeouts, rate
+        /// limits and round trips can be unit-tested deterministically. No-op for a null argument; production never
+        /// calls this (default = wall clock).</summary>
         public void SetNowProviderForTest(Func<long> nowProvider)
         {
             if (nowProvider != null) _nowProvider = nowProvider;
@@ -853,9 +873,15 @@ namespace xpTURN.Klotho.Network
             {
                 _lastPingTime = now;
                 _pingSequence++;
+                Span<byte> nonceBytes = stackalloc byte[8];
+                System.Security.Cryptography.RandomNumberGenerator.Fill(nonceBytes);
+                long nonce = BitConverter.ToInt64(nonceBytes);
                 var ping = _pingMessageCache;
-                ping.Timestamp = now;
+                ping.Timestamp = nonce;
                 ping.Sequence = _pingSequence;
+                _sentPingSequences[_pingSequence % SENT_PING_SLOTS] = _pingSequence;
+                _sentPingTimes[_pingSequence % SENT_PING_SLOTS] = now;
+                _sentPingNonces[_pingSequence % SENT_PING_SLOTS] = nonce;
                 using (var serialized = _messageSerializer.SerializePooled(ping))
                 {
                     foreach (var kvp in _peerToPlayer)
@@ -1188,8 +1214,25 @@ namespace xpTURN.Klotho.Network
         private void HandleReactiveExtraDelayReport(int peerId, ReactiveExtraDelayReportMessage msg)
         {
             if (Phase != SessionPhase.Playing) return;
-            _reportedEffective[peerId] = msg.EffectiveExtraDelay < 0 ? 0 : msg.EffectiveExtraDelay;
-            _logger?.KInformation($"[Metrics][ReactiveReport] {{\"role\":\"sd-server\",\"dir\":\"absorb\",\"peerId\":{peerId},\"reportedEffective\":{_reportedEffective[peerId]}}}");
+            int reported = msg.EffectiveExtraDelay < 0 ? 0 : msg.EffectiveExtraDelay;
+            bool hasPrev = _reportedEffective.TryGetValue(peerId, out var prevReported);
+            bool changed = !hasPrev || prevReported.Value != reported;
+            int tick = _engine?.CurrentTick ?? 0;
+            // The first raise after a step down — a report above the value last pushed to the peer as well — sets the
+            // peer's next decay interval (REPORT_DECAY_BACKOFF_TICKS).
+            int lastPushed = _lastPushedExtraDelay.TryGetValue(peerId, out int pushed) ? pushed : 0;
+            if (hasPrev && reported > prevReported.Value && reported > lastPushed
+                && _reportDecays.TryGetValue(peerId, out var decay) && decay.DecayTick >= 0)
+            {
+                int stable = _simConfig.ReactiveDeEscalateStableTicks;
+                int interval = tick - decay.DecayTick <= REPORT_DECAY_BACKOFF_TICKS
+                    ? System.Math.Min(decay.Interval * 2, stable * REPORT_DECAY_MAX_FACTOR)
+                    : stable;
+                _reportDecays[peerId] = (interval, -1);
+            }
+            _reportedEffective[peerId] = (reported, tick);
+            if (changed)
+                _logger?.KInformation($"[Metrics][ReactiveReport] {{\"role\":\"sd-server\",\"dir\":\"absorb\",\"peerId\":{peerId},\"reportedEffective\":{reported}}}");
             if (_peerToPlayer.TryGetValue(peerId, out int playerId))
                 MaybePushExtraDelayUpdate(playerId, peerId);
         }
@@ -1704,9 +1747,20 @@ namespace xpTURN.Klotho.Network
 
         private void HandlePongMessage(int peerId, PongMessage msg)
         {
-            long rtt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - msg.Timestamp;
+            // A pong counts once, for one of the last pings this server sent and echoing the nonce that ping carried, and
+            // its round trip runs from when that ping went out, not from anything the pong carries.
+            int sequence = msg.Sequence;
+            int slot = sequence > 0 ? sequence % SENT_PING_SLOTS : 0;
+            if (sequence <= 0 || _sentPingSequences[slot] != sequence)
+                return;
+            if (msg.Timestamp != _sentPingNonces[slot])
+                return;
+            long rtt = _nowProvider() - _sentPingTimes[slot];
             if (_peerToPlayer.TryGetValue(peerId, out int playerId))
             {
+                if (_lastAnsweredPingSequences.TryGetValue(peerId, out int answered) && sequence <= answered)
+                    return;
+                _lastAnsweredPingSequences[peerId] = sequence;
                 var player = FindPlayerById(playerId);
                 if (player != null)
                     player.Ping = (int)rtt;
@@ -1799,7 +1853,18 @@ namespace xpTURN.Klotho.Network
             // Fold the client's reported effective extra-delay into the
             // authoritative baseline so a client's locally-observed reactive correction migrates to the
             // server. Clamped to the rollback budget (MaxRollbackTicks/2) — same bound as the calculator.
-            int reported = _reportedEffective.TryGetValue(peerId, out int r) ? r : 0;
+            // A report steps down by ReactiveStep once its decay interval passes with no new report, so a delay the client
+            // reports back after a push does not keep it there. The interval is ReactiveDeEscalateStableTicks server ticks,
+            // longer for a peer whose raises keep following its steps down.
+            int tick = _engine?.CurrentTick ?? 0;
+            int decayInterval = _reportDecays.TryGetValue(peerId, out var decay) ? decay.Interval : _simConfig.ReactiveDeEscalateStableTicks;
+            if (_reportedEffective.TryGetValue(peerId, out var used) && used.Value > 0
+                && tick - used.Tick >= decayInterval)
+            {
+                _reportedEffective[peerId] = (System.Math.Max(0, used.Value - _simConfig.ReactiveStep), tick);
+                _reportDecays[peerId] = (decayInterval, tick);
+            }
+            int reported = _reportedEffective.TryGetValue(peerId, out var r) ? r.Value : 0;
             int newExtraDelay = System.Math.Min(System.Math.Max(rttBased, reported), _simConfig.MaxRollbackTicks / 2);
 
             // First entry path is seeded at CompletePeerSync / CompleteLateJoinSync /
@@ -1874,6 +1939,7 @@ namespace xpTURN.Klotho.Network
             _resyncState.Remove(peerId);
             _probeServeState.Remove(peerId);
             _verdictReportState.Remove(peerId);
+            _lastAnsweredPingSequences.Remove(peerId);
 
             if (_peerToPlayer.TryGetValue(peerId, out int playerId))
             {
@@ -1914,6 +1980,7 @@ namespace xpTURN.Klotho.Network
                             _lastPushedExtraDelay.Remove(peerId);
                             _lastPushTimeMs.Remove(peerId);
                             _reportedEffective.Remove(peerId); // drop stale reactive report
+                            _reportDecays.Remove(peerId);
 
                             // Flush any in-progress PastTick burst for the disconnecting peer.
                             if (_pastTickBursts.TryGetValue(peerId, out var pendingBurst))
@@ -2287,6 +2354,7 @@ namespace xpTURN.Klotho.Network
             // first MaybePushExtraDelayUpdate compares against the value the client already applied.
             _lastPushedExtraDelay[peerId] = seedExtraDelay;
             _reportedEffective.Remove(peerId); // seed resets client reactive → drop any stale report
+            _reportDecays.Remove(peerId);
             using (var serialized = _messageSerializer.SerializePooled(syncComplete))
             {
                 _transport.Send(peerId, serialized.Data, serialized.Length, DeliveryMethod.ReliableOrdered);

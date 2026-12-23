@@ -99,11 +99,25 @@ namespace xpTURN.Klotho.Network
         // Returns true ONLY for actively reconnecting peers (IsReconnect=true). Cold-start
         // LateJoin peers (IsReconnect=false) return false — the watchdog may presume one dropped once
         // the stall tick reaches its JoinTick; below it the watchdog passes it by (JoinTickOf).
+        // A reconnect whose CatchupComplete named a tick past its JoinTick returns false too: the
+        // stand-in has stopped for it, and the ticks below the tick it named are the player's own. So
+        // does one whose own command has reached the host after its CatchupComplete (OwnCommandHeard):
+        // the stand-in has stopped for it as well, and no peer fills a tick it leaves empty. So does an
+        // in-session resync whose CatchupComplete has not arrived once a stall at its JoinTick reaches the end
+        // of the rollback window: _localTick is the tick last run and the verified tick stops one below the
+        // join tick, so the host's verified tick is then MaxRollbackTicks behind its current tick. The stand-in
+        // stops at the join tick, so a guest held up before it applies the full state would stop every peer's
+        // verified ticks; a guest whose first command reaches the host within the window rolls every peer back
+        // to it and is not taken, and the watchdog's fill is what every peer predicted for a guest that has
+        // sent nothing from the join tick.
         private bool IsPlayerInActiveCatchup(int playerId)
         {
             foreach (var kvp in _lateJoinCatchups)
             {
-                if (kvp.Value.PlayerId == playerId && kvp.Value.IsReconnect)
+                var info = kvp.Value;
+                if (info.PlayerId == playerId && info.IsReconnect && !info.OwnCommandHeard
+                    && !(info.CompletionReceived && info.FirstOwnTick > info.JoinTick)
+                    && !(info.IsInSessionResync && !info.CompletionReceived && _localTick >= info.JoinTick + _simConfig.MaxRollbackTicks - 2))
                     return true;
             }
             return false;
@@ -259,13 +273,23 @@ namespace xpTURN.Klotho.Network
                 if (joinTick > injectStartTick)
                     injectStartTick = joinTick;
                 // A CatchupComplete past the join tick: the guest sends its own commands from the tick it names, so the
-                // stand-in stops. One that names the join tick leaves the stand-in on until the catch-up completes — the
-                // guest's first command there can reach the host after the host has run that tick.
+                // stand-in stops, and the quorum-miss watchdog takes the player as any other (IsPlayerInActiveCatchup).
+                // One that names the join tick leaves the stand-in on until the catch-up completes or a command of the
+                // guest's own reaches the host after it — the guest's first command there can reach the host after the
+                // host has run that tick.
                 if (info.CompletionReceived && info.FirstOwnTick > info.JoinTick)
+                    continue;
+                // A command of the guest's own has reached the host after its CatchupComplete: the guest sends its own
+                // commands, so the stand-in stops, and the quorum-miss watchdog takes the player as any other
+                // (IsPlayerInActiveCatchup). A stand-in past it would land on ticks the guest's commands hold on the
+                // other peers.
+                if (info.OwnCommandHeard)
                     continue;
                 // An in-session resync: the guest sends its own commands from the join tick on, so the stand-in stops
                 // below it. A stand-in there would be overwritten by the guest's command on every peer after they had
-                // run the tick on it.
+                // run the tick on it. A guest whose CatchupComplete has not arrived by the time a stall at the join tick
+                // reaches the end of the rollback window is taken by the quorum-miss watchdog as any other player
+                // (IsPlayerInActiveCatchup).
                 if (info.IsInSessionResync && _localTick >= info.JoinTick)
                     continue;
                 if (_localTick >= injectStartTick)
@@ -460,7 +484,11 @@ namespace xpTURN.Klotho.Network
                 // already initiated the catchup flow (peerId<->playerId remapped in
                 // HandleReconnectRequest, catchup batches in transit), and presuming a drop here
                 // would emit a false positive every reconnect whose first-real-input latency
-                // exceeds QuorumMissDropTicks.
+                // exceeds QuorumMissDropTicks. Not once its CatchupComplete named a tick past its
+                // JoinTick, nor once a command of its own has reached the host after its CatchupComplete:
+                // the stand-in has stopped, and no peer fills a tick the player leaves empty. Nor an in-session
+                // resync whose CatchupComplete has not arrived once a stall at its JoinTick reaches the end of the
+                // rollback window.
                 if (IsPlayerInActiveCatchup(playerId))
                     continue;
 

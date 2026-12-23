@@ -23,7 +23,8 @@ namespace xpTURN.Klotho.Network.Tests
     /// the host ran them. The desyncs end soon after the guest is back, every peer ends on one state, the watchdog lets
     /// the guest go, and the guest's own commands are the ones verified. A request the host holds is dropped when a
     /// corrective reset goes out, and with extra delays that differ between the peers no guest's window opens over and
-    /// over.
+    /// over. A peer that takes a full state while behind the others rolls back no further than the state's tick, so its
+    /// verified ticks run on.
     /// </summary>
     [TestFixture]
     public class P2PStallPastWindowTests
@@ -46,6 +47,8 @@ namespace xpTURN.Klotho.Network.Tests
         const int LeastOwnTicks = 40;
         // The most times a guest's follow window may open in a run with no stall.
         const int MostWindowOpens = 2;
+        // The most ticks a peer's verified tick may stand behind its current tick at the end.
+        const int MostVerifiedLag = 50;
 
         static readonly FieldInfo InputBufferField = typeof(KlothoEngine).GetField("_inputBuffer", Priv);
         static readonly FieldInfo SnapshotsField = typeof(TestSimulation).GetField("_stateSnapshots", Priv);
@@ -85,11 +88,15 @@ namespace xpTURN.Klotho.Network.Tests
         {
             public string Form;
             public int Desyncs, LastDesyncAfter = -1, FramesRequested, Resyncs, EndDiff, EndLag, OwnTicks, MostWindowOpens;
+            public int MostVerifiedLag, RollbacksBelowTheState;
+            public int Late, RoundTripMs = -1;
             public bool Latched;
             public override string ToString() =>
                 $"[{Form}] desyncs {Desyncs} last desync {LastDesyncAfter} frames after the return, frames at a request {FramesRequested}, " +
                 $"resyncs {Resyncs}, end ticks apart {EndDiff}, end lag {EndLag}, watchdog latched {Latched}, own verified {OwnTicks}/{OwnTicksCompared}, " +
-                $"most window opens of a guest {MostWindowOpens}";
+                $"most window opens of a guest {MostWindowOpens}, most verified lag {MostVerifiedLag}, " +
+                $"rollbacks below the state a peer took {RollbacksBelowTheState}, other peers' rollbacks in the last 200 frames {Late}, " +
+                $"g1's round trip {RoundTripMs} ms";
         }
 
         static int RoundTripExtraDelay(int link) => Math.Min(2 * link + 2, 25);
@@ -154,29 +161,60 @@ namespace xpTURN.Klotho.Network.Tests
 
         // g1 stands still for `stall` frames: from the host's answer to a resync it asked for at the event ("resync"),
         // from the host's answer after its transport dropped at the event ("reconnect"), or from the event with no full
-        // state ("stall"). On the floor no peer takes the round trip's extra delay; with `guestDelay` g1 takes that extra
-        // delay and every other peer `othersDelay`.
-        Run RunAStall(string ev, int stall, int peers, int link, bool floor, string inputs, int guestDelay = -1, int othersDelay = -1)
+        // state ("stall"). Or g2 stands still for `stall` frames from the event, and g1's transport drops 5 frames later
+        // and comes back `hold` frames after that ("drop2"). On the floor no peer takes the round trip's extra delay; with
+        // `guestDelay` g1 takes that extra delay and every other peer `othersDelay`. With `othersLink` every other peer's
+        // link takes that many frames.
+        Run RunAStall(string ev, int stall, int peers, int link, bool floor, string inputs, int guestDelay = -1, int othersDelay = -1,
+            int othersLink = -1, int hold = 0, bool ageGuestPings = false)
         {
             var log = new InfoLog();
             _h = Start(log, peers);
+            _h.AgeGuestPingClocks = ageGuestPings;
             var host = _h.Host;
             var g1 = _h.Guests[0];
             var all = _h.AllPeers.ToList();
             PressEveryTick(all, inputs);
 
-            var run = new Run { Form = $"{ev} stall {stall} peers {peers} link {link} {(guestDelay >= 0 ? $"delays {guestDelay}/{othersDelay}" : floor ? "floor" : "rt")} {inputs}" };
+            var run = new Run { Form = $"{ev} stall {stall} peers {peers} link {link} {(guestDelay >= 0 ? $"delays {guestDelay}/{othersDelay}" : floor ? "floor" : "rt")} {inputs}" +
+                (othersLink >= 0 ? $" others' link {othersLink}" : "") + (ev == "drop2" ? $" hold {hold}" : "") };
             int frame = 0, lastDesyncFrame = -1;
             bool afterEvent = false, served = false;
+            // The tick of the last full state each peer took.
+            var takenTick = all.ToDictionary(p => p, p => -1);
             foreach (var peer in all)
             {
                 var p = peer;
                 p.Engine.OnDesyncDetected += (l, r) => { run.Desyncs++; lastDesyncFrame = frame; };
                 p.Engine.OnMatchReset += r => p.Simulation.AlignTick(p.Engine.CurrentTick);
                 p.Engine.OnResyncCompleted += t => p.Simulation.AlignTick(p.Engine.CurrentTick);
+                p.Engine.OnMatchReset += r => takenTick[p] = p.Engine.CurrentTick;
+                p.Engine.OnResyncCompleted += t => takenTick[p] = p.Engine.CurrentTick;
+                p.Engine.OnRollbackExecuted += (from, to) => { if (to < takenTick[p]) run.RollbacksBelowTheState++; };
+                if (p != g1)
+                    p.Engine.OnRollbackExecuted += (from, to) => { if (frame > EventFrame + FramesAfter - 200) run.Late++; };
             }
             g1.Engine.OnResyncCompleted += t => { if (afterEvent) run.Resyncs++; };
+            // Whether the host holds a command of g1's own at a tick when it verifies it: the slot is cleaned up some ticks
+            // later.
+            var hostBuffer = (InputBuffer)InputBufferField.GetValue(host.Engine);
+            var ownAtVerify = new Dictionary<int, bool>();
+            host.Engine.OnFrameVerified += t =>
+            {
+                var c = hostBuffer.GetCommand(t, g1.LocalPlayerId);
+                ownAtVerify[t] = c is ColdReconnectACommand || c is ColdReconnectBCommand || c is ColdReconnectContinuousCommand;
+            };
             g1.Transport.LinkLatencyFrames = link;
+            if (othersLink >= 0)
+            {
+                foreach (var peer in all)
+                {
+                    if (peer != g1)
+                        peer.Transport.LinkLatencyFrames = othersLink;
+                }
+            }
+            var g2 = ev == "drop2" ? _h.Guests[1] : null;
+            int g2StallLeft = 0;
             if (guestDelay >= 0)
             {
                 foreach (var peer in all)
@@ -195,7 +233,7 @@ namespace xpTURN.Klotho.Network.Tests
             int stallLeft = 0;
             host.NetworkService.OnFullStateRequested += (peerId, tick) =>
             {
-                if (served || !afterEvent || peerId != g1.Transport.LocalPeerId || ev == "stall")
+                if (served || !afterEvent || peerId != g1.Transport.LocalPeerId || ev == "stall" || ev == "drop2")
                     return;
                 served = true;
                 stallLeft = stall;
@@ -213,12 +251,26 @@ namespace xpTURN.Klotho.Network.Tests
                         g1.Transport.Disconnect();
                         LastTransportReconnectField.SetValue(g1.NetworkService, long.MaxValue / 4);
                     }
+                    else if (ev == "drop2")
+                        g2StallLeft = stall;
                     else
                         stallLeft = stall;
                 }
+                if (ev == "drop2" && frame == EventFrame + 5)
+                {
+                    g1.Transport.Disconnect();
+                    LastTransportReconnectField.SetValue(g1.NetworkService, long.MaxValue / 4);
+                }
+                if (ev == "drop2" && frame == EventFrame + 5 + hold)
+                    LastTransportReconnectField.SetValue(g1.NetworkService, 0L);
                 if (ev == "reconnect" && frame == EventFrame + 2)
                     LastTransportReconnectField.SetValue(g1.NetworkService, 0L);
-                if (stallLeft > 0)
+                if (g2StallLeft > 0)
+                {
+                    g2StallLeft--;
+                    _h.TickExcept(g2);
+                }
+                else if (stallLeft > 0)
                 {
                     stallLeft--;
                     _h.TickExcept(g1);
@@ -246,8 +298,11 @@ namespace xpTURN.Klotho.Network.Tests
                 AgeTheHostsWallClock(host);
             }
 
+            if (g1.NetworkService.TryGetHostRoundTripMs(out int roundTrip))
+                run.RoundTripMs = roundTrip;
             run.LastDesyncAfter = lastDesyncFrame < 0 ? -1 : lastDesyncFrame - EventFrame - stall;
             run.MostWindowOpens = windowOpens.Max();
+            run.MostVerifiedLag = all.Max(p => p.Engine.CurrentTick - p.Engine.LastVerifiedTick);
             int upTo = all.Min(p => p.Engine.LastVerifiedTick);
             for (int t = upTo - EndTicksCompared + 1; t <= upTo; t++)
             {
@@ -264,14 +319,33 @@ namespace xpTURN.Klotho.Network.Tests
             run.EndLag = host.Engine.CurrentTick - g1.Engine.CurrentTick;
             var info = (DisconnectedPlayerInfo)FindDisconnectedInfoMethod.Invoke(host.NetworkService, new object[] { g1.LocalPlayerId });
             run.Latched = info != null && info.IsPresumedDrop;
-            var hostBuffer = (InputBuffer)InputBufferField.GetValue(host.Engine);
             for (int t = upTo - OwnTicksCompared + 1; t <= upTo; t++)
             {
-                var c = hostBuffer.GetCommand(t, g1.LocalPlayerId);
-                if (c is ColdReconnectACommand || c is ColdReconnectBCommand || c is ColdReconnectContinuousCommand)
+                if (ownAtVerify.TryGetValue(t, out bool own) && own)
                     run.OwnTicks++;
             }
             return run;
+        }
+
+        // T28 — four peers, g1's round trip to the host measured from its own pings: held up with no full state, on a link
+        // that carries its messages late, g1 catches up with the others — no other peer rolls back in the last 200 frames,
+        // g1 ends at most its link and one tick behind the host, and every peer ends on one state.
+        static IEnumerable<TestCaseData> FourPeersStalls()
+        {
+            foreach (string inputs in new[] { "alt", "cont" })
+                foreach (var (stall, link) in new[] { (30, 8), (30, 12), (40, 8), (40, 12), (50, 8), (60, 12) })
+                    yield return new TestCaseData(stall, link, inputs);
+        }
+
+        [TestCaseSource(nameof(FourPeersStalls))]
+        public void FourPeers_AGuestHeldUpWithNoFullState_CatchesUp(int stall, int link, string inputs)
+        {
+            var run = RunAStall("stall", stall, 4, link, false, inputs, ageGuestPings: true);
+
+            Assert.That(run.RoundTripMs, Is.InRange((int)(2 * link * FrameMs), (int)(2 * link * FrameMs + 2 * FrameMs)), $"precondition: g1's round trip to the host follows its link {run}");
+            Assert.AreEqual(0, run.Late, $"rollbacks of the other peers in the last 200 frames {run}");
+            Assert.LessOrEqual(run.EndLag, link + 1, $"the guest's lag at the end {run}");
+            Assert.AreEqual(0, run.EndDiff, $"the peers' states at the end {run}");
         }
 
         static IEnumerable<TestCaseData> PastTheWindow()
@@ -350,6 +424,22 @@ namespace xpTURN.Klotho.Network.Tests
 
             Assert.LessOrEqual(run.Resyncs, 2, $"the guest's resyncs {run}");
             AssertTheGuestRecovered(run);
+        }
+
+        // A peer behind the others takes a full state, a corrective reset or a resync, and a command below the state's tick
+        // reaches it late: it rolls back no further than that tick, its verified ticks run on, and every peer ends on one
+        // state.
+        [TestCase("stall", 4, 1, false, 8, 0)]
+        [TestCase("stall", 4, 1, true, 8, 0)]
+        [TestCase("drop2", 3, 4, true, -1, 10)]
+        [TestCase("drop2", 3, 8, true, -1, 10)]
+        public void APeerThatTookAFullStateWhileBehind_RollsBackNoFurtherThanItsTick(string ev, int peers, int link, bool floor, int othersLink, int hold)
+        {
+            var run = RunAStall(ev, 60, peers, link, floor, "cont", othersLink: othersLink, hold: hold);
+
+            Assert.AreEqual(0, run.RollbacksBelowTheState, $"rollbacks below the state a peer took {run}");
+            Assert.LessOrEqual(run.MostVerifiedLag, MostVerifiedLag, $"a peer's verified tick behind its current tick at the end {run}");
+            Assert.AreEqual(0, run.EndDiff, $"the peers' states at the end {run}");
         }
 
         // The frames the guest's link stays down, from 5 frames after another guest stands still.
@@ -575,6 +665,9 @@ namespace xpTURN.Klotho.Network.Tests
             host.Simulation.OnTickCommands = (tick, commands) =>
                 guestEmptyOnTheHost[tick] = commands.Any(c => c.PlayerId == g1Id && c is EmptyCommand)
                     && !commands.Any(c => c.PlayerId == g2Id && c is EmptyCommand);
+            var guestEmptyOnTheGuest = new Dictionary<int, bool>();
+            g1.Simulation.OnTickCommands = (tick, commands) =>
+                guestEmptyOnTheGuest[tick] = commands.Any(c => c.PlayerId == g1Id && c is EmptyCommand);
             var held = (Dictionary<int, int>)DeferredFullStateRequestsField.GetValue(host.NetworkService);
             var catchups = (System.Collections.IDictionary)LateJoinCatchupsField.GetValue(host.NetworkService);
             bool askedAgain = false, reset = false, heldAtTheReset = false, inCatchup = false;
@@ -612,7 +705,9 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(0, log.Count("Answering the request held through the cooldown"), "answers to the request held before the reset");
             Assert.AreEqual(0, g1.Engine.UnexpectedFullStateDropCount, "full states the guest dropped");
             Assert.AreEqual(0, catchupsAfterTheReset, "catch-ups the host registered for the guest after the reset");
-            Assert.AreEqual(0, guestEmptyOnTheHost.Count(kv => kv.Key >= resetTick + ResetsOwnEmptyTicks && kv.Key <= host.Engine.LastVerifiedTick && kv.Value), "ticks after the reset the host ran on the guest's empty command");
+            int bothVerified = Math.Min(host.Engine.LastVerifiedTick, g1.Engine.LastVerifiedTick);
+            Assert.AreEqual(0, guestEmptyOnTheHost.Count(kv => kv.Key >= resetTick + ResetsOwnEmptyTicks && kv.Key <= bothVerified && kv.Value
+                && !(guestEmptyOnTheGuest.TryGetValue(kv.Key, out bool own) && own)), "ticks after the reset the host ran on the guest's empty command and the guest did not");
             Assert.AreEqual(0, desyncs, "desyncs");
             int upTo = all.Min(p => p.Engine.LastVerifiedTick);
             for (int t = upTo - EndTicksCompared + 1; t <= upTo; t++)

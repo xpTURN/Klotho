@@ -14,8 +14,8 @@ using xpTURN.Klotho.Helper.Tests;
 namespace xpTURN.Klotho.Network.Tests
 {
     /// <summary>
-    /// Peer-to-peer reliable commands: a guest whose commands pile on one tick (a lowered delay, a command's
-    /// own extra delay) stays under the host's per-tick cap, the host stores and relays a reliable command
+    /// Peer-to-peer reliable commands: a guest whose commands pile on one tick (a lowered delay) stays
+    /// under the host's per-tick cap, the host stores and relays a reliable command
     /// only once per sequence number, and a slot-path retry carries the command's first sequence number.
     /// </summary>
     [TestFixture]
@@ -139,30 +139,6 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.LessOrEqual(host.Values.Max(), ReliableCap, "a tick past the cap on the host");
             Assert.AreEqual(78, host.Values.Sum(), "host holds every command");
             Assert.AreEqual(78, g2.Values.Sum(), "the other guest holds every command");
-        }
-
-        [Test]
-        public void Guest_ExtraDelayLeadWithThreeReliablePerFrame_StaysConnected()
-        {
-            Start();
-            int disconnects = Host.Transport.DisconnectPeerCallCount;
-            G1.Engine.InputCommand(CommandPool.Get<EmptyCommand>(), extraDelay: 30);
-            var host = new Dictionary<int, int>();
-            for (int f = 0; f < 32; f++)
-            {
-                for (int j = 0; j < 3; j++)
-                    G1.Engine.IssueOnce(NewReliable);
-                Sample(Host, G1.LocalPlayerId, host);
-                _h.Tick();
-            }
-            for (int i = 0; i < 3; i++)
-            {
-                Sample(Host, G1.LocalPlayerId, host);
-                _h.Tick();
-            }
-            Assert.AreEqual(0, Host.Transport.DisconnectPeerCallCount - disconnects, "honest guest disconnected");
-            Assert.LessOrEqual(host.Values.Max(), ReliableCap, "a tick past the cap on the host");
-            Assert.AreEqual(96, host.Values.Sum(), "host holds every command");
         }
 
         [Test]

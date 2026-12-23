@@ -947,6 +947,30 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.IsTrue(Collector().HasInput(target, sender.LocalPlayerId), $"an honest input at the maximum lead ({target - last} ticks) is kept");
         }
 
+        // A client's command keeps its own extra delay as a lead: the server holds it at the normal target plus the
+        // extra delay, the client sends nothing for the ticks the lead skips, and the server's fill lets the other
+        // client verify past it.
+        [TestCase(1)]
+        [TestCase(20)]
+        [TestCase(40)]
+        public void ClientCommandWithAnExtraDelay_KeepsItsLead_AndSendsNothingForTheTicksItSkips(int extraDelay)
+        {
+            var (sender, _, otherSees) = Playing();
+            var config = _server.Engine.SimulationConfig;
+            int normal = sender.Engine.CurrentTick + config.InputDelayTicks + sender.Engine.RecommendedExtraDelay;
+            sender.Engine.InputCommand(new StopCommand(), extraDelay);
+            sender.NetworkService.Update();
+            PumpServerOnly();
+
+            Assert.IsTrue(Collector().HasInput(normal + extraDelay, sender.LocalPlayerId), "the server holds the command at its lead");
+            for (int t = normal; t < normal + extraDelay; t++)
+                Assert.IsFalse(Collector().HasInput(t, sender.LocalPlayerId), $"the client sent an input for tick {t}");
+
+            Tick(80);
+            Assert.IsTrue(otherSees.Contains(typeof(StopCommand), sender.LocalPlayerId), "the other client verifies the command");
+            Assert.Greater(otherSees.LastTick, normal + extraDelay, "the other client verifies past the command");
+        }
+
         [Test]
         public void HonestInputsEveryTick_AreNeverDroppedAsFuture()
         {

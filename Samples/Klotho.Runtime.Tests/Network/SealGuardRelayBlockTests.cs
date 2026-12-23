@@ -17,6 +17,11 @@ namespace xpTURN.Klotho.Network.Tests
     ///   (b) unsealed (tick, playerId) from guest -> RelayMessage forwarded (positive control)
     ///   (c) local-origin (fromPeerId = -1) on sealed slot -> guard bypassed (no drop, no relay)
     ///   (d) non-host peer receives sealed message -> guard bypassed (no drop, no relay)
+    ///   (e) a real command for a slot the host holds with another real command -> not relayed
+    ///   (f) the same content for a held slot -> relayed
+    ///   (g) a real command over an unsealed empty one -> relayed (it replaces it on every peer)
+    ///   (h) a real command for a slot the host does not hold -> relayed
+    ///   (i) a reliable command for a held slot -> relayed (kept by sequence number, not by slot)
     /// Companion to InputBufferTests F-1/F-2/F-3 (InputBuffer-level seal contract).
     /// </summary>
     [TestFixture]
@@ -56,6 +61,37 @@ namespace xpTURN.Klotho.Network.Tests
                 SenderTick = tick,
                 CommandData = data,
             };
+        }
+
+        private static CommandMessage MakeCommandMessage(ICommand cmd)
+        {
+            var data = new byte[cmd.GetSerializedSize()];
+            var writer = new SpanWriter(data);
+            cmd.Serialize(ref writer);
+            return new CommandMessage
+            {
+                Tick = cmd.Tick,
+                PlayerId = cmd.PlayerId,
+                SenderTick = cmd.Tick,
+                CommandData = data,
+            };
+        }
+
+        private static ColdReconnectACommand RealCommand(int tick, int playerId, int seq)
+            => new ColdReconnectACommand { Tick = tick, PlayerId = playerId, Seq = seq };
+
+        // The host's transport sends for a guest's command arriving at (30, guest) while the host holds `held` there.
+        private int RelaySendsFor(ICommand held, ICommand arrival)
+        {
+            var host = _harness.Host;
+            var guest = _harness.Guests[0];
+            if (held != null)
+                ReadInputBuffer(host.Engine).AddCommand(held);
+            int dropCountBefore = host.NetworkService.RelaySealDropCount;
+            int sendCountBefore = host.Transport.SendCallCount;
+            InvokeHandleCommandMessage(host.NetworkService, MakeCommandMessage(arrival), fromPeerId: guest.Transport.LocalPeerId);
+            Assert.AreEqual(0, host.NetworkService.RelaySealDropCount - dropCountBefore, "no seal drop");
+            return host.Transport.SendCallCount - sendCountBefore;
         }
 
         // ── Fixture state ────────────────────────────────────────────────────
@@ -196,6 +232,49 @@ namespace xpTURN.Klotho.Network.Tests
                 "Non-host peer must skip seal-check — no drop even though slot is sealed");
             Assert.AreEqual(0, guest.Transport.SendCallCount - sendCountBefore,
                 "Non-host peer must not invoke RelayMessage (guard `IsHost && fromPeerId != -1` is false)");
+        }
+
+        // ── (e) ~ (i) A second command for a slot the host holds ──
+
+        [Test]
+        public void HandleCommandMessage_FromGuest_OtherRealCommandForAHeldSlot_IsNotRelayed()
+        {
+            int guestPlayerId = _harness.Guests[0].LocalPlayerId;
+            Assert.AreEqual(0, RelaySendsFor(RealCommand(30, guestPlayerId, 1), RealCommand(30, guestPlayerId, 2)),
+                "a command the host drops keep-first must not reach a peer that missed the held one");
+        }
+
+        [Test]
+        public void HandleCommandMessage_FromGuest_SameContentForAHeldSlot_IsRelayed()
+        {
+            int guestPlayerId = _harness.Guests[0].LocalPlayerId;
+            Assert.GreaterOrEqual(RelaySendsFor(RealCommand(30, guestPlayerId, 1), RealCommand(30, guestPlayerId, 1)), 1,
+                "the same content can be the only copy a peer gets");
+        }
+
+        [Test]
+        public void HandleCommandMessage_FromGuest_RealCommandOverAnUnsealedEmpty_IsRelayed()
+        {
+            int guestPlayerId = _harness.Guests[0].LocalPlayerId;
+            Assert.IsFalse(_harness.Host.Engine.IsCommandSealed(30, guestPlayerId), "Setup precondition — unsealed");
+            Assert.GreaterOrEqual(RelaySendsFor(new EmptyCommand(guestPlayerId, 30), RealCommand(30, guestPlayerId, 1)), 1,
+                "a real command replaces an unsealed empty one on every peer");
+        }
+
+        [Test]
+        public void HandleCommandMessage_FromGuest_RealCommandForASlotNotHeld_IsRelayed()
+        {
+            int guestPlayerId = _harness.Guests[0].LocalPlayerId;
+            Assert.GreaterOrEqual(RelaySendsFor(null, RealCommand(30, guestPlayerId, 1)), 1);
+        }
+
+        [Test]
+        public void HandleCommandMessage_FromGuest_ReliableCommandForAHeldSlot_IsRelayed()
+        {
+            int guestPlayerId = _harness.Guests[0].LocalPlayerId;
+            var reliable = new InboundProbeReliableCommand { Tick = 30, PlayerId = guestPlayerId, SequenceNumber = 1 };
+            Assert.GreaterOrEqual(RelaySendsFor(RealCommand(30, guestPlayerId, 1), reliable), 1,
+                "reliable commands are kept by sequence number, not by slot");
         }
     }
 }

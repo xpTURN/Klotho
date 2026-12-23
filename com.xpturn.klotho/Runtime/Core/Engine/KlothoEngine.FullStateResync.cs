@@ -48,6 +48,18 @@ namespace xpTURN.Klotho.Core
         internal bool LastFullStateApplied => _lastFullStateApplied;
         internal int UnexpectedFullStateDropCount => _unexpectedFullStateDropCount;
 
+        // The requests of this guest's resync whose answer has not arrived — a timed-out request is still answered — and
+        // the tick of the last resync state applied. A later answer that arrives once the resync is applied is applied
+        // too (HandleFullStateReceived): the host registered this guest's catch-up anew when it answered the later
+        // request, from the tick it served then. Cleared when no answer is awaited any more: a reconnect, a corrective
+        // reset, the end of the session.
+        private int _resyncAnswersAwaited;
+        private int _lastResyncAppliedTick = int.MinValue;
+
+        // Whether the last full state applied was such a later answer. The network service sends this guest's
+        // CatchupComplete again after it.
+        internal bool LastFullStateWasLaterResyncAnswer { get; private set; }
+
         // The tick of the last full state this host served, and its current tick then. The network service registers
         // the requester's catch-up from the served tick.
         internal int LastServedFullStateTick { get; private set; } = -1;
@@ -75,6 +87,10 @@ namespace xpTURN.Klotho.Core
         private readonly Dictionary<int, int> _lastCountedDesyncTickByPeer = new Dictionary<int, int>();
         private readonly Dictionary<int, int> _lastMismatchedTickByPeer = new Dictionary<int, int>();
         private const int SelfDesyncPeerKey = -1;
+
+        // Per player id, the newest tick whose sync hash matched this peer's (int.MinValue: none). The host skips the
+        // rung-1 rollback of a mismatch with one peer when another peer matched at that tick or later (HandleNetworkDesync).
+        private int[] _newestMatchedTickByPlayer = Array.Empty<int>();
 
         // Peak per-peer desync count reached during the match. Quantifies divergence
         // pressure: low peak = sporadic, high peak ≥ DesyncThresholdForResync = repeated
@@ -282,6 +298,9 @@ namespace xpTURN.Klotho.Core
                 // attempt fresh local resyncs if the host's corrective reset restores flow.
                 _networkService.SendResyncFailureReport(CurrentTick, ResyncFailureReason.RetryExhausted, 0, 0);
                 _resyncRetryCount = 0;
+                // The answers asked for are no longer awaited: the network service stops expecting them with the
+                // report, and one that arrives late is dropped as unexpected rather than applied as a later answer.
+                _resyncAnswersAwaited = 0;
                 return;
             }
 
@@ -290,6 +309,7 @@ namespace xpTURN.Klotho.Core
             CloseFollowWindow();
 
             _logger?.KWarning($"[KlothoEngine][FullStateResync] requested (attempt {_resyncRetryCount}/{_simConfig.ResyncMaxRetries})");
+            _resyncAnswersAwaited++;
             _networkService.SendFullStateRequest(CurrentTick);
         }
 
@@ -903,6 +923,19 @@ namespace xpTURN.Klotho.Core
             bool isResync = _resyncState == ResyncState.Requested;
             bool isCorrectiveReset = kind == FullStateKind.CorrectiveReset;
 
+            // An answer to a request of this guest's resync. One that arrives after the resync was applied, for a later
+            // tick than the state applied, is applied as a resync too.
+            bool resyncAnswerAwaited = kind == FullStateKind.Unicast && _resyncAnswersAwaited > 0;
+            if (resyncAnswerAwaited)
+                _resyncAnswersAwaited--;
+            LastFullStateWasLaterResyncAnswer = false;
+            if (resyncAnswerAwaited && !isResync && !_expectingFullState && _resyncState == ResyncState.None
+                && tick > _lastResyncAppliedTick)
+            {
+                isResync = true;
+                LastFullStateWasLaterResyncAnswer = true;
+            }
+
             // The host broadcasts the tick-0 state to everyone at bootstrap. A peer that was present at game
             // start already produced the identical snapshot locally, so dropping this copy is correct — but
             // it is not an anomaly, and counting it as one made unexpectedFullStateDrop useless: it fired
@@ -959,13 +992,18 @@ namespace xpTURN.Klotho.Core
                 // (clearing input history here would stall the chain with the state unapplied,
                 // and re-arm the retry path: the host replies with its CurrentTick, or a P2P host
                 // with the end of its verified ticks, which lies past every tick this guest verified,
-                // so a timeout retry (~5s ≈ 200 ticks later) passes the guard.
-                if (isResync)
+                // so a timeout retry (~5s ≈ 200 ticks later) passes the guard. A later answer is not waited for: the
+                // guest returns to the state it was in before the answer arrived, so a desync after it asks again.
+                if (isResync && !LastFullStateWasLaterResyncAnswer)
                     _resyncState = ResyncState.Requested;
+                else if (isResync)
+                    _resyncState = ResyncState.None;
                 _logger?.KWarning($"[KlothoEngine][FullStateResync] apply skipped (retreat guard) at tick={tick}; awaiting timeout retry");
                 return;
             }
             _lastFullStateApplied = true;
+            if (isResync)
+                _lastResyncAppliedTick = tick;
 
             // DerivativeRebuildFailed counts as matched here because it IS matched — the restored
             // state and its hash are sound, only this peer's out-of-hash derivative rebuild failed.
@@ -1013,6 +1051,8 @@ namespace xpTURN.Klotho.Core
                 // Inputs already sent stay where they were sent. InputCommand reads this to tell the first input
                 // after the reset from those.
                 _sentTickAtCorrectiveReset = _lastSentCmdTick;
+                // The reset ends the resync awaited (the host drops the requests it holds when it resets).
+                _resyncAnswersAwaited = 0;
             }
 
             if (hashMatched)
@@ -1084,6 +1124,11 @@ namespace xpTURN.Klotho.Core
                 return;
             }
 
+            // A command taken this tick rolls back at the end of the frame (RequestRollback), after this response. The
+            // state at the current tick is served with that rollback run first, as for a reconnect
+            // (FlushPendingRollbackBeforeFullState); the rollback drops the cached state.
+            FlushPendingRollback();
+
             // Reuse the serialized result for the same tick (caching)
             if (_cachedFullStateTick != CurrentTick)
             {
@@ -1133,6 +1178,8 @@ namespace xpTURN.Klotho.Core
                 return;
             }
 
+            NoteMatchedTick(remotePlayerId, tick);
+
             // Forward-confirmed match with this peer: clear ITS counter only (per-peer).
             // Gate on the peer's own MAX mismatched tick — NOT the global veto — so another peer's
             // divergence cannot block this peer's recovery from clearing its accumulation.
@@ -1147,6 +1194,32 @@ namespace xpTURN.Klotho.Core
                 _prevMatchedSyncTick = _lastMatchedSyncTick; // 1-step history for order-independent demotion
                 _lastMatchedSyncTick = tick;
             }
+        }
+
+        private void NoteMatchedTick(int playerId, int tick)
+        {
+            if (playerId < 0)
+                return;
+            if (playerId >= _newestMatchedTickByPlayer.Length)
+            {
+                int length = _newestMatchedTickByPlayer.Length;
+                Array.Resize(ref _newestMatchedTickByPlayer, Math.Max(playerId, _sessionConfig?.MaxPlayers ?? 0) + 1);
+                for (int i = length; i < _newestMatchedTickByPlayer.Length; i++)
+                    _newestMatchedTickByPlayer[i] = int.MinValue;
+            }
+            if (tick > _newestMatchedTickByPlayer[playerId])
+                _newestMatchedTickByPlayer[playerId] = tick;
+        }
+
+        // Whether a peer other than playerId matched this peer's sync hash at tick or later.
+        private bool AnotherPeerMatchedAtOrAfter(int playerId, int tick)
+        {
+            for (int i = 0; i < _newestMatchedTickByPlayer.Length; i++)
+            {
+                if (i != playerId && _newestMatchedTickByPlayer[i] >= tick)
+                    return true;
+            }
+            return false;
         }
 
         private enum DesyncRegistration { Suppressed, Counted, Escalated }
@@ -1233,6 +1306,14 @@ namespace xpTURN.Klotho.Core
 
             if (RegisterDesyncForEscalation(tick, playerId) != DesyncRegistration.Counted)
                 return; // suppressed (in-flight resync / per-peer duplicate) or already escalated
+
+            // The host: another peer matched the host at this tick or later, so it is this peer that diverged and the
+            // host's own ticks stand. The rung-1 rollback is skipped; the count above still escalates.
+            if (_networkService.IsHost && AnotherPeerMatchedAtOrAfter(playerId, tick))
+            {
+                _logger?.KTrace($"[KlothoEngine][FullStateResync] rung-1 skipped: another peer matched at or after tick {tick} — player {playerId} diverged");
+                return;
+            }
 
             int rollbackTarget = _lastMatchedSyncTick > 0 ? _lastMatchedSyncTick : tick;
 

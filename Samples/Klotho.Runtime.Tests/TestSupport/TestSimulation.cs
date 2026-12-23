@@ -96,11 +96,34 @@ namespace xpTURN.Klotho.Helper.Tests
 
         public void Initialize() { CurrentTick = 0; _deterministicState = 0; }
 
+        // The tick this simulation stood at when it last restored a full state, until the next AlignTick.
+        private bool _restoredSinceAlign;
+        private int _restoredAtTick;
+
         /// <summary>
         /// The full state here carries no tick, so a fresh simulation that restores one is set to the tick it was
-        /// taken at; its snapshots are then keyed as the other peers' are.
+        /// taken at; its snapshots are then keyed as the other peers' are. After a restore, the snapshot saved under
+        /// the tick the simulation stood at moves to <paramref name="tick"/>, as the engine saves one right after the
+        /// restore: no tick below the restored one stays a rollback target.
         /// </summary>
-        public void AlignTick(int tick) => CurrentTick = tick;
+        public void AlignTick(int tick)
+        {
+            if (_restoredSinceAlign && tick != _restoredAtTick)
+            {
+                if (_stateSnapshots.TryGetValue(_restoredAtTick, out long state))
+                {
+                    _stateSnapshots.Remove(_restoredAtTick);
+                    _stateSnapshots[tick] = state;
+                }
+                if (_participantSnapshots.TryGetValue(_restoredAtTick, out var participants))
+                {
+                    _participantSnapshots.Remove(_restoredAtTick);
+                    _participantSnapshots[tick] = participants;
+                }
+            }
+            _restoredSinceAlign = false;
+            CurrentTick = tick;
+        }
 
         /// <summary>Optional hook invoked at the start of each Tick(commands) call with the tick it runs and its commands.</summary>
         public Action<int, List<ICommand>> OnTickCommands { get; set; }
@@ -255,6 +278,8 @@ namespace xpTURN.Klotho.Helper.Tests
 
         public void RestoreFromFullState(byte[] stateData)
         {
+            _restoredSinceAlign = true;
+            _restoredAtTick = CurrentTick;
             if (stateData != null && stateData.Length >= 8 && UseDeterministicHash)
                 _deterministicState = BitConverter.ToInt64(stateData, 0);
             // Match-end state round-trips (mirrors MatchEndStateComponent in full state),

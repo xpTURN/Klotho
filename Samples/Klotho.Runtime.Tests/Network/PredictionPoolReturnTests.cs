@@ -248,6 +248,7 @@ namespace xpTURN.Klotho.Network.Tests
 
         void SdTick()
         {
+            TestTransport.AdvanceFrame();
             _sdServer.Transport.PollEvents();
             _sdServer.NetworkService.Update();
             if (_sdServer.NetworkService.Phase == SessionPhase.Playing)
@@ -310,7 +311,7 @@ namespace xpTURN.Klotho.Network.Tests
 #if DEBUG
             CommandPool.SetDiagnosticLogger(ownership);
 #endif
-            int ticks0 = _sdClients[0].Engine.CurrentTick;
+            var ticks0 = _sdClients.Select(c => c.Engine.CurrentTick).ToArray();
             var tally = new Tally();
             for (int f = 0; f < Frames; f++)
             {
@@ -319,7 +320,8 @@ namespace xpTURN.Klotho.Network.Tests
                     tally.Observe(c, SdPredictions(c.Engine).ToList());
             }
 
-            Assume.That(_sdClients[0].Engine.CurrentTick - ticks0, Is.GreaterThan(100), "precondition: the clients run");
+            for (int i = 0; i < _sdClients.Count; i++)
+                Assume.That(_sdClients[i].Engine.CurrentTick - ticks0[i], Is.GreaterThan(100), $"precondition: client {i} runs");
             Assume.That(tally.Predictions, Is.GreaterThan(Frames / 2), "precondition: the clients predict");
             Assert.That(tally.Distinct, Is.LessThanOrEqualTo(tally.Predictions / 100),
                 $"the pool hands the predictions out again ({tally.Distinct} instances for {tally.Predictions} predictions)");

@@ -1,5 +1,173 @@
 # Changelog
 
+## [0.19.14] - 2026-12-24
+
+### Fixed
+
+- **A peer-to-peer `InputCommand(command, extraDelay)` no longer stops the session.** No peer filled the ticks the
+  extra delay skipped, so every peer's verified tick stopped just below the command for good. A peer-to-peer engine
+  now ignores `extraDelay` and places the command at its normal target tick; a server-driven client keeps it as a
+  lead. The API notes, GameDevAPI and SynchronizationDesign say so. 44 new dotnet tests; on 0.19.13 the 41
+  peer-to-peer ones fail. The reliable-cap test that piled commands behind an extra delay is removed.
+- **A guest that names a far first own tick and goes silent no longer stops the session.** After a reconnect or a
+  resync, a guest whose `CatchupComplete` named a tick past the ticks it sent commands for stopped every peer's
+  verified tick for good: the host stopped standing in for it there, and the quorum-miss watchdog passed it by while
+  its catch-up lasted. Once a guest's `CatchupComplete` names a tick past the join tick of its catch-up, the watchdog
+  takes it as any other player. The Specification says so, with what still stops the session. Thirteen new dotnet
+  tests; on 0.19.13 six fail and one needs the new field.
+- **A rejoining guest's stand-ins stop at its own commands.** When the host held another player's command far ahead as
+  it served a reconnect or a late join, it stood in for the guest up to that tick, over the guest's own commands, and
+  the other peers rolled back below their verified tick or desynced. The host now stops standing in for a guest once a
+  command of the guest's own reaches it after the guest's `CatchupComplete`, and the quorum-miss watchdog then takes
+  the guest as any other player; a command the game sends while the guest catches up leaves the stand-ins on.
+  Twenty-five new dotnet tests; on 0.19.13 twelve fail and six need the new field.
+- **A command for a tick its sender already holds no longer splits the peers.** A peer-to-peer peer whose extra
+  delay dropped, or that called `InputCommand` twice for one tick, sent a second command for a tick it held. Every
+  peer that held the first dropped it, but a guest that missed the first while it reconnected or joined took the
+  second and ran another command than every other peer. The peer now sends the command it holds in its place, and the
+  host does not relay a guest's command for a tick where it holds another one of that guest. The Specification says
+  so. Forty new dotnet tests; on 0.19.13 thirty-three fail and one needs the new method.
+- **A guest held up before its resync completes no longer stops the session.** The host stops standing in for a
+  guest at the join tick of its resync, and the quorum-miss watchdog passed it by while its catch-up lasted, so a
+  guest whose loop stopped before its `CatchupComplete` reached the host stopped every peer's verified tick. The
+  watchdog now takes it as any other player once a stall at the join tick with no `CatchupComplete` reaches the end
+  of the rollback window; a guest whose first command reaches the host within the window is not taken. The
+  Specification says so. Thirty-six new dotnet tests; nine fail before this fix (on 0.19.13 ten fail and one does not
+  build).
+- **A guest's command that reaches the host past its rollback window no longer splits the peers.** The host's rollback
+  for a command taken `MaxRollbackTicks` or more behind its tick ran a tick later, past the window, and left the host
+  on what it ran there, while the other guests took the relayed command and ran it. The host now neither stores nor
+  relays such a command, and confirms a tick above its verified tick that it holds no command of that player at with
+  the prediction it ran there; one at or below it, which the host has cleaned up, is not confirmed again. The command
+  still counts as heard from the player. A rollback deferred to the end of a frame that runs several ticks, as after a
+  stall, now runs before them when they would carry it past the window. The Specification says so. One hundred and
+  seven new dotnet tests; before this fix seventy-one fail and five miss their precondition.
+- **A resync served at the host's current tick holds the commands the host took in that frame.** Their rollback ran
+  at the end of the frame, after the state went out, and the guest that took the state desynced. The host now runs
+  that rollback before it serves the state, as it does for a reconnect. The Specification says so. Three new dotnet
+  tests; before this fix all three fail.
+- **A sync hash mismatch is held 16 ticks before it is reported, up from 8.** After a resync on links of different
+  lengths, the hashes that put a mismatch right arrived after 8 ticks, and the peers reported desyncs that were not
+  there. A real divergence is reported 8 ticks later than before. The Specification, DesyncDiagnostics and
+  SynchronizationDesign say so. Sixteen new dotnet tests; before this fix ten fail. Seven tests that counted the 8-tick
+  hold follow the constant.
+- **A guest applies the late answer to a resync request that timed out.** A guest whose resync timed out asked again,
+  applied the first answer and dropped the second, while the host had registered its catch-up from the second; the
+  guest desynced and resynced once more. The guest now applies a later answer of the same resync too, and sends its
+  `CatchupComplete` again. A later answer for a tick the guest has verified past is skipped, and one that arrives
+  after the guest gave up is dropped. The Specification says so. Twenty-one new dotnet tests; before this fix nine fail
+  and four miss their precondition.
+- **The host no longer rolls back for a guest that alone diverged.** On a desync with one guest, the host ran a
+  rung-1 rollback even when another peer had matched its hash at that tick or later. It now skips that rollback; the
+  desync count and the escalation to a resync are as before. SynchronizationDesign says so. Eleven new dotnet tests;
+  before this fix eight fail and one needs the new method. The test that expected the host's rollback now expects none,
+  and four late-join tests keep the host from hearing the other guests' hashes so that it still rolls back.
+- **A peer-to-peer network service reused after `LeaveRoom` measures and pushes the next room's extra delay anew.** It
+  kept the last room's round trips, per-guest delays and last push: a guest of the next room under a player id of the
+  last one started from that player's round trip, and one under a new peer id got no push below the last room's delay.
+  `LeaveRoom` now clears them, and a guest's last reactive report. Three new dotnet tests; before this fix two fail.
+- **A peer-to-peer peer that runs every tick on predictions drops old data.** A peer whose remote inputs all arrived
+  after it ran their ticks, as on long links, never dropped old inputs, sync hashes or records of sent commands, and
+  they grew for the whole match. Such a peer now drops them after each tick. Sync hashes, and mismatches held for a
+  report, are kept down to 4 × `MaxRollbackTicks` below the cleanup tick, so that a peer compares and reports the
+  hashes of a peer on a link longer than `MaxRollbackTicks` covers. The Specification says so. Nineteen new dotnet
+  tests; before this fix ten fail. Two tests that read what the host held at the end of a run read it when a command
+  arrived and when its tick was verified.
+- **A server-driven client returns its own command to the pool when a verified batch replaces it.** The batch
+  replaced the command the client had input for a tick, or the empty one filled in for it, and left it to GC, so
+  each tick's input allocated a command. The client now returns it to the pool. Five new dotnet tests; before this fix
+  four fail, and the fifth, which runs in Debug only, fails too. A prediction-pool test now advances the transport
+  each frame, so its second client runs.
+- **A command an overwrite displaces goes back to the pool.** The server's input collector kept the latest copy of
+  a client's resent input and left the copy it replaced to GC, and did the same with an empty input it keeps out of
+  a real input's slot; a peer-to-peer engine left to GC the unsealed empty command a late real command replaces. On
+  links long enough that clients resend inputs before the server runs their tick, the server allocated commands
+  each tick. Each displaced command now goes back to the pool. Seven new dotnet tests; before this fix four fail, two
+  more that run in Debug only fail too, and one passes.
+- **Comparing or logging a large command no longer overflows the stack.** A command's serialized size is the
+  sender's choice, and the engine serialized two commands on the stack to compare them and to log a wrong
+  prediction: a command of 300 KB overflowed the stack of a new thread and ended the process. Commands over 1,024
+  bytes are now serialized into pooled buffers. Nine new dotnet tests; before this fix four overflow the stack and abort
+  the test run.
+- **A peer-to-peer guest's follow window stays open to its cap unless the guest runs ahead.** After a full state
+  mid-match, the window that runs the guest one tick more per tick interval closed the first time it read the guest
+  as less than a tick behind. A lag that came back after that, from a frame of several tick intervals or from a link
+  that held the messages of several intervals and let them go together, was not followed, and the guest stayed
+  behind the host, in some runs with every other peer rolling back to the end of the match. A round that reads the
+  guest as not behind now runs nothing and clears the samples, and the window closes at its cap; one that reads it
+  three ticks or more ahead closes the window, so time sync slows an idle guest as it does outside the window. The
+  Specification says so, and that among three or more peers a guest on a slower link than the others runs part of it
+  behind the host, with or without a full state; SynchronizationDesign says the exchanged advantage cancels the link
+  between two peers only. Ninety new dotnet tests; before this fix twenty-seven fail in Release and twenty-four in
+  Debug, and eight run in Release only.
+- **A peer-to-peer host takes a guest's pong once, for a ping it sent, and holds a guest's falling report.** A
+  guest's pong for a ping never sent, a second pong for one ping, or a pong that echoes a forged timestamp each
+  moved the round trip the host measures and could push a new extra delay to every peer; a guest that swung its
+  reported extra delay between two values could move the common delay with each report, and logged a line each
+  time. The host now takes a pong only for one of the last eight pings it sent, not for one older than a ping that
+  guest answered, and only echoing the random nonce that ping carried; it measures the round trip from when it sent
+  the ping, lowers the value it uses for a guest's report only once 80 host ticks have passed since that value last
+  changed, and logs a report only when that value changes. A guest that answers its pings late still lengthens its
+  round trip. The Specification says so. Thirteen new dotnet tests; before this fix ten fail. The `LeaveRoom` test also
+  checks that the new state is cleared, and a limit-warning test that forged pongs now feeds the host's smoother.
+- **A peer-to-peer host no longer raises its own extra delay for its rollbacks.** The engine attaches the
+  client-reactive policy before the room makes it the host, so a host that rolled back in bursts raised the delay its
+  own commands carry, which it reports to no one and no push brings back, and the policy stayed subscribed after the
+  engine stopped. The policy now raises nothing on a host and unsubscribes on detach whatever the engine is by then. The
+  Specification says so, and a report message's description no longer names a send interval that does not exist. Eight
+  new dotnet tests; before this fix seven fail. A leave test that counted on the host's raise now ages the ping and push
+  clocks, and a corrective-reset test leaves out the ticks the guest itself ran on its empty command.
+- **A common extra delay a push raised comes down again.** A guest reports back the extra delay the host pushed it, and
+  the host kept each guest's report as a floor, so a delay raised for rollbacks, or for a round trip that later fell,
+  stayed up on every peer for the rest of the match; a server-driven server held each client's delay up the same way.
+  The value a host or a server uses for a client's report now steps down by `ReactiveStep` once no report has renewed it
+  for `ReactiveDeEscalateStableTicks`, down to 0, and a client whose first raise comes within 400 ticks of a step down
+  waits twice as long for its next one, up to eight times. A raise is a report above the delay last pushed to that
+  client as well, so a client reporting back a push raises nothing. The Specification says so. Twenty new dotnet tests;
+  before this fix all twenty fail. The `LeaveRoom` test also checks that the new state is cleared, and a cold-reconnect
+  test that holds a raise to its end sets a long `ReactiveDeEscalateStableTicks`.
+- **A server-driven server takes a client's pong once, for a ping it sent, and logs a report only when it changes.** A
+  client's pong for a ping never sent, a second pong for one ping, or a pong that echoes a forged timestamp each moved
+  the round trip the server measures and the extra delay it pushes that client, and the server logged every report it
+  got. The server now takes pongs as a peer-to-peer host does: only for one of the last eight pings it sent, not for one
+  older than a ping that client answered, and only echoing the random nonce that ping carried, with the round trip
+  measured from when it sent the ping on its own clock. The Specification says so. Fourteen new dotnet tests; before
+  this fix eleven fail.
+- **A peer-to-peer guest among four or more peers follows the host after a stall or a full state.** Among three or more
+  peers a guest's lag is read from the median of the others' readings, which hides a slow link: a guest on a longer link
+  than the others read part of it as lead, and one held up with no full state stayed far behind while the others rolled
+  back for it to the end of the match. A guest now pings the host and takes its pongs as the host does. Its one-way link
+  to the host, half its round trip in ticks rounded down and one more, is added to the reading that opens the follow
+  window when it is far behind, and with three or more other peers to its own channel in the window's estimate. Only the
+  other peers whose ticks still reach it count, and with none of them the link alone opens no window. A guest
+  reconnecting within the session pings again only once the reconnect is done. The Specification says so. Thirty-six new
+  dotnet tests; before this fix, with their round-trip precondition left out, eighteen fail in Release and sixteen in
+  Debug, and eleven need the new members.
+
+### Added
+
+- **A peer-to-peer host warns when the extra delay it pushes stops covering a guest's round trip.** When a guest's
+  smoothed round trip passes `RttSanityMaxMs`, which clamps it, or its delay is cut to half of `MaxRollbackTicks`, the
+  host logs one warning for that guest, and an information line once the guest is back under nine tenths of both. It
+  warns of a connected guest three times at most, the third warning saying so, and logs nothing more for it until it
+  reconnects. A resync on such a link can leave the peers on different states. The Specification says so, says what a
+  guest runs between two answers to its resync, and no longer says a round trip past `RttSanityMaxMs` falls back to
+  `LateJoinDelaySafety`. Thirty-nine new dotnet tests; before this change five fail and two miss their precondition.
+
+### Tests
+
+- **A peer that takes a full state while behind rolls back no further than its tick.** Eight new dotnet tests; on
+  0.19.13 six fail. The test simulation's full state carries no tick, and the snapshot the engine saves right after
+  a restore stayed under the tick the peer stood at, so a peer behind the others could roll back below the state it
+  took and its verified ticks stopped there. Aligning the test simulation now moves that snapshot to the restored
+  tick. A guest behind the others that takes a corrective reset or a resync, with a peer stalled or a link dropped,
+  rolls back no further than that tick, its verified ticks run on, and every peer ends on one state.
+
+### Docs
+
+- **`ISimulation` says which tick a restored simulation stands at.** After `RestoreFromFullState`, `CurrentTick` is
+  the tick the full state was taken at; the engine saves a snapshot right after the restore, keyed by that tick.
+
 ## [0.19.13] - 2026-12-20
 
 ### Fixed

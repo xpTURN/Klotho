@@ -57,6 +57,19 @@ namespace xpTURN.Klotho.Helper.Tests
             .GetField("_sessionMagic", BindingFlags.NonPublic | BindingFlags.Instance);
         private static readonly FieldInfo _reconnectTokenField = typeof(KlothoNetworkService)
             .GetField("_reconnectToken", BindingFlags.NonPublic | BindingFlags.Instance);
+        private static readonly FieldInfo _lastPingTimeField = typeof(KlothoNetworkService)
+            .GetField("_lastPingTime", BindingFlags.NonPublic | BindingFlags.Instance);
+        private static readonly FieldInfo _sentPingTimesField = typeof(KlothoNetworkService)
+            .GetField("_sentPingTimes", BindingFlags.NonPublic | BindingFlags.Instance);
+        private double _guestPingAgedMs;
+
+        /// <summary>
+        /// With this set, each frame moves every guest's ping stamps — when its last ping went out and when each ping it
+        /// holds a record of went out — back by the frame's time, as the wall clock a harness frame hardly moves: a guest
+        /// pings the host once a second of frames, and its round trip to the host is the frames its link holds the ping
+        /// and the answer.
+        /// </summary>
+        public bool AgeGuestPingClocks { get; set; }
 
         public TestPeer Host => _host;
         public IReadOnlyList<TestPeer> Guests => _guests;
@@ -173,8 +186,31 @@ namespace xpTURN.Klotho.Helper.Tests
 
         // ── Message pumping ──
 
+        /// <summary>With <see cref="AgeGuestPingClocks"/>, moves every guest's ping stamps back by a frame of
+        /// <paramref name="deltaTime"/>; a test that runs its own frames calls it once a frame.</summary>
+        public void AgeGuestPings(float deltaTime)
+        {
+            if (!AgeGuestPingClocks)
+                return;
+            double before = _guestPingAgedMs;
+            _guestPingAgedMs += deltaTime * 1000.0;
+            long step = (long)Math.Floor(_guestPingAgedMs) - (long)Math.Floor(before);
+            if (step <= 0)
+                return;
+            foreach (var guest in _guests)
+            {
+                var times = (long[])_sentPingTimesField.GetValue(guest.NetworkService);
+                for (int i = 0; i < times.Length; i++)
+                    times[i] -= step;
+                long last = (long)_lastPingTimeField.GetValue(guest.NetworkService);
+                if (last > 0)
+                    _lastPingTimeField.SetValue(guest.NetworkService, last - step);
+            }
+        }
+
         public void Tick(float deltaTime = 0.025f)
         {
+            AgeGuestPings(deltaTime);
             TestTransport.AdvanceFrame();
             // CatchingUp peers: Engine.Update internally calls NetworkService.Update — skip
             // Disconnected peers: auto-reconnect triggers on Update — skip
@@ -201,6 +237,7 @@ namespace xpTURN.Klotho.Helper.Tests
         // (a scene load); its messages wait in its transport.
         public void TickExcept(TestPeer paused, float deltaTime = 0.025f)
         {
+            AgeGuestPings(deltaTime);
             TestTransport.AdvanceFrame();
             if (_host != paused && !IsCatchingUp(_host))
                 _host.NetworkService.Update();

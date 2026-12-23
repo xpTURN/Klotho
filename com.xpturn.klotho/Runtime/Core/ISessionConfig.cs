@@ -84,7 +84,8 @@ namespace xpTURN.Klotho.Core
 
         /// <summary>
         /// Safety margin (ticks) added to RTT-based extra-delay computation for LateJoin/Reconnect.
-        /// Also used as the standalone fallback value when the server-side avgRtt is unavailable or out of sane range.
+        /// Also used as the standalone fallback value when the server-side avgRtt is unavailable (zero or below);
+        /// an avgRtt above RttSanityMaxMs is clamped to that bound instead.
         /// </summary>
         int LateJoinDelaySafety { get; }
 

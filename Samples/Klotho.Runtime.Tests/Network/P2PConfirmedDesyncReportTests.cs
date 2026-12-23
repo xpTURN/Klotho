@@ -23,7 +23,8 @@ namespace xpTURN.Klotho.Network.Tests
     /// before it, and it reaches a resync; the mismatches held while that resync is awaited are not reported when it
     /// is applied. One that a rollback puts right is never reported by the side that kept the right state, and never
     /// reaches a resync. After a resync neither the guest that took it nor the host compares hashes for the ticks before
-    /// the served state. Holding and comparing again allocates nothing.
+    /// the served state. The host reports one guest's divergence on long links too, even ones longer than the rollback
+    /// window covers. Holding and comparing again allocates nothing.
     /// </summary>
     [TestFixture]
     public class P2PConfirmedDesyncReportTests
@@ -36,7 +37,7 @@ namespace xpTURN.Klotho.Network.Tests
         public enum Sim { Fixed, Deterministic, ParticipantsHashed, ReliableCommandsHashed }
 
         const BindingFlags Priv = BindingFlags.NonPublic | BindingFlags.Instance;
-        const int ConfirmTicks = 8;
+        const int ConfirmTicks = KlothoNetworkService.SyncHashMismatchConfirmTicks;
         const int DefaultSyncCheckInterval = 20;
         const int FollowSlackTicks = 6;
         const long DivergedStateHash = 0xBAD;
@@ -47,6 +48,12 @@ namespace xpTURN.Klotho.Network.Tests
         static readonly FieldInfo SyncHashesField = typeof(KlothoNetworkService).GetField("_syncHashes", Priv);
         static readonly FieldInfo ServiceLoggerField = typeof(KlothoNetworkService).GetField("_logger", Priv);
         static readonly MethodInfo HandleSyncHashMessageMethod = typeof(KlothoNetworkService).GetMethod("HandleSyncHashMessage", Priv);
+        static readonly FieldInfo EngineLoggerField = typeof(KlothoEngine).GetField("_logger", Priv);
+        static readonly FieldInfo PendingRollbackTickField = typeof(KlothoEngine).GetField("_pendingRollbackTick", Priv);
+        static readonly FieldInfo LastMatchedSyncTickField = typeof(KlothoEngine).GetField("_lastMatchedSyncTick", Priv);
+        static readonly MethodInfo HandleNetworkDesyncMethod = typeof(KlothoEngine).GetMethod("HandleNetworkDesync", Priv);
+        static readonly MethodInfo ClearPerPeerDesyncStateMethod = typeof(KlothoEngine).GetMethod("ClearPerPeerDesyncState", Priv);
+        static readonly MethodInfo NoteMatchedTickMethod = typeof(KlothoEngine).GetMethod("NoteMatchedTick", Priv);
 
         LogCapture _log;
         KlothoTestHarness _h;
@@ -162,7 +169,7 @@ namespace xpTURN.Klotho.Network.Tests
                 : command.GetType().Name;
 
         void Start(Sim sim, int syncCheckInterval = DefaultSyncCheckInterval, int framesBeforeTheLateJoiner = 0,
-            int guestLinkLatencyFrames = 0, bool forwardGuestBroadcasts = true)
+            int guestLinkLatencyFrames = 0, bool forwardGuestBroadcasts = true, bool secondGuest = true)
         {
             TestTransport.Reset();
             StreamPool.Clear();
@@ -175,16 +182,19 @@ namespace xpTURN.Klotho.Network.Tests
                 _h.WithParticipantTracking(hashParticipants: true, trackReliableCommands: true);
             _h.CreateHost(4);
             _h.AddGuest();
-            _h.AddGuest();
+            if (secondGuest)
+                _h.AddGuest();
             foreach (var peer in _h.AllPeers)
                 peer.Simulation.UseDeterministicHash = sim == Sim.Deterministic;
             Host.Transport.ForwardGuestBroadcasts = forwardGuestBroadcasts;
             _h.StartPlaying();
             G1.Transport.LinkLatencyFrames = guestLinkLatencyFrames;
-            G2.Transport.LinkLatencyFrames = guestLinkLatencyFrames;
+            if (secondGuest)
+                G2.Transport.LinkLatencyFrames = guestLinkLatencyFrames;
             Watch(Host, "host");
             Watch(G1, "first guest");
-            Watch(G2, "second guest");
+            if (secondGuest)
+                Watch(G2, "second guest");
             Run(20 + framesBeforeTheLateJoiner);
             _log.Clear();
         }
@@ -453,9 +463,10 @@ namespace xpTURN.Klotho.Network.Tests
         // ── T7: the anchor while a mismatch is held ──
 
         // The second guest diverges for good, with a sync check every tick. While the host holds its mismatch with the
-        // second guest, matches with the first guest for later ticks arrive.
+        // second guest, matches with the first guest for later ticks arrive: the host's own ticks stand, so it skips its
+        // rung-1 rollback, and the second guest's rung-1 rollback targets a tick before the divergence.
         [Test]
-        public void WhileAMismatchIsHeld_MatchesWithAnotherGuest_DoNotMoveTheRung1TargetPastTheDivergence()
+        public void WhileAMismatchIsHeld_MatchesWithAnotherGuest_LeaveTheHostNoRung1_AndTheGuestsRung1TargetBeforeTheDivergence()
         {
             Start(Sim.Fixed, syncCheckInterval: 1, guestLinkLatencyFrames: 8);
             Run(40);
@@ -468,8 +479,88 @@ namespace xpTURN.Klotho.Network.Tests
             int hostReported = host.Reports[0].Sequence;
             Assert.IsTrue(host.Matches.Any(m => m.RemotePlayerId == G1.LocalPlayerId && m.Tick > hostDivergedTick && m.Sequence < hostReported),
                 "precondition: a match with the first guest past the divergence came before the host's first report");
-            foreach (var peer in new[] { Host, G2 })
-                Assert.Less(_watches[peer].FirstRollbackAfterTheFirstReport(), FirstMismatchedTick(peer, G2), $"the {_watches[peer].Name}'s rung-1 rollback target");
+            Assert.IsEmpty(host.Rollbacks.Where(r => r.sequence > hostReported).Select(r => r.to), "the host's rollbacks after its first report");
+            Assert.Less(_watches[G2].FirstRollbackAfterTheFirstReport(), FirstMismatchedTick(G2, G2), "the second guest's rung-1 rollback target");
+        }
+
+        // ── T7b: the host's rung-1 rollback when another peer matched ──
+
+        // The second guest's state differs for good ("persist") or until it asks for a resync ("fix"). The first guest
+        // matches the host past every tick the host compares with the second guest, so the host skips each rung-1
+        // rollback; the second guest still counts its desyncs up to a resync, and every peer follows the host.
+        [Test]
+        public void ADivergenceOfOneGuest_WhileAnotherMatchesTheHost_LeavesTheHostNoRung1Rollback(
+            [Values("persist", "fix")] string mode,
+            [Values(1, 5)] int syncCheckInterval,
+            [Values(8, 20)] int guestLinkLatencyFrames)
+        {
+            Start(Sim.Fixed, syncCheckInterval, guestLinkLatencyFrames: guestLinkLatencyFrames);
+            Run(40);
+            long original = G2.Simulation.StateHash;
+            int requestsBefore = G2.Engine.ResyncRequestTotalCount;
+            G2.Simulation.StateHash = DivergedStateHash;
+            for (int frame = 0; frame < 400; frame++)
+            {
+                Run(1);
+                if (mode == "fix" && G2.Engine.ResyncRequestTotalCount != requestsBefore)
+                    G2.Simulation.StateHash = original;
+            }
+
+            var host = _watches[Host];
+            Assert.IsTrue(host.Reports.Any(r => r.RemotePlayerId == G2.LocalPlayerId), "precondition: the host reported a desync with the second guest");
+            Assert.IsEmpty(host.Rollbacks, $"the host rolled back to {string.Join(",", host.Rollbacks.Select(r => r.to))}");
+            Assert.Greater(G2.Engine.ResyncRequestTotalCount, requestsBefore, "the second guest did not request a resync");
+            if (mode == "fix")
+                AssertEveryPeerFollowsTheHost(0, 0);
+        }
+
+        // ── T7c: the host's rung-1 rollback with no other peer ──
+
+        // The host and one guest, whose state differs for good: no other peer matched the host, so the host's rung-1
+        // rollback targets a tick before the divergence, as the guest's does.
+        [Test]
+        public void ADivergenceOfTheOnlyGuest_LeavesTheHostItsRung1Rollback([Values(1, 5)] int syncCheckInterval)
+        {
+            Start(Sim.Fixed, syncCheckInterval, guestLinkLatencyFrames: 8, secondGuest: false);
+            Run(40);
+            G1.Simulation.StateHash = DivergedStateHash;
+            Run(150);
+
+            foreach (var peer in new[] { Host, G1 })
+                Assert.Less(_watches[peer].FirstRollbackAfterTheFirstReport(), FirstMismatchedTick(peer, G1), $"the {_watches[peer].Name}'s rung-1 rollback target");
+        }
+
+        // ── T7d: the host's report on long links ──
+
+        // The second guest's state differs for good, every guest on a 40-frame link: the second guest's hashes reach the
+        // host about three links after their ticks, and the host still reports the desync with it.
+        [Test]
+        public void ADivergenceOfOneGuestOnLongLinks_IsReportedByTheHost([Values(1, 5, 20)] int syncCheckInterval)
+        {
+            Start(Sim.Fixed, syncCheckInterval, guestLinkLatencyFrames: 40);
+            Run(400);
+            G2.Simulation.StateHash = DivergedStateHash;
+            Run(400);
+
+            Assert.IsTrue(_watches[Host].Reports.Any(r => r.RemotePlayerId == G2.LocalPlayerId), "the host reported no desync with the second guest");
+        }
+
+        // ── T7e: the host's report on links longer than MaxRollbackTicks covers ──
+
+        // As T7d, every guest on a link of 65 to 80 frames, longer than the default MaxRollbackTicks (50) covers: the second
+        // guest's hashes reach the host more than twice the window after their ticks, and the host still reports the desync
+        // with it.
+        [Test]
+        public void ADivergenceOfOneGuestOnLinksLongerThanTheRollbackWindowCovers_IsReportedByTheHost(
+            [Values(65, 70, 80)] int guestLinkLatencyFrames, [Values(1, 5, 20)] int syncCheckInterval)
+        {
+            Start(Sim.Fixed, syncCheckInterval, guestLinkLatencyFrames: guestLinkLatencyFrames);
+            Assert.AreEqual(50, Host.Engine.SimulationConfig.MaxRollbackTicks, "precondition: the default rollback window");
+            Run(400);
+            G2.Simulation.StateHash = DivergedStateHash;
+            Run(600);
+
+            Assert.IsTrue(_watches[Host].Reports.Any(r => r.RemotePlayerId == G2.LocalPlayerId), "the host reported no desync with the second guest");
         }
 
         // ── T8: the mismatches held while a resync is awaited ──
@@ -564,6 +655,69 @@ namespace xpTURN.Klotho.Network.Tests
             finally
             {
                 ServiceLoggerField.SetValue(service, logger);
+            }
+        }
+
+        // The list of held mismatches has room from the start for a mismatch with two other peers at every tick held, with
+        // a sync check every tick: holding them does not grow it.
+        [Test]
+        public void TheHeldMismatches_HaveRoomForTwoOtherPeersAtEveryTickHeld()
+        {
+            Assert.IsNotNull(HeldMismatchesField, "the network service holds no list of mismatches");
+            Start(Sim.Fixed);
+            foreach (var peer in _h.AllPeers)
+            {
+                var held = HeldMismatchesField.GetValue(peer.NetworkService);
+                int capacity = (int)held.GetType().GetProperty("Capacity").GetValue(held);
+                Assert.GreaterOrEqual(capacity, 2 * ConfirmTicks, $"p{peer.LocalPlayerId}'s room for held mismatches");
+            }
+        }
+
+        // The host's skip of the rung-1 rollback of a desync with one guest, when another guest matched at that tick or
+        // later, allocates nothing.
+        [Test]
+        public void TheHostsRung1Skip_AllocatesNothing()
+        {
+            Assert.IsNotNull(HandleNetworkDesyncMethod, "the engine has no network desync handler");
+            Assert.IsNotNull(NoteMatchedTickMethod, "the engine keeps no newest matched tick per peer");
+            Start(Sim.Fixed, syncCheckInterval: 1);
+            var engine = Host.Engine;
+            var handle = (Action<int, int, long, long>)HandleNetworkDesyncMethod.CreateDelegate(typeof(Action<int, int, long, long>), engine);
+            var clear = (Action)ClearPerPeerDesyncStateMethod.CreateDelegate(typeof(Action), engine);
+            var note = (Action<int, int>)NoteMatchedTickMethod.CreateDelegate(typeof(Action<int, int>), engine);
+            int diverged = G1.LocalPlayerId;
+            int tick = engine.CurrentTick + 1000;
+            int lastMatched = (int)LastMatchedSyncTickField.GetValue(engine);
+            Assert.That(lastMatched, Is.GreaterThan(0).And.LessThan(tick), "precondition: a rung-1 rollback would have a target before the desync");
+            Assert.Less(1, engine.SimulationConfig.DesyncThresholdForResync, "precondition: a second desync is counted, not escalated");
+            note(G2.LocalPlayerId, tick + 1);
+            int requestsBefore = engine.ResyncRequestTotalCount;
+            var logger = EngineLoggerField.GetValue(engine);
+            EngineLoggerField.SetValue(engine, null);
+            try
+            {
+                void DesyncTwice()
+                {
+                    clear();
+                    handle(diverged, tick, 1, 2);
+                    handle(diverged, tick + 1, 1, 2);
+                }
+
+                for (int i = 0; i < 5; i++)
+                    DesyncTwice();
+                Assert.AreEqual(-1, (int)PendingRollbackTickField.GetValue(engine), "the host asked for a rung-1 rollback");
+                long bytes = AllocProbe.SmallestWindow(() =>
+                {
+                    for (int i = 0; i < 50; i++)
+                        DesyncTwice();
+                });
+                Assert.AreEqual(-1, (int)PendingRollbackTickField.GetValue(engine), "the host asked for a rung-1 rollback");
+                Assert.AreEqual(requestsBefore, engine.ResyncRequestTotalCount, "precondition: no desync escalated to a resync");
+                Assert.AreEqual(0, bytes, "bytes allocated skipping the rung-1 rollback");
+            }
+            finally
+            {
+                EngineLoggerField.SetValue(engine, logger);
             }
         }
 

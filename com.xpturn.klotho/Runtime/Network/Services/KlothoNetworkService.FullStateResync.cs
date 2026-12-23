@@ -136,6 +136,33 @@ namespace xpTURN.Klotho.Network
             _unsentTicks.Clear();
         }
 
+        // Host: a command of playerId reached it past its rollback window at a tick it holds no command of the player at
+        // (HandleCommandMessage), which it ran on its prediction of the player. That prediction is filled in, sealed and
+        // sent to every peer, as for the ticks below a served state (ConfirmUnsentTicksBelow), so every peer runs the
+        // command the host ran there.
+        private void ConfirmRanPredictionAt(int playerId, int tick)
+        {
+            if (!(_engine is KlothoEngine engine) || _commandFactory == null)
+                return;
+            _unsentTicks.Clear();
+            _unsentTicks.Add(tick);
+            engine.ForceInsertRanPredictions(playerId, _unsentTicks, _presumedDropFill);
+            for (int i = 0; i < _presumedDropFill.Count; i++)
+            {
+                var command = _presumedDropFill[i];
+                if (command == null)
+                {
+                    _commandFactory.PopulateEmpty(_emptyCommandCache, playerId, _unsentTicks[i]);
+                    command = _emptyCommandCache;
+                }
+                // Carries host timing, must not vote for playerId (as the presumed-drop fill).
+                _proxyTimingPending = true;
+                BroadcastCommand(command);
+            }
+            _presumedDropFill.Clear();
+            _unsentTicks.Clear();
+        }
+
         public void SendFullStateResponse(int peerId, int tick, byte[] stateData, long stateHash)
         {
             _logger?.KInformation($"[KlothoNetworkService][SendFullStateResponse] Full state response: peerId={peerId}, tick={tick}, stateSize={stateData?.Length ?? 0}, stateHash=0x{stateHash:X16}");
@@ -337,6 +364,11 @@ namespace xpTURN.Klotho.Network
                         SendCatchupComplete(_engine.CurrentTick);
                 }
             }
+            // A later answer of the same resync, applied after the first one: the host registered this guest's catch-up
+            // anew when it answered, and that catch-up ends with its own marker.
+            else if (applied && (_engine as KlothoEngine)?.LastFullStateWasLaterResyncAnswer == true
+                     && _lateJoinState == LateJoinState.Active)
+                SendCatchupComplete(_engine.CurrentTick);
         }
 
         // The CatchupComplete of a guest that reconnected in session. The catch-up batch that came with the full state
@@ -386,15 +418,20 @@ namespace xpTURN.Klotho.Network
         }
 
         /// <summary>
-        /// Clear data older than the specified tick.
+        /// Clear data older than the specified tick. Sync hashes and held mismatches are kept
+        /// 4 × MaxRollbackTicks further back: on a link longer than MaxRollbackTicks covers, a remote
+        /// hash reaches this peer more than 2 × MaxRollbackTicks after its tick, and its mismatch is
+        /// reported some ticks after that. A peer whose ticks all run on predictions cleans every tick.
         /// </summary>
         public void ClearOldData(int tick)
         {
+            int hashTick = tick - 4 * _simConfig.MaxRollbackTicks;
+
             // Remove stale hashes (uses a cached list to avoid GC)
             _hashKeysToRemoveCache.Clear();
             foreach (var key in _syncHashes.Keys)
             {
-                if (key.tick < tick)
+                if (key.tick < hashTick)
                     _hashKeysToRemoveCache.Add(key);
             }
             for (int i = 0; i < _hashKeysToRemoveCache.Count; i++)
@@ -403,7 +440,7 @@ namespace xpTURN.Klotho.Network
             }
             for (int i = _heldSyncHashMismatches.Count - 1; i >= 0; i--)
             {
-                if (_heldSyncHashMismatches[i].Tick < tick)
+                if (_heldSyncHashMismatches[i].Tick < hashTick)
                     _heldSyncHashMismatches.RemoveAt(i);
             }
         }

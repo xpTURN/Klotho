@@ -37,10 +37,10 @@ namespace xpTURN.Klotho.Core
         private const int FOLLOW_WINDOW_MAX_INTERVALS = 4 * xpTURN.Klotho.Network.TimeSyncService.FRAME_WINDOW_SIZE;
         private const float FOLLOW_WINDOW_MIN_BEHIND = 1f;
         // How far a P2P guest may trail the others' ticks — the median of the ticks their commands were sent at, as the
-        // throttle reads them — before it opens the follow window with no full state: a guest whose loop stood still
-        // comes back behind by the time it lost, and while the others press inputs the throttle never makes it up. A
-        // shorter lag is left as the throttle leaves it. The ticks the commands are for are not compared: each peer adds
-        // its own extra delay to them.
+        // throttle reads them, plus its own link once it has one (TryGetOwnLinkTicks) — before it opens the follow window
+        // with no full state: a guest whose loop stood still comes back behind by the time it lost, and while the others
+        // press inputs the throttle never makes it up. A shorter lag is left as the throttle leaves it. The ticks the
+        // commands are for are not compared: each peer adds its own extra delay to them.
         private const int FOLLOW_WINDOW_FAR_BEHIND_TICKS = 20;
         private bool _followWindowOpen;
         private bool _followWindowWarm;            // the warm-up has passed and cleared the samples
@@ -91,6 +91,13 @@ namespace xpTURN.Klotho.Core
             }
             remoteAdvantage = Median(valid, validCount);
             return true;
+        }
+
+        // The number of live remote peers — those CollectLiveRemote collects.
+        private int CountLiveRemote()
+        {
+            Span<int> live = _remoteTicks.Count > 0 ? stackalloc int[_remoteTicks.Count] : default;
+            return CollectLiveRemote(live, useAdvantage: false);
         }
 
         // Collects (sorted, insertion) the remote tick OR advantage of every live remote peer —
@@ -171,14 +178,30 @@ namespace xpTURN.Klotho.Core
         }
 
         // Once per frame, after the follow window's tick: a P2P guest far behind the others opens the window as after a
-        // full state (FOLLOW_WINDOW_FAR_BEHIND_TICKS). The window's own estimate then decides how far it follows.
+        // full state (FOLLOW_WINDOW_FAR_BEHIND_TICKS). The window's own estimate then decides how far it follows. With
+        // no live remote peer there is no one to be behind, and the link alone does not open it.
         private void OpenFollowWindowWhenFarBehind()
         {
             if (_followWindowOpen || !_timeSyncEnabled || _simConfig.Mode != NetworkMode.P2P
                 || _networkService == null || _networkService.IsHost || State != KlothoState.Running)
                 return;
-            if (-CalculateLocalAdvantage() > FOLLOW_WINDOW_FAR_BEHIND_TICKS)
+            if (CountLiveRemote() == 0)
+                return;
+            TryGetOwnLinkTicks(out int link);
+            if (-CalculateLocalAdvantage() + link > FOLLOW_WINDOW_FAR_BEHIND_TICKS)
                 OpenFollowWindow();
+        }
+
+        // This guest's one-way link to the host in ticks, once it has a round trip to the host: half the smoothed round
+        // trip, rounded down, and one more, as a link read short leaves this guest behind and one read long does not.
+        // The others' send ticks reach it that much late, so the local channel reads it that much less behind.
+        private bool TryGetOwnLinkTicks(out int ticks)
+        {
+            ticks = 0;
+            if (!(_networkService is KlothoNetworkService p2p) || !p2p.TryGetHostRoundTripMs(out int rttMs))
+                return false;
+            ticks = rttMs / (2 * _simConfig.TickIntervalMs) + 1;
+            return true;
         }
 
         private void CloseFollowWindow()
@@ -190,8 +213,10 @@ namespace xpTURN.Klotho.Core
         // Once per frame, before the accumulator, with the frame's delta time: whether this frame runs one tick more.
         // An extra tick needs a tick interval of time since the last one; that time banks at most one interval, so a
         // frame of several intervals still takes one. A round's quota is half the estimated lag (the estimate trails the
-        // lag by a round trip, so a whole one overshoots); each round restarts from cleared samples. The window closes
-        // when the estimate no longer reads this peer as behind, or at the cap.
+        // lag by a round trip, so a whole one overshoots); each round restarts from cleared samples. A round that reads this
+        // peer as ahead by the throttle's least lead closes the window and keeps the samples, for the throttle to slow it in
+        // the same frame; one that reads it as no longer behind but less ahead takes nothing and clears the samples for the
+        // next; otherwise the window closes at the cap.
         private bool TakeFollowWindowTick(float deltaTime)
         {
             if (!_followWindowOpen || deltaTime <= 0f)
@@ -212,11 +237,20 @@ namespace xpTURN.Klotho.Core
             _followWindowTickCreditMs = Math.Min(_followWindowTickCreditMs + deltaMs, interval);
             if (_followWindowQuota == 0 && _timeSync.SampleCount >= xpTURN.Klotho.Network.TimeSyncService.MIN_UNIQUE_FRAMES)
             {
-                // Same means the throttle reads; positive when this peer is behind.
-                float behind = (_timeSync.LocalAdvantageMean - _timeSync.RemoteAdvantageMean) / 2f;
+                // Positive when this peer is behind. With three live remotes or more the exchanged channel's median hides
+                // this peer's link, so the local channel plus the link is read; with fewer, or before this peer has its
+                // link, the same means the throttle reads.
+                float behind = CountLiveRemote() >= 3 && TryGetOwnLinkTicks(out int link)
+                    ? _timeSync.LocalAdvantageMean + link
+                    : (_timeSync.LocalAdvantageMean - _timeSync.RemoteAdvantageMean) / 2f;
                 if (behind < FOLLOW_WINDOW_MIN_BEHIND)
                 {
-                    CloseFollowWindow();
+                    if (behind <= -xpTURN.Klotho.Network.TimeSyncService.MIN_FRAME_ADVANTAGE)
+                    {
+                        CloseFollowWindow();
+                        return false;
+                    }
+                    _timeSync.ResetAdvantageSamples();
                     return false;
                 }
                 _followWindowQuota = Math.Max(1, (int)(behind / 2f));

@@ -475,7 +475,12 @@ namespace xpTURN.Klotho.Network
             _guardDisconnectedPeers.Remove(peerId);
             // Drop the departed peer's dynamic-delay state (aggregate hygiene).
             _reportedEffective.Remove(peerId);
+            _reportRaises.Remove(peerId);
+            _reportDecays.Remove(peerId);
+            _lastAnsweredPingSequences.Remove(peerId);
             _peerTargetBaseline.Remove(peerId);
+            _extraDelayLimitedPeers.Remove(peerId);
+            _extraDelayLimitWarnings.Remove(peerId);
 
             for (int i = _spectators.Count - 1; i >= 0; i--)
             {

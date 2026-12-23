@@ -75,7 +75,7 @@ When a desync is caught, the **detecting peer** logs a classification line.
 ```
 
 In P2P the line is logged when the mismatch is confirmed: the hashes stored for the tick still differ
-`SyncHashMismatchConfirmTicks` (8) ticks after the mismatch was first seen — a hash a rollback sent again may put it
+`SyncHashMismatchConfirmTicks` (16) ticks after the mismatch was first seen — a hash a rollback sent again may put it
 right meanwhile. The first sight logs only a Debug-build line, with no class:
 ```
 [Desync][Diag] tick=1234 held until tick 1250 remotePlayer=2 local.state=0x… remote.state=0x…

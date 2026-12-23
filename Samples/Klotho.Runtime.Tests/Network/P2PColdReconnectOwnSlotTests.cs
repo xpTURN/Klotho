@@ -38,7 +38,8 @@ namespace xpTURN.Klotho.Network.Tests
     /// within the session does: nothing it sends lands at that tick or before, where the host keeps what the old app sent,
     /// so its own slots verify as the host's do. A request the host takes before it has run its disconnect fill for the
     /// player waits a frame, so the slots lost with the old link are filled, sealed, and the full state carries the state
-    /// they give.
+    /// they give. The rollbacks a late joiner's reconnect sets off raise a peer's extra delay, and the host pushes the
+    /// raise to every peer: the peers end on one delay and the rollbacks end.
     /// </summary>
     [TestFixture]
     public class P2PColdReconnectOwnSlotTests
@@ -223,7 +224,7 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         // Host and two guests with the command hash on, 20 ticks in.
-        void Start()
+        void Start(int reactiveDeEscalateStableTicks = 0)
         {
             TestTransport.Reset();
             StreamPool.Clear();
@@ -231,6 +232,8 @@ namespace xpTURN.Klotho.Network.Tests
             _h = new KlothoTestHarness(_log);
             var config = new SimulationConfig();
             config.CatchupMaxTicksPerFrame = CatchupMaxTicksPerFrame;
+            if (reactiveDeEscalateStableTicks > 0)
+                config.ReactiveDeEscalateStableTicks = reactiveDeEscalateStableTicks;
             _h.WithSimulationConfig(config);
             _h.WithSessionConfig(() => new SessionConfig { LateJoinDelayTicks = LateJoinDelayTicks });
             _h.CreateHost(4);
@@ -723,6 +726,96 @@ namespace xpTURN.Klotho.Network.Tests
                 outcomes.AddRange(LateJoinerSweep(dropFrame, cold: false));
 
             AssertNone(outcomes.Where(o => o.ResyncRequests > 0), "resync requests");
+        }
+
+        // ── The host's push of a raise on rollbacks ──
+
+        static readonly FieldInfo LastPingTimeField = typeof(KlothoNetworkService).GetField("_lastPingTime", Priv);
+        static readonly FieldInfo LastBroadcastTimeField = typeof(KlothoNetworkService).GetField("_lastBroadcastTimeMs", Priv);
+
+        // The pings of every peer and the host's push wait on the wall clock (1000 and 500 ms) that a harness frame hardly
+        // moves: each frame moves their stamps back by the frame's 25 ms, so they run as in a match.
+        void AgeThePingAndPushClocks()
+        {
+            foreach (var p in _h.AllPeers)
+            {
+                long ping = (long)LastPingTimeField.GetValue(p.NetworkService);
+                if (ping > 0)
+                    LastPingTimeField.SetValue(p.NetworkService, ping - 25);
+            }
+            long push = (long)LastBroadcastTimeField.GetValue(Host.NetworkService);
+            if (push > 0)
+                LastBroadcastTimeField.SetValue(Host.NetworkService, push - 25);
+        }
+
+        // T5 — the late joiner of RunALateJoiner loses its link at frame 90 and comes back at once, a new app or within
+        // the session, g2's and its own link carrying commands 3 frames late, with the ping and push clocks aged. The
+        // rollbacks that follow raise the extra delay of a peer they reach; the host pushes the raise to every peer, and
+        // the connected peers end on one delay of at most 8, with no rollback in the last 200 of 600 frames.
+        [TestCase(true)]
+        [TestCase(false)]
+        public void ARaiseOnRollbacks_IsPushedToEveryPeer_AndTheRollbacksEnd(bool cold)
+        {
+            Assert.IsNotNull(LastPingTimeField, "_lastPingTime is missing");
+            Assert.IsNotNull(LastBroadcastTimeField, "_lastBroadcastTimeMs is missing");
+            const int frames = 600, lastFrames = 200, dropFrame = 90, latency = 3;
+            // The host's step down of a report waits out the match: the harness's round trip does not carry the link
+            // latency, so a step down would run under what the links need.
+            Start(reactiveDeEscalateStableTicks: 100000);
+            foreach (var peer in _h.AllPeers)
+            {
+                Watch(peer);
+                SendInputs(peer, "alt", recordInputs: false);
+            }
+            var late = _h.ConnectLateJoinGuest(new TestTransport(), insideConnectionCallback: false, deterministicHash: true);
+            Watch(late);
+            SendInputs(late, "alt", recordInputs: false);
+            int frame = 0;
+            var lateRollbacks = new Dictionary<TestPeer, int>();
+            void CountLateRollbacks(TestPeer p)
+            {
+                lateRollbacks[p] = 0;
+                p.Engine.OnRollbackExecuted += (from, to) =>
+                {
+                    if (frame > frames - lastFrames)
+                        lateRollbacks[p]++;
+                };
+            }
+            foreach (var peer in _h.AllPeers)
+                CountLateRollbacks(peer);
+            for (int i = 0; i < CatchupDistanceFrames; i++)
+                TickWithout(late);
+            G2.Transport.LinkLatencyFrames = latency;
+            late.Transport.LinkLatencyFrames = latency;
+            for (frame = 1; frame <= frames; frame++)
+            {
+                if (frame == dropFrame)
+                {
+                    FailTheLink(late, cold);
+                    var current = Reconnect(late, cold, latency, "alt", new Outcome());
+                    if (current != late)
+                        CountLateRollbacks(current);
+                }
+                AgeTheHostsWallClockCooldowns();
+                AgeThePingAndPushClocks();
+                _h.Tick();
+                if (!cold)
+                    RunWhileDisconnected(late);
+            }
+
+            int raises = _log.Entries.Count(e => e.Message.Contains("Reactive escalate (rollback)"));
+            int pushes = _log.Entries.Count(e => e.Message.Contains("\"tag\":\"DynamicDelayPush\""));
+            var connected = _h.AllPeers.Where(p => p.Transport.IsConnected).ToList();
+            string summary = $"raises {raises} pushes {pushes} " +
+                             string.Join(" ", connected.Select(p => $"p{p.LocalPlayerId} delay {p.Engine.RecommendedExtraDelay} late rollbacks {lateRollbacks[p]}"));
+            Assert.Greater(raises, 0, $"precondition: a peer raised its extra delay on rollbacks {summary}");
+            Assert.Greater(pushes, 0, $"precondition: the host pushed an extra delay {summary}");
+            Assert.AreEqual(1, connected.Select(p => p.Engine.RecommendedExtraDelay).Distinct().Count(), $"the peers' extra delays at the end {summary}");
+            foreach (var p in connected)
+            {
+                Assert.LessOrEqual(p.Engine.RecommendedExtraDelay, 8, $"p{p.LocalPlayerId}'s extra delay at the end {summary}");
+                Assert.AreEqual(0, lateRollbacks[p], $"p{p.LocalPlayerId}'s rollbacks in the last {lastFrames} frames {summary}");
+            }
         }
 
         // ── A request the host takes before its disconnect fill has run ──

@@ -34,6 +34,11 @@ namespace xpTURN.Klotho.Network.Tests
         // The plan's bounds: the host's verified tick behind its current tick at the end, and the ticks compared at the end.
         const int MostHostLag = 40;
         const int EndTicksCompared = 10;
+        // A guest whose loop stops once its own command has reached the host: the frames it stops for, the frames after, and
+        // the host's verified tick behind its current tick while it stops.
+        const int HeldAfterTheMarkerFrames = 150;
+        const int FramesAfterTheHold = 300;
+        const int MostHostLagWhileHeld = 60;
         const byte ProxyTimingFlag = 1;
         // A late join: its join delay, and the frames run after the late joiner's hold.
         const int JoinDelayTicks = 10;
@@ -55,6 +60,7 @@ namespace xpTURN.Klotho.Network.Tests
         static readonly FieldInfo SystemCommandsField = typeof(InputBuffer).GetField("_systemCommands", Priv);
         static readonly MethodInfo RequestResyncMethod = typeof(KlothoEngine).GetMethod("RequestFullStateResync", Priv);
         static readonly MethodInfo EstimateStandInEndMethod = typeof(KlothoNetworkService).GetMethod("EstimateStandInEnd", Priv);
+        static readonly FieldInfo LateJoinCatchupsField = typeof(KlothoNetworkService).GetField("_lateJoinCatchups", Priv);
 
         // Runs kept for the tests that read the same form.
         static readonly Dictionary<string, Run> Runs = new Dictionary<string, Run>();
@@ -81,7 +87,7 @@ namespace xpTURN.Klotho.Network.Tests
         public void RequireReflectedMembers()
         {
             foreach (var field in new[] { LastTransportReconnectField, LastResyncResponseTimeField, LastCorrectiveResetMsField,
-                         LastResyncFailureReportMsField, SnapshotsField, InputBufferField, SystemCommandsField })
+                         LastResyncFailureReportMsField, SnapshotsField, InputBufferField, SystemCommandsField, LateJoinCatchupsField })
                 Assert.IsNotNull(field, "a reflected field is missing");
             Assert.IsNotNull(RequestResyncMethod, "a reflected method is missing");
         }
@@ -215,6 +221,7 @@ namespace xpTURN.Klotho.Network.Tests
             public int NewestStandInBeforeTheMarker = int.MinValue;
             public int FarTick = int.MinValue;
             public bool FarHeldAtTheCompletion;
+            public bool FarHeldAtTheServe;
 
             public bool Latched => Activations > Releases;
 
@@ -223,12 +230,12 @@ namespace xpTURN.Klotho.Network.Tests
                    $"host lag {HostLag} watchdog activations {Activations} releases {Releases} " +
                    $"served at host tick {ServedHostTick} join tick {JoinTick} applied at frame {ApplyFrame} host tick at the apply {HostTickAtTheApply} " +
                    $"g1 commands run after the event {G1CommandsRunAfterTheEvent} newest stand-in before the marker {NewestStandInBeforeTheMarker} " +
-                   $"far tick {FarTick} held at the completion {FarHeldAtTheCompletion}";
+                   $"far tick {FarTick} held at the completion {FarHeldAtTheCompletion} held by the host at the serve {FarHeldAtTheServe}";
         }
 
-        static string FormKey(int peers, int link, string ev, int stall, int hold, bool floor, int farLead)
+        static string FormKey(int peers, int link, string ev, int stall, int hold, bool floor, int farLead, bool farAtTheEvent = false)
             => $"peers {peers} link {link} {ev}{(ev == "reconnect" ? $" hold {hold}" : "")} stall {stall} {(floor ? "floor" : "round trip")}" +
-               (farLead > 0 ? $" far {farLead}" : "");
+               (farLead > 0 ? $" far {farLead}" : "") + (farAtTheEvent ? " at the event" : "");
 
         // `peers` (host included), every peer sending inputs, g1 on a link of `link` frames. With a round trip every peer
         // runs at the extra delay of g1's round trip; on the floor no extra delay is pushed. At frame 120 g1 asks for a
@@ -236,10 +243,11 @@ namespace xpTURN.Klotho.Network.Tests
         // `stall` frames from the frame the host serves its request. 400 frames follow. Records the host's stand-ins for g1
         // as g2 receives them until g1's catch-up end marker reaches the host. With `farLead`, g2 sends a far command
         // (SendAFarCommand) as the host serves g1's request, and the run notes whether g1 held it as it completed the
-        // reconnect.
-        Run RunAForm(int peers, int link, string ev, int stall, int hold = 2, bool floor = false, int farLead = 0)
+        // reconnect. With `farAtTheEvent`, g2 sends no inputs of its own and sends an empty far command at frame 120 instead,
+        // which the host holds as it serves g1's request; the run notes whether it did.
+        Run RunAForm(int peers, int link, string ev, int stall, int hold = 2, bool floor = false, int farLead = 0, bool farAtTheEvent = false)
         {
-            string key = FormKey(peers, link, ev, stall, hold, floor, farLead);
+            string key = FormKey(peers, link, ev, stall, hold, floor, farLead, farAtTheEvent);
             if (Runs.TryGetValue(key, out var cached))
                 return cached;
 
@@ -247,7 +255,8 @@ namespace xpTURN.Klotho.Network.Tests
             var run = new Run { Form = key, Link = link, Stall = stall };
             int frame = 0;
             foreach (var peer in _h.AllPeers)
-                SendInputs(peer);
+                if (!farAtTheEvent || peer != G2)
+                    SendInputs(peer);
 
             var all = _h.AllPeers.ToList();
             int g1Player = G1.LocalPlayerId;
@@ -319,8 +328,10 @@ namespace xpTURN.Klotho.Network.Tests
                 run.ServedHostTick = Host.Engine.CurrentTick;
                 run.JoinTick = run.ServedHostTick + run.Delay;
                 stallLeft = stall;
-                if (farLead > 0)
+                if (farLead > 0 && !farAtTheEvent)
                     run.FarTick = SendAFarCommand(G2, farLead);
+                if (run.FarTick != int.MinValue)
+                    run.FarHeldAtTheServe = Host.Engine.HasCommand(run.FarTick, G2.LocalPlayerId);
             };
             G1.Engine.OnResyncCompleted += t => { if (afterEvent && run.ApplyFrame < 0) run.ApplyFrame = frame; };
             // The reconnect completes in the update that took in the full state, after the messages that came with it.
@@ -334,6 +345,8 @@ namespace xpTURN.Klotho.Network.Tests
                 if (frame == EventFrame)
                 {
                     afterEvent = true;
+                    if (farLead > 0 && farAtTheEvent)
+                        run.FarTick = SendAFarCommand(G2, farLead, empty: true);
                     if (ev == "resync")
                         RequestResyncMethod.Invoke(G1.Engine, null);
                     else
@@ -712,11 +725,19 @@ namespace xpTURN.Klotho.Network.Tests
         // ── ③ Another player's command far ahead ──
 
         // `from` sends, past its engine, one command `lead` ticks past the tick an honest one of its lands at (its current
-        // tick + InputDelay + extra delay). Returns the command's tick.
-        static int SendAFarCommand(TestPeer from, int lead)
+        // tick + InputDelay + extra delay); with `empty`, an empty command, as `from` sends at every tick with no input.
+        // Returns the command's tick.
+        static int SendAFarCommand(TestPeer from, int lead, bool empty = false)
         {
-            var command = CommandPool.Get<ColdReconnectACommand>();
-            command.Seq = FarSeq;
+            CommandBase command;
+            if (empty)
+                command = CommandPool.Get<EmptyCommand>();
+            else
+            {
+                var a = CommandPool.Get<ColdReconnectACommand>();
+                a.Seq = FarSeq;
+                command = a;
+            }
             command.PlayerId = from.LocalPlayerId;
             command.Tick = from.Engine.CurrentTick + from.Engine.InputDelay + from.Engine.RecommendedExtraDelay + lead;
             int tick = command.Tick;
@@ -730,6 +751,7 @@ namespace xpTURN.Klotho.Network.Tests
             public string Form;
             public int FarTick = int.MinValue, CatchupEndTick = -1;
             public bool FarHeldAtTheCatchupEnd;
+            public bool FarHeldByTheHostAtTheJoin;
             // The tick the rejoining peer's first command after its catch-up aims at (its current tick + InputDelay + extra
             // delay), and the tick the host runs it at.
             public int FirstOwnTarget = int.MinValue, FirstOwnTick = int.MinValue;
@@ -740,7 +762,8 @@ namespace xpTURN.Klotho.Network.Tests
             public override string ToString()
                 => $"[{Form}] far tick {FarTick} catch-up end {CatchupEndTick} far held at the catch-up end {FarHeldAtTheCatchupEnd} " +
                    $"first own command aimed at {FirstOwnTarget} run at {FirstOwnTick} lateness {Lateness} desync {Desyncs} " +
-                   $"rollbacks below verified {RollbacksBelowVerified} resync {ResyncRequests} end ticks differing {EndTicksDiffering}";
+                   $"rollbacks below verified {RollbacksBelowVerified} resync {ResyncRequests} end ticks differing {EndTicksDiffering} " +
+                   $"far held by the host at the join {FarHeldByTheHostAtTheJoin}";
         }
 
         // Every pre-tick of `peer` one command numbered from OwnSeqBase. The first one after its catch-up ends is noted with
@@ -807,10 +830,11 @@ namespace xpTURN.Klotho.Network.Tests
 
         // Host and two guests, every peer sending inputs, the catch-up running 5 ticks a frame, 20 ticks in. A late joiner
         // (join delay 10, link 3) whose loop stops for `hold` frames after its full state; in its first held frame g1 sends
-        // a far command `lead` ticks ahead (none for 0). 600 frames follow.
-        FarRun RunALateJoinPastAFarCommand(int hold, int lead)
+        // a far command `lead` ticks ahead (none for 0). 600 frames follow. With `farFramesBefore`, g1 sends the far command
+        // that many frames before the late joiner connects instead, and the host holds it as it registers the catch-up.
+        FarRun RunALateJoinPastAFarCommand(int hold, int lead, int farFramesBefore = 0)
         {
-            string key = $"late join hold {hold} far {lead}";
+            string key = $"late join hold {hold} far {lead}" + (farFramesBefore > 0 ? $" {farFramesBefore} frames before" : "");
             if (FarRuns.TryGetValue(key, out var cached))
                 return cached;
 
@@ -832,9 +856,18 @@ namespace xpTURN.Klotho.Network.Tests
             foreach (var peer in _h.AllPeers)
                 SendInputs(peer);
             _log.Messages.Clear();
+            int farTickBefore = int.MinValue;
+            for (int i = farFramesBefore; i >= 1; i--)
+            {
+                if (i == farFramesBefore && lead > 0)
+                    farTickBefore = SendAFarCommand(G1, lead);
+                _h.Tick();
+            }
 
             var late = _h.ConnectLateJoinGuest(new TestTransport(), insideConnectionCallback: false, deterministicHash: true);
-            var run = new FarRun { Form = key };
+            var run = new FarRun { Form = key, FarTick = farTickBefore };
+            if (farTickBefore != int.MinValue)
+                run.FarHeldByTheHostAtTheJoin = Host.Engine.HasCommand(farTickBefore, G1.LocalPlayerId);
             SendOwnInputsAndNoteTheFirst(late, run);
             NoteTheCatchupEnd(late, run, G1.LocalPlayerId);
             var peers = new List<TestPeer> { Host, G1, G2, late };
@@ -852,7 +885,7 @@ namespace xpTURN.Klotho.Network.Tests
             }
             for (int i = 1; i <= hold; i++)
             {
-                if (i == 1 && lead > 0)
+                if (i == 1 && lead > 0 && farFramesBefore == 0)
                     run.FarTick = SendAFarCommand(G1, lead);
                 TickWithout(late);
                 NoteTheFrameEnd();
@@ -1027,6 +1060,189 @@ namespace xpTURN.Klotho.Network.Tests
             var run = RunAForm(3, link, "reconnect", stall);
             AssertG1RanAgain(run);
             AssertOneWriterPerTick(run);
+        }
+
+        // g2 sends an empty far command, as it sends at every tick, as g1 drops, so the host holds it as it serves g1's
+        // reconnect and g1's catch-up reaches it: the host stands in for g1 only until g1's own command reaches it.
+        [Test]
+        public void AReconnectPastAFarCommandTheHostHolds_RollsNoPeerBackToAVerifiedTick([Values(8, 12, 15)] int link, [Values(20, 40)] int stall,
+            [Values(100, 300)] int lead)
+        {
+            var run = RunAForm(3, link, "reconnect", stall, farLead: lead, farAtTheEvent: true);
+            AssertG1RanAgain(run);
+            Assert.IsTrue(run.FarHeldAtTheServe, $"precondition: the host held g2's far command as it served g1 {run}");
+            AssertOneWriterPerTick(run);
+        }
+
+        // g1 sends a far command 3 frames before a late joiner connects, so the host holds it as it registers the catch-up
+        // and the catch-up reaches it: the host stands in for the late joiner only until its own command reaches it.
+        [Test]
+        public void ALateJoinPastAFarCommandTheHostHolds_RollsNoPeerBackToAVerifiedTick([Values(100, 300)] int lead)
+        {
+            var run = RunALateJoinPastAFarCommand(9, lead, farFramesBefore: 3);
+            Assert.GreaterOrEqual(run.CatchupEndTick, 0, $"precondition: the catch-up ended {run}");
+            Assert.IsTrue(run.FarHeldByTheHostAtTheJoin, $"precondition: the host held the far command as it registered the catch-up {run}");
+            AssertNoPeerBackToAVerifiedTick(run);
+        }
+
+        // A guest whose loop stops once its own command has reached the host past its catch-up end marker.
+        sealed class HeldAfterTheMarkerRun
+        {
+            public string Form;
+            public int FarTick = int.MinValue, FirstOwnTick = int.MinValue, JoinTick = int.MinValue, CatchupEndTick = int.MinValue;
+            public bool HeardAtTheHold, OpenAtTheHold;
+            public int MostHostLagInTheHold, ActivationsInTheHold, EndTicksDiffering;
+
+            public override string ToString()
+                => $"[{Form}] far tick {FarTick} first own tick {FirstOwnTick} join tick {JoinTick} catch-up end {CatchupEndTick} " +
+                   $"own command heard at the hold {HeardAtTheHold} catch-up open at the hold {OpenAtTheHold} " +
+                   $"most host lag in the hold {MostHostLagInTheHold} watchdog activations in the hold {ActivationsInTheHold} " +
+                   $"end ticks differing {EndTicksDiffering}";
+        }
+
+        static LateJoinCatchupInfo CatchupOf(TestPeer host, int playerId)
+        {
+            foreach (var entry in ((Dictionary<int, LateJoinCatchupInfo>)LateJoinCatchupsField.GetValue(host.NetworkService)).Values)
+                if (entry.PlayerId == playerId)
+                    return entry;
+            return null;
+        }
+
+        int ActivationsFor(int playerId)
+            => _log.Messages.Count(m => m.Contains("[PresumedDrop] Activated") && ParseInt(m, "playerId=") == playerId);
+
+        // Host and two guests; the host and g1 send inputs, g2 none. At frame 120 g1 drops and comes back within the session
+        // ("reconnect", on a link of `link` frames, every peer at the extra delay of its round trip), or does so and asks for
+        // a resync 5 frames after its marker reached the host ("reconnect and resync"); or g1 drops at frame 110 and comes
+        // back at frame 120 as a restarted app on a link of `link` frames ("cold reconnect"). g2 sends an empty command `lead`
+        // ticks ahead at frame 120 (117 for a cold reconnect), which the host holds as it serves g1. `wait` frames after g1's
+        // marker — the resync's, after a resync — reached the host, g1's loop stops for 150 frames; 300 frames follow.
+        HeldAfterTheMarkerRun RunAGuestHeldAfterItsMarker(string form, int link, int lead, int wait)
+        {
+            bool cold = form == "cold reconnect", resync = form == "reconnect and resync";
+            Start(3);
+            var run = new HeldAfterTheMarkerRun { Form = $"{form} link {link} far {lead} wait {wait}" };
+            SendInputs(Host);
+            SendInputs(G1);
+            foreach (var peer in _h.AllPeers)
+            {
+                var p = peer;
+                p.Engine.OnMatchReset += r => p.Simulation.AlignTick(p.Engine.CurrentTick);
+                p.Engine.OnResyncCompleted += t => p.Simulation.AlignTick(p.Engine.CurrentTick);
+            }
+            int g1Player = G1.LocalPlayerId;
+            if (!cold)
+            {
+                G1.Transport.LinkLatencyFrames = link;
+                int extraDelay = RoundTripExtraDelay(link);
+                foreach (var peer in _h.AllPeers)
+                    peer.Engine.ApplyExtraDelay(extraDelay, ExtraDelaySource.DynamicPush);
+                // The harness's reconnect accept measures no round trip; a real one gives back the same value.
+                G1.NetworkService.OnReconnected += () => G1.Engine.ApplyExtraDelay(extraDelay, ExtraDelaySource.DynamicPush);
+            }
+
+            var old = G1;
+            TestPeer target = cold ? null : G1;
+            LateJoinCatchupInfo firstEntry = null;
+            int markerFrame = -1, resyncFrame = -1, holdStart = int.MaxValue, activationsAtTheHold = 0;
+            int frames = EventFrame + FramesAfter + HeldAfterTheMarkerFrames + FramesAfterTheHold;
+            for (int frame = 1; frame <= frames; frame++)
+            {
+                if (cold)
+                {
+                    if (frame == EventFrame - 10)
+                        old.Transport.Disconnect();
+                    if (frame == EventFrame - 3)
+                        run.FarTick = SendAFarCommand(G2, lead, empty: true);
+                    if (frame == EventFrame)
+                    {
+                        target = _h.ColdReconnectGuest(old, new TestTransport(), insideConnectionCallback: false, deterministicHash: true);
+                        target.Transport.LinkLatencyFrames = link;
+                        var t = target;
+                        t.Engine.OnMatchReset += r => t.Simulation.AlignTick(t.Engine.CurrentTick);
+                        t.Engine.OnResyncCompleted += tick => t.Simulation.AlignTick(t.Engine.CurrentTick);
+                        SendInputs(target);
+                    }
+                }
+                else if (frame == EventFrame)
+                {
+                    run.FarTick = SendAFarCommand(G2, lead, empty: true);
+                    G1.Transport.Disconnect();
+                    LastTransportReconnectField.SetValue(G1.NetworkService, long.MaxValue / 4);
+                }
+                if (!cold && frame == EventFrame + 2)
+                    LastTransportReconnectField.SetValue(G1.NetworkService, 0L);
+                if (frame == resyncFrame)
+                {
+                    var responses = (Dictionary<int, long>)LastResyncResponseTimeField.GetValue(Host.NetworkService);
+                    foreach (var peerId in responses.Keys.ToList())
+                        responses[peerId] = 0;
+                    RequestResyncMethod.Invoke(G1.Engine, null);
+                }
+                bool holding = frame >= holdStart && frame < holdStart + HeldAfterTheMarkerFrames;
+                if (frame == holdStart)
+                {
+                    var entry = CatchupOf(Host, g1Player);
+                    run.OpenAtTheHold = entry != null;
+                    run.HeardAtTheHold = entry != null && entry.OwnCommandHeard;
+                    activationsAtTheHold = ActivationsFor(g1Player);
+                }
+                if (holding)
+                    _h.TickExcept(target);
+                else
+                    _h.Tick();
+                if (!cold)
+                    RunWhileDisconnected(G1);
+                AgeTheHostsWallClockCooldowns();
+                if (holding)
+                    run.MostHostLagInTheHold = Math.Max(run.MostHostLagInTheHold, Host.Engine.CurrentTick - Host.Engine.LastVerifiedTick);
+                if (frame == holdStart + HeldAfterTheMarkerFrames - 1)
+                    run.ActivationsInTheHold = ActivationsFor(g1Player) - activationsAtTheHold;
+                if (target == null || frame < EventFrame || markerFrame >= 0)
+                    continue;
+                var current = CatchupOf(Host, g1Player);
+                if (current == null)
+                    continue;
+                if (firstEntry == null)
+                    firstEntry = current;
+                if (resync && resyncFrame < 0 && current == firstEntry && current.CompletionReceived)
+                    resyncFrame = frame + 5;
+                bool wanted = !resync || (current != firstEntry && current.IsInSessionResync);
+                if (wanted && current.CompletionReceived)
+                {
+                    markerFrame = frame;
+                    holdStart = frame + wait;
+                    run.FirstOwnTick = current.FirstOwnTick;
+                    run.JoinTick = current.JoinTick;
+                    run.CatchupEndTick = current.CatchupEndTick;
+                }
+            }
+            run.EndTicksDiffering = EndTicksDiffering(_h.AllPeers.ToList(), EndTicksCompared);
+            return run;
+        }
+
+        static IEnumerable<TestCaseData> GuestsHeldAfterTheirMarker()
+        {
+            foreach (int link in new[] { 4, 8 })
+                foreach (int lead in new[] { 100, 300 })
+                    yield return new TestCaseData("reconnect", link, lead, 3);
+            yield return new TestCaseData("cold reconnect", 4, 100, 3);
+            yield return new TestCaseData("reconnect and resync", 4, 100, 1);
+        }
+
+        // g1's catch-up runs on to g2's far command, its marker naming a tick at or below the catch-up's join tick, and g1's
+        // loop stops once its own command has reached the host: the quorum-miss watchdog takes g1, and the host keeps
+        // verifying, with the same state on every peer at the end.
+        [TestCaseSource(nameof(GuestsHeldAfterTheirMarker))]
+        public void AGuestHeldUpAfterItsOwnCommandReachedTheHost_LeavesTheHostVerifying(string form, int link, int lead, int wait)
+        {
+            var run = RunAGuestHeldAfterItsMarker(form, link, lead, wait);
+            Assert.IsTrue(run.HeardAtTheHold, $"precondition: g1's own command reached the host before its loop stopped {run}");
+            Assert.LessOrEqual(run.FirstOwnTick, run.JoinTick, $"precondition: g1's marker named a tick at or below the catch-up's join tick {run}");
+            Assert.IsTrue(run.OpenAtTheHold, $"precondition: g1's catch-up ran on as its loop stopped {run}");
+            Assert.LessOrEqual(run.MostHostLagInTheHold, MostHostLagWhileHeld, $"the host's verified tick behind its current tick while g1's loop stopped {run}");
+            Assert.Greater(run.ActivationsInTheHold, 0, $"the quorum-miss watchdog took g1 while its loop stopped {run}");
+            Assert.AreEqual(0, run.EndTicksDiffering, $"ticks the peers hold different states for at the end {run}");
         }
 
         // The newest tick in [peer's current tick, bound] at which `peer` holds another player's command, + margin; by the

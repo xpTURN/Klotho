@@ -4,8 +4,8 @@ namespace xpTURN.Klotho.Network
 {
     /// <summary>
     /// Client→server/host report of the client's effective extra InputDelay (baseline + reactive, clamped).
-    /// Sent only when the client's RecommendedExtraDelay changes and
-    /// MIN_REPORT_INTERVAL_MS has elapsed — reactive escalate/decay is rare, so this is a low-frequency
+    /// Sent only when the client's RecommendedExtraDelay changes —
+    /// the same value is not sent again; reactive escalate/decay is rare, so this is a low-frequency
     /// message. The server/host folds the reported value into its authoritative baseline
     /// (baseline = max(rttBased, reportedEffective)) so a client's locally-observed reactive correction
     /// (PastTick / rollback-burst) migrates to server authority. Delivered ReliableOrdered.

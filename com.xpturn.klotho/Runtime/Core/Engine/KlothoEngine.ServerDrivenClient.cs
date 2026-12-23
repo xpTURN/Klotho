@@ -571,12 +571,18 @@ namespace xpTURN.Klotho.Core
                 _rejectedVerifiedCmdsCache.Clear();
                 for (int i = 0; i < entry.Commands.Count; i++)
                 {
+                    var displaced = _inputBuffer.GetCommand(entry.Commands[i].Tick, entry.Commands[i].PlayerId);
                     var storeResult = _inputBuffer.AddCommandChecked(entry.Commands[i], overwriteExisting: true);
                     // Buffer-rejected instances stay queue-owned — collect for a deferred
                     // CommandPool.Return at the entry consumption point (after RecordTick,
                     // the last entry.Commands use). AlreadyStored/Replaced are buffer-owned.
                     if (storeResult == CommandStoreResult.DroppedDuplicate || storeResult == CommandStoreResult.DroppedSealed)
                         _rejectedVerifiedCmdsCache.Add(entry.Commands[i]);
+                    // The displaced command is this client's own input for the tick — the command
+                    // InputCommand took, or the empty filled in for it: nothing else holds it, so it
+                    // goes back to the pool.
+                    else if (storeResult == CommandStoreResult.Replaced && displaced != null)
+                        CommandPool.Return(displaced);
                 }
 
                 // Verified resimulation

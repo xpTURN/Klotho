@@ -288,9 +288,10 @@ namespace xpTURN.Klotho.Core
 
         /// <summary>
         /// Adds a local command to the input buffer and sends it over the network.
-        /// extraDelay shifts cmd.Tick further into the future on top of InputDelayTicks.
+        /// extraDelay shifts cmd.Tick further into the future on top of InputDelayTicks, in ServerDriven only.
         /// Used by recovery paths (e.g. LateJoin spawn cmd PastTick reject loop) to add lead margin
-        /// for specific commands without changing the global InputDelayTicks.
+        /// for specific commands without changing the global InputDelayTicks. A peer-to-peer engine ignores it:
+        /// no peer would fill the ticks the lead skips, so the session's verified tick would stop at the first of them.
         /// </summary>
         void InputCommand(ICommand command, int extraDelay = 0);
 

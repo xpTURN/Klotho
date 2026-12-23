@@ -35,6 +35,8 @@ namespace xpTURN.Klotho.Network.Tests
         static readonly FieldInfo ReconnectStateField = typeof(KlothoNetworkService).GetField("_reconnectState", Priv);
         static readonly FieldInfo DisconnectedPoolField = typeof(KlothoNetworkService).GetField("_disconnectedPlayerInfoPool", Priv);
         static readonly MethodInfo RequestResyncMethod = typeof(KlothoEngine).GetMethod("RequestFullStateResync", Priv);
+        static readonly FieldInfo LastPingTimeField = typeof(KlothoNetworkService).GetField("_lastPingTime", Priv);
+        static readonly FieldInfo LastBroadcastTimeField = typeof(KlothoNetworkService).GetField("_lastBroadcastTimeMs", Priv);
 
         LogCapture _log;
         KlothoTestHarness _h;
@@ -42,6 +44,7 @@ namespace xpTURN.Klotho.Network.Tests
         TestPeer Host => _h.Host;
         TestPeer G1 => _h.Guests[0];
         TestPeer G2 => _h.Guests[1];
+        bool _ageThePingAndPushClocks;
 
         static int[] Roster(TestPeer peer) => ((List<int>)ActiveIdsField.GetValue(peer.Engine)).ToArray();
         static int[] Players(TestPeer peer) => peer.NetworkService.Players.Select(p => p.PlayerId).ToArray();
@@ -94,6 +97,7 @@ namespace xpTURN.Klotho.Network.Tests
         [TearDown]
         public void TearDown()
         {
+            _ageThePingAndPushClocks = false;
             _h?.Reset();
             TestTransport.Reset();
         }
@@ -110,7 +114,24 @@ namespace xpTURN.Klotho.Network.Tests
         void Run(int frames)
         {
             for (int i = 0; i < frames; i++)
+            {
+                if (_ageThePingAndPushClocks)
+                    AgeThePingAndPushClocks();
                 _h.Tick();
+            }
+        }
+
+        void AgeThePingAndPushClocks()
+        {
+            foreach (var p in _h.AllPeers)
+            {
+                long ping = (long)LastPingTimeField.GetValue(p.NetworkService);
+                if (ping > 0)
+                    LastPingTimeField.SetValue(p.NetworkService, ping - 25);
+            }
+            long push = (long)LastBroadcastTimeField.GetValue(Host.NetworkService);
+            if (push > 0)
+                LastBroadcastTimeField.SetValue(Host.NetworkService, push - 25);
         }
 
         void RunUntilEveryPeerReaches(int tick)
@@ -557,6 +578,7 @@ namespace xpTURN.Klotho.Network.Tests
         public void ALagSpikeAroundALeave_RollsBackPastIt_AndTheHostAndTheGuestFollow(
             [Values(0, 2, 4, 6)] int spikeFramesBeforeTheLeave, [Values(8, 12)] int spikeLatencyFrames)
         {
+            _ageThePingAndPushClocks = true;
             Start(hashCommands: true, trackParticipants: false);
             foreach (var peer in _h.AllPeers)
                 SendInputsThatDiffer(peer);

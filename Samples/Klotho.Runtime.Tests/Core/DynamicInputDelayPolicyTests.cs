@@ -64,7 +64,7 @@ namespace xpTURN.Klotho.Core.Tests
             public int RandomSeed { get; set; }
             public bool IsReplayMode => false;
             public bool IsServer => false;
-            public bool IsHost => false;
+            public bool IsHost { get; set; }
             public bool IsMatchEnded => false;
             public SimulationStage Stage => SimulationStage.Forward;
             public int LocalPlayerId { get; set; }
@@ -298,6 +298,38 @@ namespace xpTURN.Klotho.Core.Tests
             FireRejects(_config.ReactiveEscalateThreshold, atTick: 115); // 115 - 110 = 5 < grace 100
             Assert.AreEqual(2, _engine.EscalateCount,
                 "a server push opens grace → reactive escalate blocked within the window");
+        }
+
+        // A peer-to-peer host's engine attaches the policy before CreateRoom makes it the host. Once it is the host,
+        // neither trigger escalates.
+        [Test]
+        public void AnEngineThatBecomesTheHostAfterAttach_DoesNotEscalate([Values("rollback", "pastTick")] string trigger)
+        {
+            _engine.IsHost = true;
+            if (trigger == "rollback")
+            {
+                _engine.CurrentTick = 100;
+                for (int i = 0; i < _config.RollbackBurstCount; i++)
+                    _engine.FireRollback(100, 95);
+            }
+            else
+                FireRejects(_config.ReactiveEscalateThreshold, atTick: 100);
+
+            Assert.AreEqual(0, _engine.EscalateCount, "escalations of a host");
+        }
+
+        // Detach unsubscribes the policy, whether or not the engine is the host by then.
+        [Test]
+        public void DetachAfterBecomingTheHost_Unsubscribes()
+        {
+            _engine.IsHost = true;
+            _policy.Detach();
+            _engine.IsHost = false;
+            _engine.CurrentTick = 100;
+            for (int i = 0; i < _config.RollbackBurstCount; i++)
+                _engine.FireRollback(100, 95);
+
+            Assert.AreEqual(0, _engine.EscalateCount, "escalations after Detach");
         }
 
         [Test]

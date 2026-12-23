@@ -20,7 +20,9 @@ namespace xpTURN.Klotho.Input
         /// <summary>Accepted into an empty slot — the buffer takes ownership.</summary>
         Stored,
         /// <summary>Accepted, replacing a different stored instance (overwrite path). The buffer
-        /// owns the new instance; the displaced one is left to GC (ownership unprovable).</summary>
+        /// owns the new instance and never returns the displaced one: a server-driven client's
+        /// verified batch returns its own displaced input to the pool, and so does a peer-to-peer
+        /// real command that replaces an unsealed empty one; other callers leave it to GC.</summary>
         Replaced,
         /// <summary>The arriving instance IS the stored instance (ReferenceEquals — e.g. a
         /// double-dispatched arrival re-entering AddCommand). Buffer property: never Return.</summary>
@@ -188,8 +190,8 @@ namespace xpTURN.Klotho.Input
 
                 if (overwriteExisting)
                 {
-                    // Verified overwrite: the displaced instance is left to GC (see
-                    // AddCommandOverwrite — ownership unprovable).
+                    // Verified overwrite: the buffer does not return the displaced instance (see
+                    // CommandStoreResult.Replaced).
                     tickCommands[playerId] = command;
                     UpdateBounds(tick);
                     return CommandStoreResult.Replaced;

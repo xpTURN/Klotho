@@ -40,6 +40,8 @@ namespace xpTURN.Klotho.Core
             _desyncCountByPeer.Remove(playerId);
             _lastCountedDesyncTickByPeer.Remove(playerId);
             _lastMismatchedTickByPeer.Remove(playerId);
+            if (playerId >= 0 && playerId < _newestMatchedTickByPlayer.Length)
+                _newestMatchedTickByPlayer[playerId] = int.MinValue;
             // The requester-side probe de-dup guard is keyed by peerId, and peerIds are recycled. Prune the
             // departed peer so a recycled id does not inherit a stale entry (mirrors the service-side
             // _probeServeState disconnect cleanup). Best-effort: an unresolvable peer leaves its harmless
@@ -53,6 +55,7 @@ namespace xpTURN.Klotho.Core
         {
             _resyncState = ResyncState.Requested;
             _resyncRetryCount = 0;
+            _resyncAnswersAwaited = 0;
             _resyncElapsedMs = 0f;
             CloseFollowWindow();
         }

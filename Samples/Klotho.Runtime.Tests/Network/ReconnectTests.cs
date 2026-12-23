@@ -367,6 +367,56 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(token, store.Load().ReconnectToken, "the saved credentials still carry the guest's token");
         }
 
+        // T44 — an in-session reconnect whose first request is lost: while the guest waits to send it again it sends the
+        // host nothing else, its ping due or not, so the host neither takes another message as the new connection's first
+        // nor drops it; the request sent again is taken.
+        [Test]
+        public void Reconnect_ALostRequest_TheGuestSendsNothingElse_AndTheRequestSentAgainIsTaken()
+        {
+            StartPlaying();
+            _clientTransport.Disconnect();
+            _hostService.Update();
+            Assert.AreEqual(1, GetDisconnectedPlayerCount(), "precondition: the host reserves the guest's slot");
+
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var lastPingTime = typeof(KlothoNetworkService).GetField("_lastPingTime", flags);
+            var requestSentTime = typeof(KlothoNetworkService).GetField("_reconnectRequestSentTime", flags);
+            Assert.IsNotNull(lastPingTime, "_lastPingTime is missing");
+            Assert.IsNotNull(requestSentTime, "_reconnectRequestSentTime is missing");
+            var probe = new MessageSerializer();
+            bool dropped = false;
+            _hostTransport.DropIncoming = (peerId, data) =>
+            {
+                if (dropped || !(probe.Deserialize(data, data.Length) is ReconnectRequestMessage))
+                    return false;
+                dropped = true;
+                return true;
+            };
+            var hostReceived = new List<INetworkMessage>();
+            Action<int, byte[], int> capture = (peerId, data, len) =>
+            {
+                var m = probe.Deserialize(data, len);
+                if (m != null) hostReceived.Add(m);
+            };
+            _hostTransport.OnDataReceived += capture;
+            int disconnects = _hostTransport.DisconnectPeerCallCount;
+
+            lastPingTime.SetValue(_clientService, 0L);
+            PumpMessages(4);
+            Assert.IsTrue(dropped, "precondition: the guest's first reconnect request was lost");
+            Assert.AreEqual("SendingRequest", GetClientReconnectStateName(), "the guest waits to send its request again");
+            Assert.IsEmpty(hostReceived, "messages the host received from the reconnecting guest");
+            Assert.AreEqual(disconnects, _hostTransport.DisconnectPeerCallCount, "connections the host dropped");
+
+            requestSentTime.SetValue(_clientService, 0L);
+            PumpMessages();
+            _hostTransport.OnDataReceived -= capture;
+            Assert.IsNotEmpty(hostReceived, "the guest sent its request again");
+            Assert.IsInstanceOf<ReconnectRequestMessage>(hostReceived[0], "the first message the host received from the guest");
+            Assert.AreEqual(0, GetDisconnectedPlayerCount(), "the host takes the request sent again");
+            Assert.AreEqual(disconnects, _hostTransport.DisconnectPeerCallCount, "connections the host dropped");
+        }
+
         /// <summary>
         /// Arm-hook unit guard: the fault-injection arm must (1) only be needed because
         /// a LocalDisconnect does not auto-arm, and (2) seed the timer fields so UpdateReconnect does

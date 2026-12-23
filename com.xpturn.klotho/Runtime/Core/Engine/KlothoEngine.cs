@@ -1580,6 +1580,19 @@ namespace xpTURN.Klotho.Core
                 _accumulator += _simConfig.TickIntervalMs;
             }
 
+            // A rollback deferred to the end of the frame reaches its target only if the target is still inside the
+            // rollback window then; past it, the rollback stops at the window's edge. When this frame's ticks would
+            // carry the target past the window, the rollback runs here, before them, so a command the host took inside
+            // its window is run by the host as by every peer it was relayed to. The view's correction is captured
+            // around it as around the rollback at the end of the frame.
+            if (_hasPendingRollback
+                && _pendingRollbackTick < CurrentTick + (int)(_accumulator / _simConfig.TickIntervalMs) - _simConfig.MaxRollbackTicks)
+            {
+                CapturePreRollbackTransforms(rollbackImminent: true);
+                FlushPendingRollback();
+                ComputeErrorDeltas();
+            }
+
             while (_accumulator >= _simConfig.TickIntervalMs)
             {
                 _accumulator -= _simConfig.TickIntervalMs;
@@ -1772,6 +1785,18 @@ namespace xpTURN.Klotho.Core
         internal bool HoldsUnsealedEmpty(int tick, int playerId)
             => _inputBuffer.GetCommand(tick, playerId) is EmptyCommand && !_inputBuffer.IsSealed(tick, playerId);
 
+        // A command at the arrival's (tick, playerId) that this buffer keeps over the arrival (keep-first — anything but
+        // a real command over an unsealed empty one) and that differs from it in content.
+        internal bool HoldsOtherCommandThan(ICommand arrival)
+        {
+            var held = _inputBuffer.GetCommand(arrival.Tick, arrival.PlayerId);
+            if (held == null)
+                return false;
+            if (!(arrival is EmptyCommand) && HoldsUnsealedEmpty(arrival.Tick, arrival.PlayerId))
+                return false;
+            return !CommandDataEquals(held, arrival);
+        }
+
         private int SentReliableAt(int tick) => _sentReliablePerTick.TryGetValue(tick, out int n) ? n : 0;
 
         public void EscalateExtraDelay(int step, int max)
@@ -1853,13 +1878,17 @@ namespace xpTURN.Klotho.Core
         /// the engine may store it in InputBuffer (SD), serialize it through the transport (P2P), and
         /// eventually return it to CommandPool via cleanup. Violating this contract risks pool poisoning.</para>
         /// </summary>
-        /// <param name="extraDelay">Extra ticks of lead for this command. A ServerDriven server and a peer-to-peer
-        /// host drop an input further ahead than an honest client can be plus their <c>FutureInputSlackTicks</c>
-        /// (<c>ServerNetworkService</c> or <c>KlothoNetworkService</c>, 256 by default), so keep this below that
-        /// slack or raise it on the server or host.</param>
+        /// <param name="extraDelay">Extra ticks of lead for this command, in ServerDriven only. A peer-to-peer engine
+        /// ignores it and places the command at its normal target tick: no peer would fill the ticks the lead skips,
+        /// so the session's verified tick would stop at the first of them. A ServerDriven server drops an input
+        /// further ahead than an honest client can be plus its <c>ServerNetworkService.FutureInputSlackTicks</c>
+        /// (256 by default), so keep this below that slack or raise it on the server.</param>
         public void InputCommand(ICommand command, int extraDelay = 0)
         {
-            // Target tick reflecting input delay. extraDelay adds per-command lead margin
+            if (_simConfig.Mode != NetworkMode.ServerDriven)
+                extraDelay = 0;
+
+            // Target tick reflecting input delay. In ServerDriven, extraDelay adds per-command lead margin
             // (used by recovery paths — e.g. spawn cmd PastTick reject escalation).
             // RecommendedExtraDelay compensates LateJoin/Reconnect catchup gap and mid-match RTT shifts.
             int targetTick = CurrentTick + _simConfig.InputDelayTicks + extraDelay + RecommendedExtraDelay;
@@ -1944,8 +1973,8 @@ namespace xpTURN.Klotho.Core
                 // Forward gap fill — when RecommendedExtraDelay increases mid-match, cmd.Tick jumps
                 // forward leaving the in-between ticks with no local cmd. Subsequent frames target
                 // later ticks and never revisit the gap, so the chain stalls at the first missing
-                // tick. Emit empty cmds across the gap to keep the chain unbroken. The per-call
-                // extraDelay margin is preserved (e.g., spawn cmd recovery lead).
+                // tick. Emit empty cmds across the gap to keep the chain unbroken. Outside ServerDriven
+                // extraDelay is 0, so the fill reaches the tick before the slot.
                 if (_simConfig.Mode != NetworkMode.ServerDriven && sentTick >= 0)
                 {
                     int fillEnd = slotTick - extraDelay - 1;
@@ -2019,6 +2048,19 @@ namespace xpTURN.Klotho.Core
             if (_networkService.IsHost && command is IReliableCommand hostReliable
                 && _inputBuffer.IsReliableDuplicate(LocalPlayerId, hostReliable.SequenceNumber))
             {
+                CommandPool.Return(command);
+                return;
+            }
+            // A command for a tick whose slot this peer already holds — piled there by the clamp, the late-join floor or
+            // a second call for the same tick — is dropped by every buffer that holds the slot (keep-first), but a peer
+            // that missed the held one, away while it went out, would take this one and run another command than this
+            // peer. The held command goes out in its place: every peer gets what this peer runs, and the host still
+            // hears from it. A real command over an unsealed empty one replaces it and goes out as it is.
+            if (!(command is ISystemCommand) && _networkService is KlothoNetworkService heldSlotService
+                && _inputBuffer.HasCommandForTick(command.Tick, LocalPlayerId)
+                && (command is EmptyCommand || !HoldsUnsealedEmpty(command.Tick, LocalPlayerId)))
+            {
+                heldSlotService.SendHeldCommand(_inputBuffer.GetCommand(command.Tick, LocalPlayerId));
                 CommandPool.Return(command);
                 return;
             }
@@ -2193,6 +2235,9 @@ namespace xpTURN.Klotho.Core
             _resyncState = ResyncState.None;
             _resyncElapsedMs = 0f;
             _resyncRetryCount = 0;
+            _resyncAnswersAwaited = 0;
+            _lastResyncAppliedTick = int.MinValue;
+            Array.Fill(_newestMatchedTickByPlayer, int.MinValue);
             _expectingFullState = false;
             _lastFullStateApplied = false;
             _lateSystemCommandFloorTick = int.MinValue;
@@ -2482,6 +2527,9 @@ namespace xpTURN.Klotho.Core
 
             // During prediction, dispatch only Regular events; Synced events are buffered.
             DispatchTickEvents(executedTick, FrameState.Predicted);
+
+            // A peer whose ticks all run on predictions drops old data here too.
+            CleanupOldData();
         }
 
         // Prediction for a missing player's input. A confirmed-disconnected peer
@@ -2598,9 +2646,12 @@ namespace xpTURN.Klotho.Core
             if (storeResult == CommandStoreResult.DroppedDuplicate
                 && !(command is EmptyCommand)
                 && !_inputBuffer.IsSealed(command.Tick, command.PlayerId)
-                && _inputBuffer.GetCommand(command.Tick, command.PlayerId) is EmptyCommand)
+                && _inputBuffer.GetCommand(command.Tick, command.PlayerId) is EmptyCommand displacedEmpty)
             {
                 storeResult = _inputBuffer.AddCommandChecked(command, overwriteExisting: true);
+                // The slot was the empty's last holder (the tick's command list is refilled before it is read again).
+                if (storeResult == CommandStoreResult.Replaced)
+                    CommandPool.Return(displacedEmpty);
                 RequestRollbackOrResync(command.Tick, resyncOnDeepRollback);
             }
 
@@ -2664,8 +2715,8 @@ namespace xpTURN.Klotho.Core
         /// 50 mismatch lines read "predicted=113, actual=113". The message drifted when the accuracy
         /// judgment moved from type-only to byte equality; the log stayed on the old field.
         ///
-        /// Re-serialises instead of sharing <see cref="CommandDataEquals"/>'s buffers, which are
-        /// stackalloc'd inside it. This runs only on a mismatch, which is already paying for a rollback.
+        /// Re-serialises instead of sharing <see cref="CommandDataEquals"/>'s buffers, which live only
+        /// inside it. This runs only on a mismatch, which is already paying for a rollback.
         /// </summary>
         private void LogPredictionMismatch(ICommand predicted, ICommand actual)
         {
@@ -2687,29 +2738,46 @@ namespace xpTURN.Klotho.Core
                 return;
             }
 
-            Span<byte> bufP = stackalloc byte[sizeP];
-            Span<byte> bufA = stackalloc byte[sizeA];
-            var writerP = new SpanWriter(bufP);
-            var writerA = new SpanWriter(bufA);
-            predicted.Serialize(ref writerP);
-            actual.Serialize(ref writerA);
-
-            int len = writerP.Position < writerA.Position ? writerP.Position : writerA.Position;
-            int firstDiff = -1;
-            for (int i = 0; i < len; i++)
+            byte[] rentP = null, rentA = null;
+            try
             {
-                if (bufP[i] != bufA[i]) { firstDiff = i; break; }
-            }
+                Span<byte> bufP = sizeP <= CommandCompareStackAllocThreshold ? stackalloc byte[sizeP] : (rentP = StreamPool.GetBuffer(sizeP)).AsSpan(0, sizeP);
+                Span<byte> bufA = sizeA <= CommandCompareStackAllocThreshold ? stackalloc byte[sizeA] : (rentA = StreamPool.GetBuffer(sizeA)).AsSpan(0, sizeA);
+                var writerP = new SpanWriter(bufP);
+                var writerA = new SpanWriter(bufA);
+                predicted.Serialize(ref writerP);
+                actual.Serialize(ref writerA);
 
-            if (firstDiff < 0)
+                int len = writerP.Position < writerA.Position ? writerP.Position : writerA.Position;
+                int firstDiff = -1;
+                for (int i = 0; i < len; i++)
+                {
+                    if (bufP[i] != bufA[i]) { firstDiff = i; break; }
+                }
+
+                if (firstDiff < 0)
+                {
+                    // Same prefix, different written length — the sizes agreed but the writers did not.
+                    _logger?.KWarning($"[KlothoEngine] PredictionMismatch: tick={actual.Tick}, player={actual.PlayerId}, reason=written, type={actual.CommandTypeId}, written={writerP.Position} vs {writerA.Position}");
+                    return;
+                }
+
+                _logger?.KWarning($"[KlothoEngine] PredictionMismatch: tick={actual.Tick}, player={actual.PlayerId}, reason=payload, type={actual.CommandTypeId}, bytes={sizeP}, firstDiff@{firstDiff}: predicted=0x{bufP[firstDiff]:X2} actual=0x{bufA[firstDiff]:X2}");
+            }
+            finally
             {
-                // Same prefix, different written length — the sizes agreed but the writers did not.
-                _logger?.KWarning($"[KlothoEngine] PredictionMismatch: tick={actual.Tick}, player={actual.PlayerId}, reason=written, type={actual.CommandTypeId}, written={writerP.Position} vs {writerA.Position}");
-                return;
+                if (rentP != null) StreamPool.ReturnBuffer(rentP);
+                if (rentA != null) StreamPool.ReturnBuffer(rentA);
             }
-
-            _logger?.KWarning($"[KlothoEngine] PredictionMismatch: tick={actual.Tick}, player={actual.PlayerId}, reason=payload, type={actual.CommandTypeId}, bytes={sizeP}, firstDiff@{firstDiff}: predicted=0x{bufP[firstDiff]:X2} actual=0x{bufA[firstDiff]:X2}");
         }
+
+        /// <summary>
+        /// The serialized size up to which a command compare, and the prediction-mismatch line, serialize on
+        /// the stack. A larger command is serialized into <see cref="StreamPool"/> buffers: its size is the
+        /// sender's choice, and a stack buffer of that size overflows the stack. Up to this size the stack is
+        /// not slower than the pool; above it the pool is faster, as a stack buffer is zero-filled.
+        /// </summary>
+        private const int CommandCompareStackAllocThreshold = 1024;
 
         private bool CommandDataEquals(ICommand a, ICommand b)
         {
@@ -2718,13 +2786,22 @@ namespace xpTURN.Klotho.Core
             int sizeB = b.GetSerializedSize();
             if (sizeA != sizeB) return false;
 
-            Span<byte> bufA = stackalloc byte[sizeA];
-            Span<byte> bufB = stackalloc byte[sizeB];
-            var writerA = new SpanWriter(bufA);
-            var writerB = new SpanWriter(bufB);
-            a.Serialize(ref writerA);
-            b.Serialize(ref writerB);
-            return bufA.Slice(0, writerA.Position).SequenceEqual(bufB.Slice(0, writerB.Position));
+            byte[] rentA = null, rentB = null;
+            try
+            {
+                Span<byte> bufA = sizeA <= CommandCompareStackAllocThreshold ? stackalloc byte[sizeA] : (rentA = StreamPool.GetBuffer(sizeA)).AsSpan(0, sizeA);
+                Span<byte> bufB = sizeB <= CommandCompareStackAllocThreshold ? stackalloc byte[sizeB] : (rentB = StreamPool.GetBuffer(sizeB)).AsSpan(0, sizeB);
+                var writerA = new SpanWriter(bufA);
+                var writerB = new SpanWriter(bufB);
+                a.Serialize(ref writerA);
+                b.Serialize(ref writerB);
+                return bufA.Slice(0, writerA.Position).SequenceEqual(bufB.Slice(0, writerB.Position));
+            }
+            finally
+            {
+                if (rentA != null) StreamPool.ReturnBuffer(rentA);
+                if (rentB != null) StreamPool.ReturnBuffer(rentB);
+            }
         }
 
         /// <summary>

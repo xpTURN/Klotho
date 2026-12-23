@@ -445,6 +445,17 @@ namespace xpTURN.Klotho.Network.Tests
             SendInputs(_late, inputs);
             _late.Transport.LinkLatencyFrames = latency;
             G2.Transport.LinkLatencyFrames = g2Latency;
+            if (divergedState)
+            {
+                // The host hears no other guest's sync hash from the late joiner's full state on, so it cannot tell that
+                // the late joiner diverged and not itself, and runs the rung-1 rollback of its desyncs with the late joiner
+                // (a host that heard another guest match at a tick skips it).
+                var serializer = new MessageSerializer();
+                int fullStateTick = join.FullStateTick;
+                Host.Transport.DropIncoming = (from, data) =>
+                    data.Length > 0 && data[0] == (byte)NetworkMessageType.SyncHash
+                    && serializer.Deserialize(data) is SyncHashMessage hash && hash.PlayerId != late && hash.Tick >= fullStateTick;
+            }
             Watch();
             for (_frame = 1; _frame <= frames; _frame++)
             {
