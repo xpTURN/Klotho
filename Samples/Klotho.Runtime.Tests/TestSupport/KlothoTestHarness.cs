@@ -447,6 +447,18 @@ namespace xpTURN.Klotho.Helper.Tests
         // what the joiner starts from.
         public Action<LateJoinPayload, TestSimulation> OnLateJoinBuild;
 
+        /// <summary>
+        /// Runs between the connection's completion and the session's build, when the session is not built inside the
+        /// completion callback; a test runs frames here that poll the new transport.
+        /// </summary>
+        public Action<TestTransport> BeforeBuild { get; set; }
+
+        /// <summary>
+        /// With this set, a session not built inside the completion callback does not get what reached its connection
+        /// after it completed.
+        /// </summary>
+        public bool DropMessagesBeforeBuild { get; set; }
+
         // A late joiner built the way KlothoSession builds one from a KlothoConnection: the connection completes on
         // the host's full state, and the peer then subscribes its transport and seeds its roster, engine and full
         // state in one step. insideConnectionCallback builds it inside the connection's completion callback, while
@@ -502,7 +514,12 @@ namespace xpTURN.Klotho.Helper.Tests
             }
             Assert.IsNull(failure, "the late-join connection failed");
             if (completed != null)
+            {
+                BeforeBuild?.Invoke(transport);
+                if (DropMessagesBeforeBuild)
+                    completed.TakeHeld();
                 Build(completed);
+            }
             Assert.IsNotNull(peer, "the late-join connection did not complete");
 
             _guests.Add(peer);
@@ -573,7 +590,12 @@ namespace xpTURN.Klotho.Helper.Tests
             }
             Assert.IsNull(failure, "the reconnect failed");
             if (completed != null)
+            {
+                BeforeBuild?.Invoke(transport);
+                if (DropMessagesBeforeBuild)
+                    completed.TakeHeld();
                 Build(completed);
+            }
             Assert.IsNotNull(peer, "the reconnect did not complete");
 
             _guests[_guests.IndexOf(disconnected)] = peer;

@@ -261,15 +261,17 @@ namespace xpTURN.Klotho.Network.Tests
         // once (`reconnect`) or never. Records, per peer and tick in the window every peer verified, whether the peer ran a
         // command of the late joiner there, at its first and its last run of the tick.
         LateJoinRun RunALateJoin(bool tracking, int joinDelay, int hold, int lateLatency, int g1Latency, string inputs,
-            int dropFrame = 0, bool reconnect = false, int frames = 400, bool ageCooldowns = false)
+            int dropFrame = 0, bool reconnect = false, int frames = 400, bool ageCooldowns = false, bool losesWhatCameBeforeTheSession = false)
         {
-            string key = FormKey(tracking, joinDelay, hold, lateLatency, g1Latency, inputs, dropFrame, reconnect);
+            string key = FormKey(tracking, joinDelay, hold, lateLatency, g1Latency, inputs, dropFrame, reconnect)
+                + (losesWhatCameBeforeTheSession ? " losing what came before the session" : "");
             if (Runs.TryGetValue(key, out var cached))
                 return cached;
 
             Start(tracking, joinDelay, QuorumMissDropTicks);
             foreach (var peer in _h.AllPeers)
                 SendInputs(peer, inputs);
+            _h.DropMessagesBeforeBuild = losesWhatCameBeforeTheSession;
             var late = _h.ConnectLateJoinGuest(new TestTransport(), insideConnectionCallback: false, deterministicHash: true);
             SendInputs(late, inputs);
             int lateId = late.LocalPlayerId;
@@ -451,13 +453,13 @@ namespace xpTURN.Klotho.Network.Tests
                 foreach (var (lateLatency, g1Latency) in new[] { (0, 3), (3, 0), (3, 3) })
                 {
                     foreach (string inputs in new[] { "none", "alt" })
-                        runs.Add(RunALateJoin(false, joinDelay, 0, lateLatency, g1Latency, inputs));
+                        runs.Add(RunALateJoin(false, joinDelay, 0, lateLatency, g1Latency, inputs, losesWhatCameBeforeTheSession: true));
                 }
             }
             foreach (int g1Latency in new[] { 3, 6 })
             {
                 foreach (string inputs in new[] { "none", "alt" })
-                    runs.Add(RunALateJoin(false, LongJoinDelayTicks, HoldFrames, 0, g1Latency, inputs, dropFrame: 10, reconnect: true, frames: 420, ageCooldowns: true));
+                    runs.Add(RunALateJoin(false, LongJoinDelayTicks, HoldFrames, 0, g1Latency, inputs, dropFrame: 10, reconnect: true, frames: 420, ageCooldowns: true, losesWhatCameBeforeTheSession: true));
             }
 
             Assert.IsTrue(runs.Any(r => !r.JoinHeldAtTheCatchupEnd), "precondition: in some run the late joiner's buffer does not hold the join as its catch-up ends");

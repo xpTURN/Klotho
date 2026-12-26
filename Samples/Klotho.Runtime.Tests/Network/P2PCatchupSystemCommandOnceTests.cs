@@ -467,7 +467,7 @@ namespace xpTURN.Klotho.Network.Tests
         // ── The host's repeats ──
 
         // The host issues one command before the late joiner connects and, once it connected, the same command again and
-        // another in the same frame: all three at one tick, the first of which the late joiner never got by broadcast.
+        // another in the same frame: all three at one tick, the first of which the host sends the late joiner again behind its full state.
         [TestCase(0)]
         [TestCase(4)]
         public void RepeatsOfAHostSystemCommandInOneTick_RunOnEveryPeerAsOftenAsTheHostIssuedThem(int link)
@@ -487,7 +487,7 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(first, second, "precondition: the host's repeat took the first command's tick");
             Assert.AreEqual(first, third, "precondition: the other command took that tick too");
             Assert.GreaterOrEqual(first, fullStateTick, "precondition: the tick is not below the late joiner's full state tick");
-            Assert.AreEqual(1, received.BroadcastsOf(first, Issued), "precondition: the late joiner got only the repeat by broadcast");
+            Assert.AreEqual(2, received.BroadcastsOf(first, Issued), "precondition: the late joiner got the first behind its full state and the repeat by broadcast");
             Assert.AreEqual(1, received.BroadcastsOf(first, IssuedOther), "precondition: the late joiner got the other command by broadcast");
             Assert.AreEqual(2, received.BatchCopiesOf(first, Issued), "precondition: a catch-up batch carried both of the repeated command");
             Assert.AreEqual(1, received.BatchCopiesOf(first, IssuedOther), "precondition: a catch-up batch carried the other command");

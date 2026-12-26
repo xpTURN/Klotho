@@ -15,7 +15,7 @@ namespace xpTURN.Klotho.Core.Tests
     ///   (a) HandleFullStateReceived Resync matched — buffers clear + verified = tick-1
     ///   (b) HandleFullStateReceived Resync mismatched — buffers clear + mid-match desync state preserved
     ///   (c) HandleFullStateReceived unexpected drop — entry guard skips cascade
-    ///   (d) ApplyP2PLateJoinFullState — buffers clear + verified = tick + StartCatchingUp
+    ///   (d) ApplyP2PLateJoinFullState — buffers clear + verified = tick-1 + StartCatchingUp
     /// Sibling: SDFullStateCallerCascadeTests for SD (e)/(f) paths. ApplyFullState internal
     /// cascade is covered separately — this fixture focuses on caller-side cascade only.
     /// </summary>
@@ -320,7 +320,7 @@ namespace xpTURN.Klotho.Core.Tests
                 "Entry guard must emit drop log");
         }
 
-        // ── (d) P2P Late Join — buffers clear + verified = tick + StartCatchingUp ──
+        // ── (d) P2P Late Join — buffers clear + verified = tick-1 + StartCatchingUp ──
 
         [Test]
         public void ApplyP2PLateJoinFullState_ClearsBuffersAndStartsCatchup()
@@ -347,8 +347,8 @@ namespace xpTURN.Klotho.Core.Tests
                 "_inputBuffer.Clear() must execute");
             Assert.AreEqual(0, ReadPendingCommandsCount(guest.Engine),
                 "_pendingCommands.Clear() must execute");
-            Assert.AreEqual(applyTick, guest.Engine.LastVerifiedTick,
-                "P2P LateJoin sets _lastVerifiedTick = tick (not tick - 1, distinct from HandleFullStateReceived)");
+            Assert.AreEqual(applyTick - 1, guest.Engine.LastVerifiedTick,
+                "P2P LateJoin sets _lastVerifiedTick = tick - 1, as HandleFullStateReceived does: the state's tick has not run yet");
             Assert.AreEqual(applyTick, ReadLastMatchedSyncTick(guest.Engine),
                 "LateJoin auto-sets _lastMatchedSyncTick");
             Assert.AreEqual(0, ReadConsecutiveDesyncCount(guest.Engine),

@@ -1,5 +1,200 @@
 # Changelog
 
+## [0.20.0] - 2026-12-26
+
+### Fixed
+
+- **A returning guest's own commands no longer land on ticks the host stood in for.** After a peer-to-peer late join, a
+  reconnect or a resync, the guest guessed how far the host's stand-ins for it ran. Where the extra delay was short of
+  the round trip — before the host's first push, or on a link past the cap — its own commands replaced stand-ins the
+  peers had already verified: they rolled back below their verified tick, and some links desynced. The host now stops
+  standing in for the guest when its `CatchupComplete` arrives and answers with the last tick it filled for it, and
+  the guest sends empty commands until then and its own from the tick after. The Specification says so.
+- **A guest between two answers to its resync no longer runs its own commands where the host filled its ticks.** A
+  guest whose resync request timed out ran on the first answer until the later one came, over ticks the host had
+  already confirmed for it, and desynced. It now sends empty commands until the host has told it the last of them. A
+  guest further behind the host than `MaxRollbackTicks` + 10 ticks can still desync and resync again; one whose loop
+  stopped for about 3 s before it applied its resync resyncs up to twice, as before, while one that stopped for about
+  2 s needs one resync where it needed two or three.
+- **A rise in the extra delay right after a reliable command no longer stops the session.** A peer-to-peer peer took
+  the tick of a reliable command it sent for one whose slot it had filled, though a reliable command fills none. When
+  one went out as a tick ended, as a retry does, and the extra delay rose before the next tick, the peer's next command
+  went past that tick, no peer filled the slot, and every peer's verified tick stopped there. The peer now keeps the
+  last slot it filled apart from the last command it sent, and fills the ticks between with empty commands.
+- **A rise in the extra delay before a peer's first command no longer stops its verified tick.** The first command of a
+  peer-to-peer peer whose extra delay rose between the start of the match and that command — raised by the game, or
+  pushed by the host to a guest whose loop stopped for about 2 s as the match started — left the ticks it skipped with
+  no command, and the verified tick stopped below them for good. The peer now fills them with empty commands.
+- **A reliable command issued around a resync or a reconnect runs once on every peer (peer-to-peer).** The host leaves
+  a guest's command that reaches it after it served the state out of that state, and the guest cleared its own copy as
+  it applied it. A command issued while the guest waited, or just before or after, so ran on some peers only, at two
+  ticks or not at all, and the session desynced; with several issued in a row some were lost for good. The guest now
+  holds its reliable commands from when it asks for the state, or loses its link, until it goes on from it, and sends
+  again those the host has not taken, under their first sequence numbers. A command can still be lost by a guest
+  whose loop stopped for longer than `MaxRollbackTicks` + 10 ticks.
+- **An app restarted to reconnect no longer loses its first reliable commands.** It numbered them from 0 again, and the
+  other peers dropped them as ones they had already run. It now goes on from the host's newest number.
+- **A peer-to-peer host no longer rolls back below a state it has just served.** A late command that waited for its
+  rollback when a full-state request arrived changed the ticks under the state the guest had already been sent, and so
+  did a guest's own command that reached the host after its state was served. The host now runs a rollback to before
+  the end of its verified ticks before it serves the state, and drops a guest's command for a tick below that state
+  until the guest has gone on from it.
+- **A reliable command too old for the host to run is no longer relayed.** A host that got a guest's reliable command
+  for a tick more than `MaxRollbackTicks` behind it could not run it, but passed it on, and the peers that still could
+  ran it. It now drops it, and the guest sends it again on its next retry or after the next full state it takes.
+- **A guest that reconnects after a long link loss goes on with the match (peer-to-peer).** While its link was down the
+  guest kept timing out the full state it was waiting for, and gave it up after about 20 s at the defaults
+  (`ResyncMaxRetries` 3). Back within `ReconnectTimeoutMs` (60 s) it dropped the state the reconnect brought, and its
+  verified tick stopped for good. A time-out after the link was back, before that state arrived, asked for a second
+  state, which could stop it too. The reconnect's own time limit now covers the wait.
+- **A late joiner, or an app restarted to reconnect, no longer misses the events of the tick it starts at
+  (peer-to-peer).** It took the tick of the state it got for verified before it had run it. When the host's first
+  inputs after that state came late — a latency spike, or a hitch of the host's loop — the tick never verified: its
+  Synced events did not come, and a match that ended on it raised no `OnMatchEnded` on that peer. If a late command of
+  another peer rolled it back to a later tick first, a wrong prediction for the tick stayed and the session could
+  desync. The tick now verifies when the host's inputs for it arrive, as every later one does.
+- **A guest being caught up no longer reports a tick's events as if the tick's reliable commands had not run
+  (peer-to-peer).** The host sends a late joiner, or a guest that reconnects, its confirmed inputs tick by tick. The
+  guest verified a tick as soon as every player's input for it was in, before the reliable commands and the joins of
+  the same tick, which come right after them. Its state was corrected, but the tick's Synced events had gone out
+  without those commands, which only `OnSyncedEventDivergence` told, and a match that such a command kept going ended
+  on that guest alone. 0.19.14 does this too. The guest now verifies a tick once it has all of it.
+- **A reliable command no longer comes too late for its tick's events (peer-to-peer).** A peer verifies a tick once it
+  has every player's input for it, and a reliable command issued after its sender's input for the tick reached the
+  others behind that input. A peer that had already run the tick, with its prediction right, verified it before the
+  command came. Its state was corrected, but the tick's Synced events had gone out without the command, which only
+  `OnSyncedEventDivergence` told, and a match that such a command kept going ended on that peer alone. It took a delay
+  that rose past the extra delay, or packet loss. An extra delay that fell let it happen to a command issued before
+  the input too. A system command now goes to a tick after the last one its sender has sent input for, and a late
+  joiner or a reconnecting guest gets those the host already holds right behind the full state.
+- **A player who joins as the host's extra delay comes down gets a tick's events with its reliable commands
+  (peer-to-peer).** The host's next input then falls on a tick it has already sent input for, and it sends that input
+  again. A late joiner, or an app restarted to reconnect, had it before the catch-up that carries the tick's commands,
+  and verified the tick without them. The commands now go to it first.
+- **A late joiner no longer starts from a state that misses a reliable command.** A peer-to-peer host could verify a
+  tick before a guest's reliable command for it came, in the same way, and serve that state to a player who joined
+  just then. The host corrected its own, but the late joiner's stayed wrong until a desync and a resync.
+- **A spectator no longer gets a tick's Synced events without its reliable commands (peer-to-peer).** The host sent it
+  the tick as verified before the command came, and the events had gone out by the time the tick was sent again.
+- **Another guest no longer verifies a late joiner's join tick before the join (peer-to-peer).** Where the host's own
+  input already reached `LateJoinDelayTicks` ahead, it placed the join on a tick whose input it had sent, and a guest
+  further away than that many ticks had run the tick by the time the join came. The join now goes after the host's
+  last input.
+- **A guest no longer takes a full state that comes from a link it has lost (peer-to-peer).** On a transport that still
+  delivers messages after the disconnect, the answer to a resync request could arrive while the guest was reconnecting.
+  The guest ran on from it, sent inputs the host dropped, and then skipped the state of the reconnect, and the verified
+  tick of every peer could stop for good. It now waits for the reconnect's state. LiteNetLib, the bundled transport,
+  did not deliver one in our tests.
+- **A guest whose state takes more than 5 seconds to arrive now reconnects (peer-to-peer).** The host sends the state
+  right behind its accept, and the guest gave it 5 seconds before it asked again. The host drops a repeated request, and
+  the guest dropped the state that came after it, so a large state or a slow link — 500 KB at 1 Mbps — ended in
+  `MaxRetries` about 20 seconds in, with the state received. The guest now waits until the state arrives, the link is
+  lost or `ReconnectTimeoutMs` passes. A state that never comes is reported as `TimedOut` at that limit. A guest that
+  takes that long to get a state can resync again and again after it is back, as one that took 2 to 5 seconds did.
+- **A server-driven client reconnects when the server closes its link before the state arrives.** It waited for the
+  state of the closed link until `ReconnectTimeoutMs` passed, and failed with `TimedOut`. It now connects and asks
+  again. A peer-to-peer guest did so after 5 seconds, and now does at once.
+- **A reconnect goes on when the host refuses the connection or closes the link.** A full host or server refuses the
+  returning guest, or closes the link it asked on, for as long as it still counts the lost link. The second time a
+  connection ended this way the session driver stopped the session without `OnReconnectFailed`, and a request whose
+  link had closed was given up as `MaxRetries` about 20 seconds in. The guest now connects and asks again until
+  `ReconnectTimeoutMs` passes, and `Phase` stays `Playing` meanwhile. A server that closes every one of these links, as
+  one does for a room that is gone and that the game does not open again, is reported as `TimedOut` after 60 seconds
+  rather than as `MaxRetries` after 20.
+- **A failed reconnect is reported once.** Past `ReconnectTimeoutMs`, `OnReconnectFailed(TimedOut)` came in every
+  update until the session stopped, also after another reason had been reported, and a rejection that came late was
+  reported as well. A peer-to-peer guest whose transport did not start reported nothing; it now reports
+  `TransportStartFailed`, as a server-driven client does.
+- **A guest that leaves the room stops reconnecting to it.** `LeaveRoom` during a reconnect left it running, so a
+  session updated after it connected to the room again, and a service used for another room asked to reconnect instead
+  of to join.
+- **A guest that leaves while it waits for a full state no longer stops the match (peer-to-peer).** Its engine went on
+  waiting. A session that was still updated after `LeaveRoom` during a resync, on an open link, gave up about 15
+  seconds later: `OnResyncFailed` came, the host took the guest for one that was back, and every peer's verified tick
+  stopped. `LeaveRoom` now ends the wait.
+- **A link that comes up after a reconnect has failed adds no player.** The last attempt could still connect after the
+  failure, and the guest then asked to join, so the room gained a second player for the same person. It now sends
+  nothing. A game that calls `JoinRoom` again joins as before, and its peer-to-peer guest pings the host again, which
+  it no longer did after a failed reconnect.
+- **A guest's session can be created some time after its connection completes.** What the host sent in between was lost:
+  a peer-to-peer late joiner or an app restarted to reconnect stopped verifying or desynced, a server-driven client had
+  to fetch a second full state, and a player joining a room before the match missed who joined or got ready meanwhile.
+  The `ConnectionResult` now keeps those messages, and the session takes them in its first `Update`.
+- **A guest a few ticks behind the host catches up (peer-to-peer).** A guest that joined a running match, or whose app
+  restarted to reconnect, ended its catch-up about its link behind the host and stayed there: about 5 ticks on a link of
+  100 ms one way, 11 on one of 250 ms. So did one whose loop stopped for a moment, whose clock ran slow, or that took a
+  full state while the other guests' links were longer. Its inputs came later than its link asked for, and without
+  enough extra delay the other peers rolled back for as long as it stayed behind. A guest now compares its tick with the
+  host's, its own link added, and runs one tick more per tick interval until it is within about 2 ticks. It does so once
+  it has measured its round trip to the host, a few seconds after it enters the match. The throttle slows a guest only
+  when it is 3 ticks or more ahead of the host. A guest among four or more peers that reconnected within the session
+  over a faster link still read its lag with the old link's round trip and ended several ticks ahead of the host for as
+  long as its player kept pressing inputs; it now measures the new link. The wire format is unchanged. A lag of about 3
+  ticks or less can stay, and on a link that loses packets often — about 3 % — a longer one. A host that falls behind
+  its guests still stays behind.
+
+### Changed
+
+- **A guest's inputs are dropped for about one round trip after a late join, a reconnect or a resync
+  (peer-to-peer).** Until the host's answer arrives, `InputCommand` returns a command to its pool without sending it;
+  system commands and reliable commands go out as always. The wait ends after 2.5 seconds without an answer, not
+  counting the time in which the guest awaits the answer to a resync request, and after 15 seconds in all.
+- **`IViewCallbacks.OnLateJoinActivated` comes about one round trip later (peer-to-peer).** It comes once the late
+  joiner's inputs are no longer dropped, so a command sent from it runs on every peer; a late joiner that loses its link
+  before that gets it after it has reconnected. `OnCatchupComplete` still comes as the catch-up ends: a command sent
+  from it is dropped unless it is a system command, so send a late joiner's first commands from `OnLateJoinActivated`.
+- **A guest's `IssueOnce` waits while the guest awaits a full state (peer-to-peer).** From a resync request or a lost
+  link until the guest goes on from the state, a reliable command neither runs nor goes out; it does so then, at the
+  target tick of that moment. While a second answer to the resync may still come it waits on, up to 2.5 seconds. A
+  command the guest had already run may run at a later tick than before the state.
+- **`OnResyncFailed` no longer comes while a guest reconnects (peer-to-peer).** It came about 20 s into a link loss. A
+  game that closed the session or showed a message on it gets `OnReconnecting` as the link is lost, and
+  `OnReconnectFailed` if the guest does not get back.
+- **`VerifiedFrame` is empty for a moment after a late join, or as an app restarted to reconnect starts
+  (peer-to-peer).** It holds no frame until the host's inputs for the first tick arrive, as after a resync; before, it
+  held the state the peer got. The default views of a peer-to-peer game read `PredictedFrame` and do not change. A
+  game that reads `VerifiedFrame`, or binds views to it, has nothing there for that time.
+
+### Compatibility
+
+- **Wire behavior change — every peer must run the same build as the host.** `CatchupCompleteMessage` (96) now also
+  goes from the host to the guest; its layout is unchanged. A guest of an earlier build ignores it and goes on as
+  before, against a host that stops standing in for it sooner. A guest of this build with a host of an earlier build
+  gets no answer: its inputs are dropped for 2.5 seconds after each late join, reconnect or resync, and it then goes on
+  as before; `OnLateJoinActivated` comes after them.
+- **Wire format change.** `FullStateResponseMessage` (32) carries a new last field, `NewestReliableSequence`. A peer of
+  this build does not read the message of an earlier build, which lacks it: a late join, a reconnect or a resync from
+  a host of an earlier build does not complete.
+- **A system command issued after the frame's input runs one tick later (peer-to-peer).** That goes for `IssueOnce` with
+  an `IReliableCommand`, and for a system command of the game's own that the host sends with `InputCommand`. Issued
+  before the input it shares the input's tick, as before, unless the extra delay has just come down. A late joiner's
+  join can come later than `LateJoinDelayTicks`, by as much as the host's own input reaches past it. The wire format is
+  unchanged; a guest of an earlier build still sends its own reliable commands as before.
+
+### Tests
+
+- **The end of the host's stand-ins, and the ticks an extra delay skips.** 194 more dotnet test cases: 295 new ones, 101
+  of which replace cases whose values no longer reached what they check. On 0.19.14, of the cases as they stand now 71
+  fail, 271 need the new members and 26 miss their precondition; of the 271, the eight for a rise in the extra delay
+  fail there too once the check for the new members is left out.
+- **Reliable commands around a full state, and a long link loss.** 263 more dotnet test cases, 256 of them in
+  `P2PFullStateOwnReliableTests`: 146 of the 256 fail on the code before this change.
+- **The tick a late joiner starts at.** 44 more dotnet test cases, `P2PStateTickVerifiedTests`: 26 fail on the code
+  before this change. The case that pinned the old verified tick now pins the new one.
+- **The ticks verified as a guest is caught up.** 38 more dotnet test cases, `P2PCatchupVerifiedTickTests`: 31 fail on
+  the code before this change.
+- **A system command before its tick's input.** 168 more dotnet test cases, `P2PSystemCommandBeforeSlotTests`: 120 fail
+  on the code before this change. 48 cases that pinned the old ticks, or counted on a command that now comes earlier,
+  are rewritten.
+- **The steps of a reconnect, and the messages before the session.** 180 more dotnet test cases,
+  `P2PReconnectTransitionTests`, `P2PMessagesBeforeSessionTests`, `SdReconnectTransitionTests` and
+  `ConnectionResultKeepsMessagesTests`: 127 fail on the code before this change and six need its new members. Eight
+  older tests whose scene needs those messages lost now drop them in the test harness.
+- **A guest a few ticks behind the host.** 571 more dotnet test cases, `P2PShortLagFollowTests`: 354 fail on the code
+  before this change and one needs its new members. One older test, whose guest believed in a link longer than its own,
+  now gives every guest that link, and one that counted a guest's round trip samples across a reconnect counts the ones
+  taken since.
+
 ## [0.19.14] - 2026-12-24
 
 ### Fixed

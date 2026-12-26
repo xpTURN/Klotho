@@ -15,6 +15,7 @@ namespace xpTURN.Klotho.Network
         private int _count;
 
         public int SampleCount => _count;
+        public int LatestRtt => _samples[(_idx + BUFFER_SIZE - 1) % BUFFER_SIZE];
 
         public void OnSample(int rttMs)
         {

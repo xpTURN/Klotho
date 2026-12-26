@@ -313,7 +313,7 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.Greater(pingsAfter, 0, "pings the host received from g1 after its reconnect");
             Assert.Greater(((Dictionary<int, int>)AnsweredPingsField.GetValue(G1.NetworkService))[HostPeerId], sequenceAtTheLoss,
                 "the last of g1's pings the host answered");
-            Assert.Greater(SamplesOf(G1), samplesBefore, "g1's round trip samples");
+            Assert.Greater(SamplesOf(G1), 0, "g1's round trip samples since it lost its connection");
         }
     }
 }

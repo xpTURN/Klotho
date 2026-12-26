@@ -137,7 +137,9 @@ namespace xpTURN.Klotho.Network.Tests
                 }
                 n++;
                 peer.Engine.InputCommand(command);
-                sent?.Add(command.Tick);
+                // The engine takes no input while the guest awaits the end of the host's stand-ins.
+                if (command.Tick != 0)
+                    sent?.Add(command.Tick);
             };
         }
 
@@ -554,9 +556,9 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.That(run.Lag, Is.InRange(0, 1), $"g1 behind the host at the end {run}");
         }
 
-        // T1 — with four peers and no full state, a guest whose link carries its messages 12 frames late runs part of that
-        // link behind the host (7 ticks, as Specification gives): the median of the other peers' readings hides its link,
-        // so it reads part of the link as lead.
+        // T1 — with four peers and no full state, a guest that has not measured its round trip to the host yet and whose link
+        // carries its messages 12 frames late runs part of that link behind the host (7 ticks, as Specification gives): the
+        // median of the other peers' readings hides its link, so it reads part of the link as lead.
         [Test]
         public void NoFullState_FourPeers_AGuestOnASlowLinkRunsPartOfItBehind()
         {
@@ -565,8 +567,8 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.That(run.Lag, Is.InRange(6, 8), $"g1 behind the host at the end {run}");
         }
 
-        // T5 — a guest whose loop stops again past its window, with no full state, is not pulled back up: three peers with
-        // inputs leave the lag where the stall put it.
+        // T5 — a guest that has not measured its round trip to the host yet and whose loop stops again past its window, with
+        // no full state, is not pulled back up: three peers with inputs leave the lag where the stall put it.
         [Test]
         public void AStallPastTheWindow_StaysBehind([Values(1, 4)] int link)
         {
@@ -577,8 +579,8 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.GreaterOrEqual(run.Lag, laterStall, $"g1 behind the host at the end {run}");
         }
 
-        // T5 — a late joiner's catch-up end opens no window: it ends about the catch-up's end threshold behind the newest
-        // confirmed tick, itself a link behind the host.
+        // T5 — a late joiner's catch-up end opens no window while the joiner has not measured its round trip to the host: it
+        // ends about the catch-up's end threshold behind the newest confirmed tick, itself a link behind the host.
         [Test]
         public void ALateJoinersCatchupEnd_OpensNoWindow([Values(3, 8, 12)] int link)
         {
@@ -973,19 +975,26 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(0, taken, $"ticks taken with two live remotes and one {form} on samples that read the means as level");
         }
 
-        // T50 — with no live remote sample a guest's link alone opens no window: four peers, the host held for 400 frames so
-        // every sample g1 and g2 have goes stale, and g1's round trip to the host 1,100 ms, a link of 23 ticks past the
-        // far-behind threshold. g1's window never opens, and g1 runs no tick ahead of g2.
+        // T50 — with no live remote sample a guest's link alone opens no window: four peers, every guest on a link of 22
+        // frames and with a round trip to the host of 1,100 ms, a link read as 23 ticks, past the far-behind threshold, and
+        // the host held for 400 frames so every sample the guests have goes stale. g1's window never opens, and g1 runs no
+        // tick ahead of g2.
         [Test]
         public void WithNoLiveRemoteSample_TheLinkAloneOpensNoWindow()
         {
             Assert.IsNotNull(HostRttSmootherField, "_hostRttSmoother is missing");
             Assert.IsNotNull(FollowWindowOpenField, "_followWindowOpen is missing");
             Start(4);
-            var smoother = new PlayerRttSmoother();
-            for (int i = 0; i < PlayerRttSmoother.MIN_SAMPLES; i++)
-                smoother.OnSample(1100);
-            HostRttSmootherField.SetValue(G1.NetworkService, smoother);
+            foreach (var guest in _h.Guests)
+            {
+                var smoother = new PlayerRttSmoother();
+                for (int i = 0; i < PlayerRttSmoother.MIN_SAMPLES; i++)
+                    smoother.OnSample(1100);
+                HostRttSmootherField.SetValue(guest.NetworkService, smoother);
+                guest.Transport.LinkLatencyFrames = 22;
+            }
+            for (int i = 0; i < 120; i++)
+                _h.Tick();
             Assert.IsTrue(G1.NetworkService.TryGetHostRoundTripMs(out int roundTrip) && roundTrip == 1100,
                 "precondition: g1's round trip to the host");
             var g2 = _h.Guests[1];

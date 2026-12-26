@@ -3,6 +3,7 @@ using xpTURN.Klotho.Logging;
 using System.Buffers;
 using System.Collections.Generic;
 using xpTURN.Klotho.Core;
+using xpTURN.Klotho.Serialization;
 
 namespace xpTURN.Klotho.Network
 {
@@ -208,6 +209,48 @@ namespace xpTURN.Klotho.Network
             }
 
             System.Buffers.ArrayPool<byte>.Shared.Return(rangeData);
+        }
+
+        // Sends a peer that has just taken a full state the system commands the host holds from fromTick on, starting no
+        // earlier than the tick of the host's last own slot: the host may send that slot again. The peer verifies those
+        // ticks from the slots sent to it from here on, which may be there before a catch-up batch brings the commands;
+        // before that tick it verifies from the batches, which carry them.
+        private void SendHeldSystemCommands(int peerId, int fromTick)
+        {
+            if (!(_engine is KlothoEngine engine))
+                return;
+
+            for (int tick = Math.Max(fromTick, engine.LastOwnSlotTick); tick <= engine.NewestBufferedTick; tick++)
+            {
+                var held = engine.SystemCommandsAt(tick);
+                if (held == null)
+                    continue;
+
+                for (int i = 0; i < held.Count; i++)
+                {
+                    var command = held[i];
+                    var cmdBuf = StreamPool.GetBuffer(command.GetSerializedSize());
+                    var cmdWriter = new SpanWriter(cmdBuf.AsSpan(0, cmdBuf.Length));
+                    command.Serialize(ref cmdWriter);
+
+                    var msg = _commandMessageCache;
+                    msg.Tick = tick;
+                    msg.PlayerId = command.PlayerId;
+                    msg.SenderTick = _localTick;
+                    msg.SenderAdvantage = _localAdvantage;
+                    // Carries host timing, must not vote for the command's player.
+                    msg.TimingFlags = TIMING_FLAG_PROXY;
+                    msg.CommandData = cmdBuf;
+                    msg.CommandDataLength = cmdWriter.Position;
+
+                    using (var serialized = _messageSerializer.SerializePooled(msg))
+                    {
+                        _transport.Send(peerId, serialized.Data, serialized.Length, DeliveryMethod.ReliableOrdered);
+                    }
+
+                    StreamPool.ReturnBuffer(cmdBuf);
+                }
+            }
         }
 
         // Track repeated serialize failures per LateJoin peer to surface OldestTick races.

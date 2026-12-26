@@ -58,6 +58,7 @@ namespace xpTURN.Klotho.Core
             _resyncAnswersAwaited = 0;
             _resyncElapsedMs = 0f;
             CloseFollowWindow();
+            HoldOwnReliableCommands();
         }
 
         public void ForceInsertCommand(ICommand cmd)

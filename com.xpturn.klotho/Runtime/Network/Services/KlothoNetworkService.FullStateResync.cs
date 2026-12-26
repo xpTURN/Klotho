@@ -28,6 +28,9 @@ namespace xpTURN.Klotho.Network
         // state and clears its inputs.
         internal int FullStateNewestHeldTick { get; private set; }
 
+        // NewestReliableSequence of that full state, which the engine reads then too.
+        internal int FullStateNewestReliableSequence { get; private set; } = -1;
+
         // Set when this guest applies a full state to end an in-session reconnect, consumed in Update once the messages
         // that came with it are in (CompleteInSessionReconnect).
         private bool _inSessionReconnectCompletionPending;
@@ -179,8 +182,12 @@ namespace xpTURN.Klotho.Network
             // and needs the peer's commands there. Served at the host's current tick, the ticks it has not sent are
             // confirmed first (ConfirmUnsentTicksBelow), and this is tick - 1. A receiver with no player gets tick - 1.
             int newestHeldTick = tick - 1;
+            int newestReliableSequence = -1;
             if (_engine is KlothoEngine engine && _peerToPlayer.TryGetValue(peerId, out int receivingPlayerId))
+            {
                 newestHeldTick = NewestHeldTickOf(engine, receivingPlayerId);
+                newestReliableSequence = engine.NewestReliableSequenceOf(receivingPlayerId);
+            }
 
             var msg = new FullStateResponseMessage
             {
@@ -189,6 +196,7 @@ namespace xpTURN.Klotho.Network
                 StateData = stateData,
                 StaticFingerprint = (_engine as KlothoEngine)?.GetLocalStaticFingerprint() ?? 0,
                 NewestHeldTick = newestHeldTick,
+                NewestReliableSequence = newestReliableSequence,
             };
             using (var serialized = _messageSerializer.SerializePooled(msg))
             {
@@ -261,7 +269,8 @@ namespace xpTURN.Klotho.Network
             // and the guest cleared those too. They follow the full state in one batch, so the guest holds
             // them before it predicts those ticks; the verified batches repeat them and the guest keeps
             // the first. A peer whose earlier catchup is still registered may be running confirmed ticks
-            // only and would take that batch as confirmed: its catchup runs to the newest held tick instead.
+            // only and would take that batch as confirmed: its catchup runs to the newest held tick instead, and
+            // only the system commands go ahead of it, as they do for a late joiner or a reconnected player.
             if (_engine != null && _peerToPlayer.TryGetValue(peerId, out int resyncPlayerId))
             {
                 int currentTick = _engine.CurrentTick;
@@ -271,6 +280,7 @@ namespace xpTURN.Klotho.Network
                 {
                     PeerId = peerId,
                     PlayerId = resyncPlayerId,
+                    ServedTick = ServedFullStateTickOr(currentTick),
                     LastSentTick = ServedFullStateTickOr(currentTick) - 1,
                     JoinTick = joinTick,
                     CatchupEndTick = catchupRegistered ? CatchupEndTickFor(joinTick) : joinTick,
@@ -279,6 +289,8 @@ namespace xpTURN.Klotho.Network
                 };
                 if (!catchupRegistered)
                     SendHeldInputs(peerId, ServedFullStateTickOr(currentTick));
+                else
+                    SendHeldSystemCommands(peerId, ServedFullStateTickOr(currentTick));
             }
         }
 
@@ -297,8 +309,13 @@ namespace xpTURN.Klotho.Network
         {
             if (IsHost) return;
 
+            // The state of a link that was lost: this guest waits for the one it reconnects with.
+            if (_reconnectState == ReconnectState.WaitingForTransport || _reconnectState == ReconnectState.SendingRequest)
+                return;
+
             _logger?.KInformation($"[KlothoNetworkService] FullStateResponse received: tick={msg.Tick}, size={msg.StateData?.Length ?? 0}");
             FullStateNewestHeldTick = msg.NewestHeldTick;
+            FullStateNewestReliableSequence = msg.NewestReliableSequence;
             OnFullStateReceived?.Invoke(msg.Tick, msg.StateData, msg.StateHash, msg.KindEnum);
             bool applied = (_engine as KlothoEngine)?.LastFullStateApplied ?? true;
 
@@ -322,7 +339,9 @@ namespace xpTURN.Klotho.Network
                 _lateJoinState = LateJoinState.Active;
                 // No catch-up runs here. The host keeps the reconnect's catch-up going until it has this peer's
                 // CatchupComplete, which goes once this update has taken in the messages that came with the full state
-                // (CompleteInSessionReconnect).
+                // (CompleteInSessionReconnect). A marker may have gone out while the link was down; its answer does not
+                // come.
+                EndStandInEndWaitOnLinkLoss();
                 _inSessionReconnectCompletionPending = true;
                 OnReconnected?.Invoke();
                 _logger?.KInformation($"[KlothoNetworkService][Reconnect] Reconnect complete: tick={msg.Tick}");
@@ -375,7 +394,7 @@ namespace xpTURN.Klotho.Network
         // holds the host's stand-in empty commands for this player, up to the newest tick it holds one at, and the host
         // goes on standing in for it at its own current tick until this marker reaches it — stand-ins this peer never
         // holds. Those ticks are the host's. This peer's own commands start past the stand-ins it holds and past the last
-        // command it sent, behind a prefill of empty commands that covers the ticks up to its first real command; an empty
+        // slot it filled, behind a prefill of empty commands that covers the ticks up to its first real command; an empty
         // command meeting the host's empty one changes nothing. When the stand-ins it holds reach the join tick (the
         // current tick + InputDelay + RecommendedExtraDelay), the prefill covers InputDelay + RecommendedExtraDelay ticks,
         // as after a late join (HandleCatchupComplete). It reaches past the stand-ins still in flight (EstimateStandInEnd)
@@ -392,17 +411,17 @@ namespace xpTURN.Klotho.Network
             int joinTick = currentTick + delay;
             int leadCap = _simConfig.MaxRollbackTicks + InSessionReconnectLeadMarginTicks;
             int newestHeldOwnTick = engine?.NewestBufferedTickOf(LocalPlayerId) ?? int.MinValue;
-            int lastSentTick = engine?.LastSentCommandTick ?? int.MinValue;
+            int lastOwnSlotTick = engine?.LastOwnSlotTick ?? int.MinValue;
             int firstOwnTick = newestHeldOwnTick != int.MinValue && newestHeldOwnTick >= currentTick ? newestHeldOwnTick + 1 : currentTick;
-            if (lastSentTick != int.MinValue && lastSentTick >= firstOwnTick)
-                firstOwnTick = lastSentTick + 1;
+            if (lastOwnSlotTick != int.MinValue && lastOwnSlotTick >= firstOwnTick)
+                firstOwnTick = lastOwnSlotTick + 1;
             int prefillEnd = newestHeldOwnTick != int.MinValue && newestHeldOwnTick >= joinTick ? firstOwnTick + delay - 1 : firstOwnTick - 1;
             int standInEnd = EstimateStandInEnd(InSessionReconnectStandInMarginTicks);
             if (standInEnd > prefillEnd && standInEnd - currentTick <= leadCap)
                 prefillEnd = standInEnd;
             if (prefillEnd < firstOwnTick || firstOwnTick - currentTick > leadCap)
             {
-                SendCatchupComplete(currentTick);
+                SendCatchupComplete(currentTick, pastLeadCap: firstOwnTick - currentTick > leadCap);
                 return;
             }
 

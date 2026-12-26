@@ -40,6 +40,14 @@ namespace xpTURN.Klotho.Network
         [KlothoOrder]
         public int NewestHeldTick;
 
+        // P2P host's response to a player: the newest sequence number of the receiving player's reliable commands the
+        // host has taken, or -1 when it has taken none. The state holds the effect of those up to it, or the catch-up
+        // brings them. The peer drops its own copies of them and sends the later ones again after the full state of a
+        // reconnect within the session or of a resync; an app restarted to reconnect numbers its own from the one after
+        // it. Every other response, the SD server's included, carries -1, and none of them is read.
+        [KlothoOrder]
+        public int NewestReliableSequence = -1;
+
         public FullStateKind KindEnum
         {
             get => (FullStateKind)Kind;

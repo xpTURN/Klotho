@@ -202,13 +202,20 @@ namespace xpTURN.Klotho.Network.Tests
                 "the host takes the real command too");
         }
 
+        // A reliable command goes to the tick after the guest's last own slot; a sealed fill of the host's may hold it.
         [Test]
         public void AGuestsReliableCommandForAHeldSlot_GoesOutAsItIs()
         {
             Start(120);
             var sent = new Sent(G1, Host);
             G1.Engine.InputCommand(RealCommand(1));
-            int tick = (int)LastSentCmdTickField.GetValue(G1.Engine);
+            int tick = (int)LastSentCmdTickField.GetValue(G1.Engine) + 1;
+            var fill = CommandPool.Get<EmptyCommand>();
+            fill.PlayerId = G1.LocalPlayerId;
+            fill.Tick = tick;
+            var buffer = (InputBuffer)InputBufferField.GetValue(G1.Engine);
+            buffer.AddCommand(fill);
+            buffer.SealEmpty(tick, G1.LocalPlayerId);
             var reliable = CommandPool.Get<InboundProbeReliableCommand>();
             reliable.SequenceNumber = 1;
             byte[] reliableBytes;
@@ -219,8 +226,7 @@ namespace xpTURN.Klotho.Network.Tests
             }
             G1.Engine.InputCommand(reliable);
 
-            Assert.AreEqual(2, sent.ByTick[tick].Count, "both calls send");
-            CollectionAssert.AreEqual(reliableBytes, sent.ByTick[tick][1], "a reliable command is kept by sequence number and goes out as it is");
+            CollectionAssert.AreEqual(reliableBytes, sent.ByTick[tick].Single(), "a reliable command is kept by sequence number and goes out as it is");
         }
 
         // ── T2: every peer runs the same command ──

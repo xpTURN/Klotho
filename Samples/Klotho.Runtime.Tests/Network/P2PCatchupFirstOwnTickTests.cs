@@ -644,8 +644,7 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         // T6 — the watchdog's catch-up check and the stand-in pass allocate nothing, over a reconnect's catch-up whose marker
-        // named a tick past its join tick, over one whose guest's command has reached the host after its marker, and over one
-        // whose marker named its join tick.
+        // has reached the host, and over one whose marker has not.
         [Test]
         public void TheCatchupCheck_AndTheStandInPass_AllocateNothing()
         {
@@ -657,7 +656,6 @@ namespace xpTURN.Klotho.Network.Tests
             var inCatchup = (Func<int, bool>)IsPlayerInActiveCatchupMethod.CreateDelegate(typeof(Func<int, bool>), Host.NetworkService);
             var standIn = (Action)InjectCatchupPlayerInputsMethod.CreateDelegate(typeof(Action), Host.NetworkService);
             entry.IsReconnect = true;
-            entry.CompletionReceived = true;
 
             var transport = TransportField.GetValue(Host.NetworkService);
             var logger = ServiceLoggerField.GetValue(Host.NetworkService);
@@ -675,41 +673,29 @@ namespace xpTURN.Klotho.Network.Tests
                     }
                 }
 
-                entry.FirstOwnTick = entry.JoinTick + 50;
-                entry.OwnCommandHeard = false;
-                any = false;
-                Round();
-                long pastTheJoinTick = AllocProbe.SmallestWindow(() =>
-                {
-                    for (int i = 0; i < 5; i++)
-                        Round();
-                });
-                Assert.IsFalse(any, "precondition: the watchdog takes the player once its marker named a tick past its join tick");
-
+                entry.CompletionReceived = true;
                 entry.FirstOwnTick = entry.JoinTick;
-                entry.OwnCommandHeard = true;
                 any = false;
                 Round();
-                long heard = AllocProbe.SmallestWindow(() =>
+                long afterTheMarker = AllocProbe.SmallestWindow(() =>
                 {
                     for (int i = 0; i < 5; i++)
                         Round();
                 });
-                Assert.IsFalse(any, "precondition: the watchdog takes the player once its own command reached the host after its marker");
+                Assert.IsFalse(any, "precondition: the watchdog takes the player once its marker reached the host");
 
-                entry.OwnCommandHeard = false;
+                entry.CompletionReceived = false;
                 any = false;
                 Round();
-                long atTheJoinTick = AllocProbe.SmallestWindow(() =>
+                long beforeTheMarker = AllocProbe.SmallestWindow(() =>
                 {
                     for (int i = 0; i < 5; i++)
                         Round();
                 });
-                Assert.IsTrue(any, "precondition: the watchdog passes by a reconnect's catch-up whose marker named its join tick");
+                Assert.IsTrue(any, "precondition: the watchdog passes by a reconnect's catch-up before its marker");
 
-                Assert.AreEqual(0, pastTheJoinTick, "bytes allocated over a catch-up whose marker named a tick past its join tick");
-                Assert.AreEqual(0, heard, "bytes allocated over a catch-up whose guest's command reached the host");
-                Assert.AreEqual(0, atTheJoinTick, "bytes allocated over a catch-up whose marker named its join tick");
+                Assert.AreEqual(0, afterTheMarker, "bytes allocated over a catch-up whose marker reached the host");
+                Assert.AreEqual(0, beforeTheMarker, "bytes allocated over a catch-up whose marker has not reached the host");
             }
             finally
             {

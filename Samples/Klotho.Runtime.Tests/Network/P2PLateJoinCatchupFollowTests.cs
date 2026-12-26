@@ -550,13 +550,15 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(0, run.LastSplits, $"ticks the peers last ran with the late joiner's slot differing {run}");
         }
 
+        // The late joiner sends empty commands only until the host has told it the last tick it stood in for.
         [Test]
-        public void ALateJoinerHeldBackOnALateLink_SendsItsOwnCommandsForTicksTheHostStoodInFor()
+        public void ALateJoinerHeldBackOnALateLink_SendsNoCommandOfItsOwnForATickTheHostStoodInFor()
         {
             var runs = RoundTripSweep().Select(c => RunAHeldLateJoin(false, (int)c.Arguments[0], (int)c.Arguments[1], (string)c.Arguments[2], roundTripExtraDelay: true)).ToList();
 
-            Assert.IsTrue(runs.Any(r => r.Overlaps > 0),
-                $"precondition: in some run the late joiner's own command reached the host for a tick the host stood in for: {string.Join(" | ", runs.Select(r => $"{r.Form} overlaps {r.Overlaps}"))}");
+            Assert.IsTrue(runs.Any(r => r.CatchupEndTick >= 0 && r.NewestProxyBeforeTheMarker >= r.CatchupEndTick),
+                "precondition: in some run the host stood in for the late joiner at or past the end of its catch-up before its marker arrived");
+            Assert.IsEmpty(runs.Where(r => r.Overlaps > 0).Select(r => $"{r.Form} overlaps {r.Overlaps}"), "the late joiner's own commands that reached the host for a tick the host stood in for");
         }
 
         // T4 — every peer runs the late joiner's join tick slot alike.
@@ -863,7 +865,7 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(entry.JoinTick + 7, entry.FirstOwnTick, "the first own tick the late joiner's marker names");
         }
 
-        // T11 — sending and taking the marker, and counting the frames a catch-up makes no progress in, allocate nothing.
+        // T11 — sending the marker, taking and answering it, and counting the frames a catch-up makes no progress in, allocate nothing.
         [Test]
         public void TheCatchupEndMarker_AndTheNoProgressCount_AllocateNothing()
         {
@@ -871,7 +873,7 @@ namespace xpTURN.Klotho.Network.Tests
             var late = _h.ConnectLateJoinGuest(new TestTransport(), insideConnectionCallback: false, deterministicHash: true);
             int latePeerId = late.Transport.LocalPeerId;
             Assert.IsTrue(Catchups(Host).TryGetValue(latePeerId, out var entry), "precondition: the host runs a catch-up for the late joiner");
-            var send = (Action<int>)SendCatchupCompleteMethod.CreateDelegate(typeof(Action<int>), late.NetworkService);
+            var send = (Action<int, bool>)SendCatchupCompleteMethod.CreateDelegate(typeof(Action<int, bool>), late.NetworkService);
             var take = (Action<CatchupCompleteMessage, int>)HandleCatchupCompleteMessageMethod.CreateDelegate(typeof(Action<CatchupCompleteMessage, int>), Host.NetworkService);
             var message = new CatchupCompleteMessage { PlayerId = late.LocalPlayerId, FirstOwnTick = entry.JoinTick };
 
@@ -887,7 +889,9 @@ namespace xpTURN.Klotho.Network.Tests
 
             var transport = TransportField.GetValue(late.NetworkService);
             var logger = ServiceLoggerField.GetValue(Host.NetworkService);
+            var hostTransport = TransportField.GetValue(Host.NetworkService);
             TransportField.SetValue(late.NetworkService, new FakeTransport());
+            TransportField.SetValue(Host.NetworkService, new FakeTransport());
             ServiceLoggerField.SetValue(Host.NetworkService, null);
             try
             {
@@ -895,7 +899,7 @@ namespace xpTURN.Klotho.Network.Tests
                 {
                     for (int i = 0; i < 100; i++)
                     {
-                        send(entry.JoinTick + i);
+                        send(entry.JoinTick + i, false);
                         take(message, latePeerId);
                         count();
                     }
@@ -914,6 +918,7 @@ namespace xpTURN.Klotho.Network.Tests
             }
             finally
             {
+                TransportField.SetValue(Host.NetworkService, hostTransport);
                 TransportField.SetValue(late.NetworkService, transport);
                 ServiceLoggerField.SetValue(Host.NetworkService, logger);
             }

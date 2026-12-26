@@ -557,7 +557,6 @@ namespace xpTURN.Klotho.Network.Tests
             entry.IsReconnect = true;
             entry.IsInSessionResync = true;
             entry.CompletionReceived = false;
-            entry.OwnCommandHeard = false;
             int localTick = (int)LocalTickField.GetValue(Host.NetworkService);
 
             var transport = TransportField.GetValue(Host.NetworkService);

@@ -94,6 +94,13 @@ namespace xpTURN.Klotho.Network
         public int JoinTick;
 
         /// <summary>
+        /// Reconnect or resync: the tick of the full state the peer was served, which it goes on from. Until its
+        /// CatchupCompleteMessage arrives the host does not take its commands for an earlier tick, which it sent before.
+        /// 0 for a late joiner.
+        /// </summary>
+        public int ServedTick;
+
+        /// <summary>
         /// The catch-up is complete once the host has sent the peer its verified input through this tick. Never
         /// before JoinTick; a reconnect or a late join ends at the newest tick the host held a command for when
         /// it served the full state.
@@ -114,18 +121,11 @@ namespace xpTURN.Klotho.Network
 
         /// <summary>
         /// The peer's CatchupCompleteMessage has arrived. The catch-up does not complete before it, and
-        /// <see cref="FirstOwnTick"/> holds the first tick of the peer's own commands.
+        /// <see cref="FirstOwnTick"/> holds the first tick of the peer's own commands. The host stops standing in for the
+        /// player from then on, and the quorum-miss watchdog no longer passes the player by.
         /// </summary>
         public bool CompletionReceived;
         public int FirstOwnTick;
-
-        /// <summary>
-        /// A command of the player's own has reached the host from the peer after its CatchupCompleteMessage. The host
-        /// stops standing in for the player from then on, and the quorum-miss watchdog no longer passes the player by. A
-        /// command that reaches the host before the message — one the game sent while the peer caught up, or one in
-        /// flight before an in-session resync — does not count.
-        /// </summary>
-        public bool OwnCommandHeard;
     }
 
     /// <summary>
@@ -241,6 +241,9 @@ namespace xpTURN.Klotho.Network
         private int? _pendingExtraDelayValue;
         private ExtraDelaySource _pendingExtraDelaySource;
 
+        // Guest: what reached the transport between the connection's completion and this service.
+        private List<(int peerId, byte[] data)> _heldByConnection;
+
         // Cached list (GC avoidance)
         private readonly List<(int tick, int playerId)> _hashKeysToRemoveCache = new List<(int tick, int playerId)>();
 
@@ -267,6 +270,12 @@ namespace xpTURN.Klotho.Network
         private readonly PlayerJoinMessage _playerJoinMessageCache = new PlayerJoinMessage();
         private readonly SpectatorInputMessage _spectatorInputMessageCache = new SpectatorInputMessage();
         private readonly CatchupCompleteMessage _catchupCompleteMessageCache = new CatchupCompleteMessage();
+
+        // Host: the newest tick filled for each player by any fill of the host's (a proxy-timing broadcast).
+        private readonly Dictionary<int, int> _newestFillTicks = new Dictionary<int, int>();
+
+        // Guest: the newest tick of this peer's own slot commands, kept across the full states that clear its inputs.
+        private int _newestOwnSentTick = int.MinValue;
         private readonly ReconnectRequestMessage _reconnectRequestCache = new ReconnectRequestMessage();
         private readonly ReconnectAcceptMessage _reconnectAcceptCache = new ReconnectAcceptMessage();
         private readonly ReconnectRejectMessage _reconnectRejectCache = new ReconnectRejectMessage();
@@ -363,6 +372,10 @@ namespace xpTURN.Klotho.Network
         private int _droppedPastReliableCount;
 
         internal int DroppedPastReliableCount => _droppedPastReliableCount;
+
+        private int _droppedPastWindowReliableCount;
+
+        internal int DroppedPastWindowReliableCount => _droppedPastWindowReliableCount;
 
         // Past the host's current tick by more than the window of FutureInputSlackTicks.
         internal bool IsPastFutureCommandWindow(int tick)
@@ -882,12 +895,26 @@ namespace xpTURN.Klotho.Network
                 _pendingExtraDelaySource = ResolveExtraDelaySource(result.Kind);
             }
 
+            _heldByConnection = result.TakeHeld();
+
             // Wire up network events (same as Initialize)
             _transport.OnDataReceived += HandleDataReceived;
             _transport.OnPeerConnected += HandlePeerConnected;
             _transport.OnPeerDisconnected += HandlePeerDisconnected;
             _transport.OnConnected += HandleConnected;
             _transport.OnDisconnected += HandleDisconnected;
+        }
+
+        // The first Update, or a message that comes before it, runs these first: they are older.
+        private void HandleHeldByConnection()
+        {
+            var held = _heldByConnection;
+            if (held == null)
+                return;
+            _heldByConnection = null;
+            // The game may leave the room from a callback of one of them.
+            for (int i = 0; i < held.Count && Phase != SessionPhase.Disconnected; i++)
+                HandleDataReceived(held[i].peerId, held[i].data, held[i].data.Length);
         }
 
         private static ExtraDelaySource ResolveExtraDelaySource(JoinKind kind) => kind switch
@@ -952,6 +979,8 @@ namespace xpTURN.Klotho.Network
         public void JoinRoom(string roomName)
         {
             IsHost = false;
+            if (_reconnectState == ReconnectState.Failed)
+                _reconnectState = ReconnectState.None;
             _sharedClock = new SharedTimeClock(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), 0);
             Phase = SessionPhase.Lobby;
         }
@@ -984,6 +1013,9 @@ namespace xpTURN.Klotho.Network
             _futureCommandWarnedPeers.Clear();
             _pastReliableWarnedPeers.Clear();
             _maxCommandTickByPeer.Clear();
+            _newestFillTicks.Clear();
+            _newestOwnSentTick = int.MinValue;
+            EndStandInEndWaitOnLinkLoss();
             _inboundDropWarnedPeers.Clear();
             _guardDisconnectedPeers.Clear();
             // Dynamic-delay state, so a service reused for another room measures and pushes its delay anew.
@@ -1011,6 +1043,10 @@ namespace xpTURN.Klotho.Network
             _reconnectToken = 0;
             _reconnectTokens.Clear();
             _heldReconnectCount = 0;
+            _reconnectState = ReconnectState.None;
+            _expectingResyncFullState = false;
+            (_engine as KlothoEngine)?.EndResyncWait();
+            _heldByConnection = null;
             _gameStartTime = 0;
 
             // Explicit reset (the Phase setter also handles Disconnected — kept as defensive redundancy).
@@ -1276,6 +1312,13 @@ namespace xpTURN.Klotho.Network
             // send (the cache is reused) so a stale flag/value never leaks across calls.
             msg.SenderAdvantage = _localAdvantage;
             msg.TimingFlags = _proxyTimingPending ? TIMING_FLAG_PROXY : (byte)0;
+            if (IsHost)
+            {
+                if (_proxyTimingPending && (!_newestFillTicks.TryGetValue(command.PlayerId, out int newestFill) || command.Tick > newestFill))
+                    _newestFillTicks[command.PlayerId] = command.Tick;
+            }
+            else if (command.PlayerId == LocalPlayerId && command.Tick > _newestOwnSentTick && !(command is ISystemCommand))
+                _newestOwnSentTick = command.Tick;
             _proxyTimingPending = false; // one-shot — consumed by this send
             msg.CommandData = cmdBuf;
             msg.CommandDataLength = cmdWriter.Position;
@@ -1434,10 +1477,15 @@ namespace xpTURN.Klotho.Network
         }
 
         // A guest's catch-up has ended: the host completes the catch-up once it has also sent the guest its input
-        // through CatchupEndTick (HandleFrameVerifiedForCatchup).
+        // through CatchupEndTick (HandleFrameVerifiedForCatchup). It stops standing in for the guest here and answers with
+        // the last tick it filled for it (SendStandInEnd).
         private void HandleCatchupCompleteMessage(CatchupCompleteMessage msg, int peerId)
         {
-            if (!IsHost) return;
+            if (!IsHost)
+            {
+                HandleStandInEnd(msg);
+                return;
+            }
             // Counts only for the sender's own player, and only while the host runs a catch-up for that peer.
             if (!_peerToPlayer.TryGetValue(peerId, out int senderPlayerId) || msg.PlayerId != senderPlayerId)
             {
@@ -1449,11 +1497,13 @@ namespace xpTURN.Klotho.Network
             {
                 if (CountInboundDrop(peerId))
                     _logger?.KWarning($"[KlothoNetworkService][HandleCatchupCompleteMessage] Dropped CatchupComplete from peerId={peerId} — no catch-up runs for it; further drops from this peer are counted, not logged");
+                SendStandInEnd(peerId, msg.PlayerId);
                 return;
             }
             info.CompletionReceived = true;
             info.FirstOwnTick = msg.FirstOwnTick;
             _logger?.KInformation($"[KlothoNetworkService][LateJoinCatchup] Guest catch-up ended: peerId={peerId}, playerId={msg.PlayerId}, firstOwnTick={msg.FirstOwnTick}, hostTick={_engine?.CurrentTick}, lastSentTick={info.LastSentTick}, catchupEndTick={info.CatchupEndTick}");
+            SendStandInEnd(peerId, msg.PlayerId);
         }
 
         private void HandleMatchAbortMessage(MatchAbortMessage msg)
@@ -1540,6 +1590,7 @@ namespace xpTURN.Klotho.Network
         public void Update()
         {
             HandleHeldReconnectRequests();
+            HandleHeldByConnection();
             _transport?.PollEvents();
             if (_inSessionReconnectCompletionPending)
                 CompleteInSessionReconnect();
@@ -1618,11 +1669,16 @@ namespace xpTURN.Klotho.Network
             }
         }
 
-        // A guest's smoothed round trip to the host, once it has the samples the smoother needs.
+        // A guest's round trip to the host, once it has the samples the smoother needs: the smoothed one, or the newest
+        // sample when that is shorter. The smoothed one trails a link that got faster by two samples or three, and a guest
+        // that reads its link longer than it is runs ahead of the host.
         internal bool TryGetHostRoundTripMs(out int rttMs)
         {
             rttMs = 0;
-            return _hostRttSmoother != null && _hostRttSmoother.TryGetSmoothedRtt(out rttMs);
+            if (_hostRttSmoother == null || !_hostRttSmoother.TryGetSmoothedRtt(out rttMs))
+                return false;
+            rttMs = Math.Min(rttMs, _hostRttSmoother.LatestRtt);
+            return true;
         }
 
         public void FlushSendQueue()
@@ -1641,6 +1697,13 @@ namespace xpTURN.Klotho.Network
 
         private void HandleDataReceived(int peerId, byte[] data, int length)
         {
+            if (_heldByConnection != null)
+            {
+                HandleHeldByConnection();
+                // The game left the room from a callback of one of them.
+                if (Phase == SessionPhase.Disconnected)
+                    return;
+            }
             if (_pendingPeers.Contains(peerId))
             {
                 // Pre-auth memory-amplification guard: reject an oversized first message before
@@ -1968,6 +2031,17 @@ namespace xpTURN.Klotho.Network
                     return;
                 }
 
+                // A reliable command more than MaxRollbackTicks behind the host's current tick would not run here: its
+                // rollback would run past the window. It is neither stored nor relayed, and its sequence number is not
+                // recorded, so the full state the guest takes next tells it to send the command again.
+                if (command is IReliableCommand && _engine != null
+                    && msg.Tick < _engine.CurrentTick - _simConfig.MaxRollbackTicks)
+                {
+                    _droppedPastWindowReliableCount++;
+                    CommandPool.Return(command);
+                    return;
+                }
+
                 // A reliable command at or below the sender's high-water sequence is one every buffer that has
                 // seen the original drops, so it is neither stored nor relayed: a peer that joined late has no
                 // high-water for the sender and would run it alone. An honest retry lands here, so the guest
@@ -2009,6 +2083,18 @@ namespace xpTURN.Klotho.Network
                 }
                 else
                     _maxCommandTickByPeer[fromPeerId] = msg.Tick;
+
+                // A guest the host has served a full state goes on from the served tick, and until its CatchupComplete
+                // arrives its commands for an earlier one were sent before it took that state. One that took the place
+                // of the empty command the host holds there would leave the state served behind the host's own. The host
+                // still hears from the guest.
+                if (!(command is ISystemCommand) && _lateJoinCatchups.TryGetValue(fromPeerId, out var servedCatchup)
+                    && !servedCatchup.CompletionReceived && msg.Tick < servedCatchup.ServedTick)
+                {
+                    NoteCommandHeard(command.PlayerId);
+                    CommandPool.Return(command);
+                    return;
+                }
 
                 // If the (tick, playerId) slot is sealed locally (host has already filled with
                 // an empty placeholder and chain advanced past it), suppress relay so other peers
@@ -2075,9 +2161,6 @@ namespace xpTURN.Klotho.Network
                 if (IsHost && (msg.TimingFlags & TIMING_FLAG_PROXY) == 0)
                 {
                     NoteCommandHeard(command.PlayerId);
-                    if (_lateJoinCatchups.TryGetValue(fromPeerId, out var catchup) && catchup.PlayerId == command.PlayerId
-                        && catchup.CompletionReceived)
-                        catchup.OwnCommandHeard = true;
                 }
                 OnRealCommandReceivedDuringPresumedDrop(command);
             }

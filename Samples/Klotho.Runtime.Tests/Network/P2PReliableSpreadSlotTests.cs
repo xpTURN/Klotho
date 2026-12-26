@@ -19,8 +19,9 @@ namespace xpTURN.Klotho.Network.Tests
     /// <summary>
     /// A peer-to-peer peer that issues more reliable commands for a tick in one frame than the per-tick cap. Those past
     /// the cap go to the next ticks with room, but the peer's slot stays at the first tick — its empty command or a slot
-    /// command issued before or after them — and every tick the reliable commands passed gets the peer's slot: every
-    /// peer verifies those ticks and runs each reliable command once, the host included, after a corrective reset too.
+    /// command issued after them, or one issued before them, which they begin a tick after — and every tick the reliable
+    /// commands passed gets the peer's slot: every peer verifies those ticks and runs each reliable command once, the
+    /// host included, after a corrective reset too.
     /// </summary>
     [TestFixture]
     public class P2PReliableSpreadSlotTests
@@ -38,6 +39,7 @@ namespace xpTURN.Klotho.Network.Tests
         static readonly FieldInfo SystemCommandsField = typeof(InputBuffer).GetField("_systemCommands", Priv);
         static readonly FieldInfo LastSentCmdTickField = typeof(KlothoEngine).GetField("_lastSentCmdTick", Priv);
         static readonly FieldInfo SentTickAtCorrectiveResetField = typeof(KlothoEngine).GetField("_sentTickAtCorrectiveReset", Priv);
+        static readonly FieldInfo AwaitsStandInEndField = typeof(KlothoEngine).GetField("_awaitsStandInEnd", BindingFlags.NonPublic | BindingFlags.Instance);
         static readonly MethodInfo TryCorrectiveResetMethod = typeof(KlothoEngine).GetMethod("TryCorrectiveReset", Priv);
 
         public enum Sender { G1, Host, LateJoinerAtCatchupEnd, LateJoinerFourFramesOn, LateJoinerPastItsJoinTick }
@@ -59,7 +61,7 @@ namespace xpTURN.Klotho.Network.Tests
         [SetUp]
         public void RequireReflectedMembers()
         {
-            foreach (var field in new[] { InputBufferField, SystemCommandsField, LastSentCmdTickField, SentTickAtCorrectiveResetField })
+            foreach (var field in new[] { InputBufferField, SystemCommandsField, LastSentCmdTickField, SentTickAtCorrectiveResetField, AwaitsStandInEndField })
                 Assert.IsNotNull(field, "a reflected field is missing");
             Assert.IsNotNull(TryCorrectiveResetMethod, "a reflected method is missing");
         }
@@ -129,8 +131,9 @@ namespace xpTURN.Klotho.Network.Tests
                 _h.Tick();
         }
 
-        // A late joiner whose link has a delay, `framesOn` frames after its catch-up ended.
-        TestPeer JoinLate(int framesOn)
+        // A late joiner whose link has a delay, `framesOn` frames after its catch-up ended, or with a slot command after its
+        // wait for the end of the host's stand-ins.
+        TestPeer JoinLate(int framesOn, Order order)
         {
             var late = _h.ConnectLateJoinGuest(new TestTransport(), insideConnectionCallback: false, deterministicHash: false);
             late.Transport.LinkLatencyFrames = LateJoinerLinkFrames;
@@ -146,19 +149,28 @@ namespace xpTURN.Klotho.Network.Tests
             }
             Assert.IsTrue(caughtUp, "precondition: the late joiner's catch-up ended");
             Assert.GreaterOrEqual(_lateJoinTick, 0, "precondition: the host placed the late joiner's join");
+            if (order != Order.ReliablesOnly)
+            {
+                Assert.IsTrue((bool)AwaitsStandInEndField.GetValue(late.Engine), "precondition: the late joiner awaited the end of the host's stand-ins");
+                for (int i = 0; i < CatchupWaitFrames && (bool)AwaitsStandInEndField.GetValue(late.Engine); i++)
+                    Run(1);
+                Assert.IsFalse((bool)AwaitsStandInEndField.GetValue(late.Engine), "precondition: the late joiner's wait ended");
+            }
             Run(framesOn);
             return late;
         }
 
-        TestPeer SenderPeer(Sender sender)
+        // With a slot command of its own a late joiner issues once the host has told it the last tick it stood in for: its
+        // engine takes system commands only before that.
+        TestPeer SenderPeer(Sender sender, Order order)
         {
             switch (sender)
             {
                 case Sender.G1: return G1;
                 case Sender.Host: return Host;
-                case Sender.LateJoinerAtCatchupEnd: return JoinLate(0);
-                case Sender.LateJoinerFourFramesOn: return JoinLate(4);
-                default: return JoinLate(20);
+                case Sender.LateJoinerAtCatchupEnd: return JoinLate(0, order);
+                case Sender.LateJoinerFourFramesOn: return JoinLate(4, order);
+                default: return JoinLate(20, order);
             }
         }
 
@@ -183,6 +195,7 @@ namespace xpTURN.Klotho.Network.Tests
             public TestPeer Sender;
             public List<(int tick, int seq)> Reliables;
             public int FirstTick;
+            public int FirstReliableTick;
             public int LastTick;
             public int SlotCommandTick = int.MinValue;
             public bool SlotCommandBeforeReliables;
@@ -199,7 +212,7 @@ namespace xpTURN.Klotho.Network.Tests
         Outcome Overflow(Sender sender, int cap, int count, Order order)
         {
             Start();
-            var peer = SenderPeer(sender);
+            var peer = SenderPeer(sender, order);
             SetCap(cap);
             var made = new List<(int Tick, int SequenceNumber)>();
             var outcome = new Outcome
@@ -239,7 +252,8 @@ namespace xpTURN.Klotho.Network.Tests
             Run(1);
             Assert.AreEqual(count, made.Count, "precondition: the reliable commands were issued");
             outcome.Reliables = made.Select(m => (m.Tick, m.SequenceNumber)).ToList();
-            outcome.FirstTick = made.Min(m => m.Tick);
+            outcome.FirstReliableTick = made.Min(m => m.Tick);
+            outcome.FirstTick = order == Order.SlotFirst ? outcome.SlotCommandTick : outcome.FirstReliableTick;
             outcome.LastTick = made.Max(m => m.Tick);
             outcome.FirstTickSlotType = HoldsSlot(peer, outcome.FirstTick)
                 ? Buffer(peer.Engine).GetCommand(outcome.FirstTick, peer.LocalPlayerId).GetType().Name
@@ -263,7 +277,8 @@ namespace xpTURN.Klotho.Network.Tests
             }
         }
 
-        // The ticks the sender's slot must cover: the first tick of the reliable commands and every tick they passed.
+        // The ticks the sender's slot must cover: the slot command's when it went out before the reliable commands, else
+        // the first tick of the reliable commands, and every tick they passed.
         static IEnumerable<int> SlotTicks(Outcome outcome)
             => Enumerable.Range(outcome.FirstTick, Math.Max(1, outcome.LastTick - outcome.FirstTick));
 
@@ -295,12 +310,12 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         // The sender's spread, and for a late joiner where its first tick lies against its join tick.
-        void AssertSpreadPreconditions(Sender sender, Outcome outcome, int minTicks)
+        void AssertSpreadPreconditions(Sender sender, Outcome outcome, int minTicks, Order order)
         {
-            Assert.GreaterOrEqual(outcome.LastTick - outcome.FirstTick + 1, minTicks, "precondition: the reliable commands spread over that many ticks");
-            if (sender == Sender.LateJoinerAtCatchupEnd || sender == Sender.LateJoinerFourFramesOn)
+            Assert.GreaterOrEqual(outcome.LastTick - outcome.FirstReliableTick + 1, minTicks, "precondition: the reliable commands spread over that many ticks");
+            if (order == Order.ReliablesOnly && (sender == Sender.LateJoinerAtCatchupEnd || sender == Sender.LateJoinerFourFramesOn))
                 Assert.AreEqual(_lateJoinTick, outcome.FirstTick, "precondition: the reliable commands began at the late joiner's join tick");
-            else if (sender == Sender.LateJoinerPastItsJoinTick)
+            else if (sender != Sender.G1 && sender != Sender.Host)
                 Assert.Greater(outcome.FirstTick, _lateJoinTick, "precondition: the reliable commands began past the late joiner's join tick");
         }
 
@@ -348,7 +363,7 @@ namespace xpTURN.Klotho.Network.Tests
         public void ReliablesPastTheTickCapIssuedBeforeTheSlot_LeaveTheSendersSlotAtTheirFirstTick(Sender sender, int cap, int count)
         {
             var outcome = Overflow(sender, cap, count, Order.ReliablesOnly);
-            AssertSpreadPreconditions(sender, outcome, 2);
+            AssertSpreadPreconditions(sender, outcome, 2, Order.ReliablesOnly);
             Assert.IsFalse(outcome.HeldFirstTickRightAfterTheReliables, "precondition: the reliable commands went out before the sender's slot");
 
             AssertSlotsAtTheReliablesTicks(outcome);
@@ -359,11 +374,11 @@ namespace xpTURN.Klotho.Network.Tests
         public void ReliablesSpreadOverThreeTicks_LeaveTheSendersSlotOnEveryTickTheyPassed(Sender sender, int cap, int count, Order order)
         {
             var outcome = Overflow(sender, cap, count, order);
-            AssertSpreadPreconditions(sender, outcome, 3);
+            AssertSpreadPreconditions(sender, outcome, 3, order);
             if (order == Order.SlotFirst)
             {
                 Assert.IsTrue(outcome.SlotCommandBeforeReliables, "precondition: the slot command went out before the reliable commands");
-                Assert.AreEqual(outcome.FirstTick, outcome.SlotCommandTick, "precondition: the slot command took the reliable commands' first tick");
+                Assert.AreEqual(outcome.SlotCommandTick + 1, outcome.FirstReliableTick, "the reliable commands began at the tick after the slot command's");
             }
             else
                 Assert.IsFalse(outcome.HeldFirstTickRightAfterTheReliables, "precondition: the reliable commands went out before the sender's slot");
@@ -376,7 +391,7 @@ namespace xpTURN.Klotho.Network.Tests
         public void ASlotCommandIssuedAfterReliablesPastTheTickCap_StaysAtTheirFirstTick(Sender sender, int cap, int count)
         {
             var outcome = Overflow(sender, cap, count, Order.SlotAfter);
-            AssertSpreadPreconditions(sender, outcome, 2);
+            AssertSpreadPreconditions(sender, outcome, 2, Order.SlotAfter);
             Assert.IsFalse(outcome.HeldFirstTickRightAfterTheReliables, "precondition: the reliable commands went out before the slot command");
 
             Assert.AreEqual(outcome.FirstTick, outcome.SlotCommandTick, "the slot command took the reliable commands' first tick");
@@ -391,15 +406,16 @@ namespace xpTURN.Klotho.Network.Tests
             var outcome = Overflow(sender, cap, count, order);
             if (count > cap)
             {
-                AssertSpreadPreconditions(sender, outcome, 2);
+                AssertSpreadPreconditions(sender, outcome, 2, order);
                 Assert.IsTrue(outcome.SlotCommandBeforeReliables, "precondition: the slot command went out before the reliable commands");
             }
             else
-                Assert.AreEqual(outcome.FirstTick, outcome.LastTick, "precondition: the reliable commands fit one tick");
+                Assert.AreEqual(outcome.FirstReliableTick, outcome.LastTick, "precondition: the reliable commands fit one tick");
 
             if (order != Order.ReliablesOnly)
             {
-                Assert.AreEqual(outcome.FirstTick, outcome.SlotCommandTick, "the slot command took the reliable commands' first tick");
+                int first = order == Order.SlotFirst ? outcome.SlotCommandTick + 1 : outcome.SlotCommandTick;
+                Assert.AreEqual(first, outcome.FirstReliableTick, "the reliable commands began at the slot command's tick, or the next one when it went out first");
                 Assert.AreEqual(nameof(ReliableSpreadSlotCommand), outcome.FirstTickSlotType, "the sender's slot at that tick is the slot command");
             }
             AssertSlotsAtTheReliablesTicks(outcome);
@@ -452,6 +468,120 @@ namespace xpTURN.Klotho.Network.Tests
             }
             AssertSlotsAtTheReliablesTicks(outcome);
             AssertEveryPeerFollowsAndRunsEachReliableOnce(outcome);
+        }
+
+        // A reliable command that goes out as a tick ends, as the tracker's retry does, holds no slot at its tick; the
+        // extra delay rises before the next tick, whose command goes past that tick.
+        [Test]
+        public void ARiseInTheDelayRightAfterAReliable_LeavesTheSendersSlotAtItsTick([Values(Sender.G1, Sender.Host)] Sender sender, [Values(1, 4)] int rise)
+        {
+            Start();
+            var peer = SenderPeer(sender, Order.ReliablesOnly);
+            var outcome = new Outcome
+            {
+                Sender = peer,
+                DisconnectsBefore = Host.Transport.DisconnectPeerCallCount,
+                PastDropsBefore = Host.NetworkService.DroppedPastReliableCount,
+            };
+            var made = new List<(int Tick, int SequenceNumber)>();
+            peer.Engine.OnTickExecuted += tick =>
+            {
+                if (made.Count == 0)
+                    IssueReliables(peer, 1, made);
+            };
+            Run(1);
+            Assert.AreEqual(1, made.Count, "precondition: the reliable command was issued");
+            outcome.Reliables = made.Select(m => (m.Tick, m.SequenceNumber)).ToList();
+            outcome.FirstTick = outcome.LastTick = made[0].Tick;
+            Assert.IsFalse(HoldsSlot(peer, outcome.FirstTick), "precondition: the sender's slot at the reliable command's tick was open");
+
+            peer.Engine.ApplyExtraDelay(rise, ExtraDelaySource.DynamicPush);
+            for (int i = 0; i < SlotWatchFrames; i++)
+            {
+                Run(1);
+                SampleSlots(outcome);
+            }
+            Run(AfterOverflowFrames);
+
+            AssertSlotsAtTheReliablesTicks(outcome);
+            AssertEveryPeerFollowsAndRunsEachReliableOnce(outcome);
+        }
+
+        // Two reliable commands with the extra delay dropping between them, the first as a tick ends and the second before
+        // the next tick's command: the second goes no lower than the first, whose slot is still open, and the host drops
+        // neither.
+        [Test]
+        public void ADropInTheDelayBetweenTwoReliables_LeavesTheSecondNoLowerThanTheFirst([Values(1, 4, 8)] int link, [Values(2, 8)] int delay)
+        {
+            Start();
+            G1.Transport.LinkLatencyFrames = link;
+            foreach (var peer in _peers)
+                peer.Engine.ApplyExtraDelay(delay, ExtraDelaySource.DynamicPush);
+            Run(30);
+            var outcome = new Outcome
+            {
+                Sender = G1,
+                DisconnectsBefore = Host.Transport.DisconnectPeerCallCount,
+                PastDropsBefore = Host.NetworkService.DroppedPastReliableCount,
+            };
+            var made = new List<(int Tick, int SequenceNumber)>();
+            G1.Engine.OnTickExecuted += tick =>
+            {
+                if (made.Count == 0)
+                    IssueReliables(G1, 1, made);
+            };
+            G1.Engine.OnPreTick += tick =>
+            {
+                if (made.Count == 1)
+                    IssueReliables(G1, 1, made);
+            };
+            Run(1);
+            Assert.AreEqual(1, made.Count, "precondition: the first reliable command was issued");
+            Assert.IsFalse(HoldsSlot(G1, made[0].Tick), "precondition: g1's slot at its tick was open");
+            foreach (var peer in _peers)
+                peer.Engine.ApplyExtraDelay(0, ExtraDelaySource.DynamicPush);
+            Run(1);
+            Assert.AreEqual(2, made.Count, "precondition: the second reliable command was issued");
+            outcome.Reliables = made.Select(m => (m.Tick, m.SequenceNumber)).ToList();
+            Run(AfterOverflowFrames);
+
+            Assert.GreaterOrEqual(made[1].Tick, made[0].Tick, "the second reliable command's tick");
+            AssertEveryPeerFollowsAndRunsEachReliableOnce(outcome);
+        }
+
+        // The extra delay rises after the game starts and before the peer's first command: the ticks that command skips
+        // past the input-delay window the engine filled at the start get the peer's slot too.
+        [Test]
+        public void ARiseInTheDelayBeforeTheFirstCommand_LeavesNoTickOpen([Values(Sender.G1, Sender.Host)] Sender sender, [Values(1, 4)] int rise)
+        {
+            TestTransport.Reset();
+            StreamPool.Clear();
+            _log = new LogCapture();
+            _h = new KlothoTestHarness(_log);
+            _h.CreateHost(4);
+            _h.AddGuest();
+            _h.AddGuest();
+            var raising = sender == Sender.Host ? Host : G1;
+            bool raised = false;
+            bool hadSent = true;
+            raising.Engine.OnGameStart += () =>
+            {
+                raised = true;
+                hadSent = LastSentCmdTick(raising) >= 0;
+                raising.Engine.ApplyExtraDelay(rise, ExtraDelaySource.DynamicPush);
+            };
+            _h.StartPlaying();
+            foreach (var peer in _h.AllPeers)
+                Watch(peer);
+            Run(AfterOverflowFrames);
+
+            Assert.IsTrue(raised, "precondition: the game started");
+            Assert.IsFalse(hadSent, "precondition: the delay rose before the peer's first command");
+            foreach (var peer in _peers)
+            {
+                Assert.GreaterOrEqual(peer.Engine.LastVerifiedTick, Host.Engine.CurrentTick - FollowSlackTicks - rise, $"player {peer.LocalPlayerId} follows the host");
+                Assert.AreEqual(0, _desyncs[peer], $"player {peer.LocalPlayerId} saw no desync");
+            }
         }
 
         // A corrective reset, then an overflow: G1 issues in its reset callback, the host right after the reset, and in the

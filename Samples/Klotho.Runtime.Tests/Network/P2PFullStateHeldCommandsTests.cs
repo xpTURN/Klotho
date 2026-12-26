@@ -300,13 +300,12 @@ namespace xpTURN.Klotho.Network.Tests
         // ── Late join ──
 
         // The players' input reaches InputDelay + extra delay ticks ahead; past LateJoinDelayTicks it lies beyond
-        // the join tick.
-        [TestCase(8, 10)]
-        [TestCase(2, 4)]
+        // the join tick. The host places a join past its own slots, so only the guests' delay is raised.
+        [TestCase(10, 10)]
+        [TestCase(4, 4)]
         public void ALateJoiner_FollowsTheHost_WhenThePlayersLeadReachesPastTheJoinTick(int extraDelay, int lateJoinDelayTicks)
         {
             Start(lateJoinDelayTicks);
-            SetExtraDelay(Host, extraDelay);
             SetExtraDelay(G1, extraDelay);
             SetExtraDelay(G2, extraDelay);
             Run(30);
@@ -321,13 +320,14 @@ namespace xpTURN.Klotho.Network.Tests
             AssertNoErrors();
         }
 
+        // The host's own slots stop a tick short of the join tick.
         [Test]
         public void ALateJoiner_KeepsItsJoinTick_WhenThePlayersLeadStopsAtIt()
         {
             Start(lateJoinDelayTicks: 10);
-            SetExtraDelay(Host, 7);
-            SetExtraDelay(G1, 7);
-            SetExtraDelay(G2, 7);
+            SetExtraDelay(Host, 6);
+            SetExtraDelay(G1, 8);
+            SetExtraDelay(G2, 8);
             Run(30);
 
             int hostTick = Host.Engine.CurrentTick;

@@ -310,6 +310,10 @@ namespace xpTURN.Klotho.Network
                 return;
             }
 
+            // The attempt of a reconnect that has failed came up late: the session is over for this peer.
+            if (_reconnectState == ReconnectState.Failed)
+                return;
+
             _lateJoinState = LateJoinState.WaitingForAccept;
             _playerJoinMessageCache.DeviceId = GetDeviceId();
             _logger?.KInformation($"[KlothoNetworkService][HandleConnected] Normal mode: sending PlayerJoinMessage (deviceId='{_playerJoinMessageCache.DeviceId}')");
@@ -333,10 +337,12 @@ namespace xpTURN.Klotho.Network
                 _reconnectState = ReconnectState.WaitingForTransport;
                 _reconnectStartTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 _reconnectRetryCount = 0;
+                _hostRttSmoother = null;
                 OnReconnecting?.Invoke();
+                EndStandInEndWaitOnLinkLoss();
                 _engine?.PauseForReconnect();
             }
-            else
+            else if (!IsReconnecting)
             {
                 if (_lateJoinState != LateJoinState.None)
                 {

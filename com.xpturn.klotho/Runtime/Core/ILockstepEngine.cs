@@ -292,6 +292,8 @@ namespace xpTURN.Klotho.Core
         /// Used by recovery paths (e.g. LateJoin spawn cmd PastTick reject loop) to add lead margin
         /// for specific commands without changing the global InputDelayTicks. A peer-to-peer engine ignores it:
         /// no peer would fill the ticks the lead skips, so the session's verified tick would stop at the first of them.
+        /// It places a system command (<c>ISystemCommand</c>) at a tick after the last one the local player's input has
+        /// gone out for.
         /// </summary>
         void InputCommand(ICommand command, int extraDelay = 0);
 
@@ -314,7 +316,9 @@ namespace xpTURN.Klotho.Core
         /// <para>
         /// In peer-to-peer play a reliable command (<c>IReliableCommand</c>) whose tick already holds
         /// <c>KlothoNetworkService.MaxReliableCommandsPerTick</c> of the local player's reliable commands is placed
-        /// on the next tick, and each retry carries the sequence number of the first send.
+        /// on the next tick, and one issued after the local player's input for its tick has gone out is placed on the
+        /// tick after that input's. Each retry carries the sequence number of the first send. A guest holds one issued
+        /// while it awaits a full state, of a resync or of a reconnect, and sends it once it goes on from that state.
         /// </para>
         /// </summary>
         IReliableCommandHandle IssueOnce(Func<ICommand> commandFactory, ReliabilityPolicy policy = null);
@@ -610,11 +614,17 @@ namespace xpTURN.Klotho.Core
 
         /// <summary>
         /// Injects a confirmed command into the input buffer. Used in spectator mode and during Late Join catchup.
+        /// A peer-to-peer guest does not verify the command's tick on it: <see cref="ConfirmCatchupTick"/> does, once
+        /// every command of the tick is in.
         /// </summary>
         void ReceiveConfirmedCommand(ICommand command);
 
         void StartCatchingUp();
         void StopCatchingUp();
+        /// <summary>
+        /// Ends a tick of the host's confirmed inputs: every command of the tick has been given to
+        /// <see cref="ReceiveConfirmedCommand"/>. A peer-to-peer guest advances its verified ticks here.
+        /// </summary>
         void ConfirmCatchupTick(int tick);
         event Action OnCatchupComplete;
 

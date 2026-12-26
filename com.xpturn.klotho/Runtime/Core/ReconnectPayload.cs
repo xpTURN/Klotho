@@ -28,6 +28,14 @@ namespace xpTURN.Klotho.Core
         public int FullStateNewestHeldTick { get; set; } = int.MinValue;
 
         /// <summary>
+        /// The newest sequence number of this player's reliable commands the host has taken, from the full state
+        /// response (FullStateResponseMessage.NewestReliableSequence). The reconnecting peer numbers its own from the one
+        /// after it: every peer drops a sequence number the app already used before it restarted. -1 when none was taken
+        /// and when not carried.
+        /// </summary>
+        public int FullStateNewestReliableSequence { get; set; } = -1;
+
+        /// <summary>
         /// The reconnecting player's join tick when it joined late, from the host's accept
         /// (ReconnectAcceptMessage.JoinTick). The reconnecting peer sends none of its commands for an earlier tick and
         /// takes none, as a late joiner does before its join tick. int.MinValue for a player that joined at the start

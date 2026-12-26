@@ -308,6 +308,7 @@ namespace xpTURN.Klotho.Network.Tests
             [Values(6, 10, 16)] int linkLatencyFrames)
         {
             Start(Sim.ParticipantsHashed, framesBeforeTheLateJoiner: framesBeforeTheLateJoiner);
+            _h.DropMessagesBeforeBuild = true;
             var late = ConnectLateJoiner(insideConnectionCallback: false, linkLatencyFrames);
             int joinTick = FindJoinTick(Host.Engine, late.LocalPlayerId);
             int checkTick = (joinTick + DefaultSyncCheckInterval - 1) / DefaultSyncCheckInterval * DefaultSyncCheckInterval;
@@ -386,6 +387,7 @@ namespace xpTURN.Klotho.Network.Tests
             int framesAfterCatchUp = linkLatencyFrames == 8 ? 4 : 0;
             Start(Sim.ReliableCommandsHashed, syncCheckInterval: 1, guestLinkLatencyFrames: guestLinkLatencyFrames,
                 forwardGuestBroadcasts: forwardGuestBroadcasts);
+            _h.DropMessagesBeforeBuild = true;
             var late = ConnectLateJoiner(insideConnectionCallback: false, linkLatencyFrames);
             RunUntilTheCatchUpEnds(late);
             Run(framesAfterCatchUp);
@@ -436,6 +438,7 @@ namespace xpTURN.Klotho.Network.Tests
             [Values(6, 10, 16)] int linkLatencyFrames)
         {
             Start(Sim.ParticipantsHashed, framesBeforeTheLateJoiner: framesBeforeTheLateJoiner);
+            _h.DropMessagesBeforeBuild = true;
             var late = ConnectLateJoiner(insideConnectionCallback: false, linkLatencyFrames);
             var serializer = new MessageSerializer();
             var hashesByTick = new Dictionary<int, int>();

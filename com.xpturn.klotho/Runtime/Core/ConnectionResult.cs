@@ -92,5 +92,45 @@ namespace xpTURN.Klotho.Core
         /// </summary>
         public byte[] RosterEntitlementData { get; set; }
         public System.Collections.Generic.List<int> RosterEntitlementLengths { get; set; }
+
+        // What the transport delivers between the connection's completion and the service made from this result.
+        private System.Collections.Generic.List<(int peerId, byte[] data)> _held;
+        private bool _holding;
+
+        internal void StartHolding()
+        {
+            _holding = true;
+            Transport.OnDataReceived += Hold;
+            Transport.OnDisconnected += StopHolding;
+            Transport.OnConnected += StopHoldingOnConnect;
+        }
+
+        private void Hold(int peerId, byte[] data, int length)
+        {
+            // A ping answered late would read as a long round trip.
+            if (length > 0 && data[0] == (byte)Network.NetworkMessageType.Ping)
+                return;
+            var copy = new byte[length];
+            System.Array.Copy(data, copy, length);
+            (_held ??= new System.Collections.Generic.List<(int, byte[])>()).Add((peerId, copy));
+        }
+
+        private void StopHolding(Network.DisconnectReason reason) => TakeHeld();
+        private void StopHoldingOnConnect() => TakeHeld();
+
+        // Ends the holding and hands over what was held; null when nothing was.
+        internal System.Collections.Generic.List<(int peerId, byte[] data)> TakeHeld()
+        {
+            if (_holding)
+            {
+                _holding = false;
+                Transport.OnDataReceived -= Hold;
+                Transport.OnDisconnected -= StopHolding;
+                Transport.OnConnected -= StopHoldingOnConnect;
+            }
+            var held = _held;
+            _held = null;
+            return held;
+        }
     }
 }

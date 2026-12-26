@@ -246,14 +246,15 @@ namespace xpTURN.Klotho.Core
             // resyncOnDeepRollback: a rollback target below the snapshot-ring window falls back to
             // FullStateResync; the command is seated first so resync's buffer Clear disposes it
             // (no separate pool Return — it is buffer-owned once stored). A command for a tick before its
-            // player's join tick is not taken, as on arrival.
+            // player's join tick is not taken, as on arrival. Unlike an arrival it does not advance the
+            // verified chain: the tick's system commands may still follow (ConfirmCatchupTick).
             if (IsBeforeJoinTick(command))
             {
                 CommandPool.Return(command);
                 return;
             }
             // The host sends a command of its own to every connected peer as it issues it, and a peer being caught
-            // up gets it again in the host's batches. The buffer drops a second reliable command or join, but not
+            // up gets it again in the host's batches. The buffer drops a join or a reliable command it holds, but not
             // another system command, so a copy that matches one this peer already holds for the tick is dropped
             // here.
             if (MatchesHeldCatchupCopy(command))
@@ -262,9 +263,9 @@ namespace xpTURN.Klotho.Core
                 return;
             }
             int systemCommandsBefore = SystemCommandCountBefore(command);
-            var storeResult = _inputBuffer.AddCommandChecked(command);
+            var storeResult = _inputBuffer.AddCommandChecked(command, confirmed: true);
             RollBackForLateSystemCommand(command, systemCommandsBefore, resyncOnDeepRollback: true);
-            ReconcileConfirmedAgainstPrediction(command, storeResult, resyncOnDeepRollback: true);
+            ReconcileConfirmedAgainstPrediction(command, storeResult, resyncOnDeepRollback: true, advanceChain: false);
         }
 
         // The catchup copies of a tick's host system commands that are neither reliable nor a join are matched,

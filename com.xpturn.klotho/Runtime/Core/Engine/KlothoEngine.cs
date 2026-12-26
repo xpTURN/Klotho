@@ -108,6 +108,10 @@ namespace xpTURN.Klotho.Core
         // Sentinel int.MinValue: no prev cmd. First cmd trivially passes (targetTick > int.MinValue + 1).
         private int _lastSentCmdTick = int.MinValue;
 
+        // The last tick up to which this peer has put a command in each of its slots, or int.MinValue: the forward gap
+        // fill starts after it. A system command holds no slot, so it moves _lastSentCmdTick and not this.
+        private int _lastOwnSlotTick = int.MinValue;
+
         // _lastSentCmdTick as it was when this peer last applied a corrective reset, or the newest tick at which the
         // host held this peer's command when this peer last applied a full state that cleared its inputs, or -1. While
         // the two are equal nothing has been sent since the reset.
@@ -125,9 +129,18 @@ namespace xpTURN.Klotho.Core
 
         // Last tick of the empty commands the network service sends for a late joiner when its catchup ends, or
         // int.MinValue. They do not pass through InputCommand, so _lastSentCmdTick stays below them and keeps
-        // marking a peer that has sent no command of its own; the monotonic clamp and the forward gap fill go on
-        // from the larger of the two. A full state that clears the buffer clears it.
+        // marking a peer that has sent no command of its own; the monotonic clamp goes on from the larger of the two,
+        // and the forward gap fill from the larger of this and _lastOwnSlotTick. A full state that clears the buffer
+        // clears it.
         private int _lateJoinPrefillEndTick = int.MinValue;
+
+        // While this guest waits for the end of the host's stand-ins for it, the network service fills its slots with
+        // empty commands and InputCommand takes system commands only (BeginStandInEndWait · EndStandInEndWait).
+        private bool _awaitsStandInEnd;
+
+        // The earliest tick of this peer's own commands after such a wait, or int.MinValue. A full state that clears the
+        // buffer clears it.
+        private int _ownCommandFloorTick = int.MinValue;
 
         // [Metrics][LagReductionLatency] tracker — measures actual clamp resolution time after
         // an ApplyExtraDelay decrease. Cleared after the first non-clamped InputCommand following the decrease.
@@ -1224,6 +1237,7 @@ namespace xpTURN.Klotho.Core
                     _inputBuffer.AddCommand(empty);
                 }
             }
+            _lastOwnSlotTick = _simConfig.InputDelayTicks - 1;
 
             // Initial entity creation must run before SaveSnapshot(0) so it is included in the snapshot.
             // Skipped on SD client: the authoritative initial state arrives via Initial FullState
@@ -1497,11 +1511,21 @@ namespace xpTURN.Klotho.Core
             // exact symptom the parking exists to remove. The pair is not fused.
             PublishPendingResyncDeltas();
 
+            (_networkService as KlothoNetworkService)?.UpdateStandInEndWait(deltaTime);
+
             // During Resync, halt tick progression and only check the timeout.
             if (_resyncState == ResyncState.Requested)
             {
                 CheckResyncTimeout(deltaTime);
                 return;
+            }
+
+            ReleaseHeldReliableCommands(deltaTime);
+
+            if (_pendingLateJoinActivation && !_awaitsStandInEnd)
+            {
+                _pendingLateJoinActivation = false;
+                _viewCallbacks?.OnLateJoinActivated(this);
             }
 
             bool followTick = TakeFollowWindowTick(deltaTime);
@@ -1526,7 +1550,7 @@ namespace xpTURN.Klotho.Core
             // If ahead of remote peers, trim accumulated time to slow progression.
             if (_timeSyncEnabled)
             {
-                int waitFrames = _timeSync.RecommendWaitFrames(requireIdleInput: true);
+                int waitFrames = MayThrottle() ? _timeSync.RecommendWaitFrames(requireIdleInput: true) : 0;
                 if (waitFrames > 0 && !_throttleNeedsTick)
                 {
                     if (_throttleBudget <= 0)
@@ -1652,8 +1676,14 @@ namespace xpTURN.Klotho.Core
                 // and the SD send path's DroppedDuplicate suppression is the residual runtime backstop.)
                 // A late joiner sends nothing for a slot before its join tick (the command floor): no peer runs one,
                 // and the floor would lift the empty onto the join tick ahead of the joiner's first input.
+                // While this guest waits for the end of the host's stand-ins the network service fills the slot: a
+                // frame may run several ticks, and InputCommand takes no empty command then.
                 int autoInjectTick = Math.Max(inputTick + RecommendedExtraDelay, _lastSentCmdTick);
-                if (!pauseGraceFired && autoInjectTick >= _lateJoinCommandFloorTick
+                if (_awaitsStandInEnd)
+                {
+                    (_networkService as KlothoNetworkService)?.FillWaitingSlots();
+                }
+                else if (!pauseGraceFired && autoInjectTick >= _lateJoinCommandFloorTick
                     && !_inputBuffer.HasCommandForTick(autoInjectTick, LocalPlayerId))
                 {
                     var empty = CommandPool.Get<EmptyCommand>();
@@ -1768,9 +1798,33 @@ namespace xpTURN.Klotho.Core
 
         internal void SetLateJoinPrefillEnd(int tick) => _lateJoinPrefillEndTick = tick;
 
+        internal void BeginStandInEndWait() => _awaitsStandInEnd = true;
+
+        // This peer's own commands start at the tick after prefillEnd.
+        internal void EndStandInEndWait(int prefillEnd)
+        {
+            _awaitsStandInEnd = false;
+            _lateJoinPrefillEndTick = prefillEnd;
+            _ownCommandFloorTick = prefillEnd + 1;
+        }
+
+        internal void CancelStandInEndWait() => _awaitsStandInEnd = false;
+
         internal int CountSystemCommands(int tick, int playerId) => _inputBuffer.CountSystemCommands(tick, playerId);
 
+        // The system commands the input buffer holds for tick — its own list, not a copy — or null when there are none.
+        // They come by player and sequence number, the order in which a peer takes them.
+        internal List<ICommand> SystemCommandsAt(int tick)
+        {
+            var held = _inputBuffer.SystemCommandsAt(tick);
+            if (held != null)
+                OrderSystemCommandsByPlayerAndSequence(held);
+            return held;
+        }
+
         internal bool IsReliableDuplicate(int playerId, int sequenceNumber) => _inputBuffer.IsReliableDuplicate(playerId, sequenceNumber);
+
+        internal int NewestReliableSequenceOf(int playerId) => _inputBuffer.NewestReliableSequenceOf(playerId);
 
         // The latest tick the input buffer holds a command for.
         internal int NewestBufferedTick => _inputBuffer.NewestTick;
@@ -1778,8 +1832,8 @@ namespace xpTURN.Klotho.Core
         // The newest tick at which the input buffer holds playerId's command, or int.MinValue.
         internal int NewestBufferedTickOf(int playerId) => _inputBuffer.NewestTickOf(playerId);
 
-        // The tick of the last command this peer sent of its own, or int.MinValue.
-        internal int LastSentCommandTick => _lastSentCmdTick;
+        // The last tick up to which this peer has filled its own slots, or int.MinValue.
+        internal int LastOwnSlotTick => _lastOwnSlotTick;
 
         // An unsealed empty command at (tick, playerId), which a real input of that player replaces on arrival.
         internal bool HoldsUnsealedEmpty(int tick, int playerId)
@@ -1888,6 +1942,28 @@ namespace xpTURN.Klotho.Core
             if (_simConfig.Mode != NetworkMode.ServerDriven)
                 extraDelay = 0;
 
+            if (command is IReliableCommand ownReliable)
+            {
+                if (_holdsOwnReliableCommands && !ReferenceEquals(command, _releasedReliableCommand))
+                {
+                    HoldReliableCommand(command);
+                    return;
+                }
+                _releasedReliableCommand = null;
+                if (ownReliable.SequenceNumber <= _hostReliableSequence)
+                {
+                    CommandPool.Return(command);
+                    return;
+                }
+            }
+
+            // The host may still be standing in for this guest at the ticks this input would go to.
+            if (_awaitsStandInEnd && !(command is ISystemCommand))
+            {
+                CommandPool.Return(command);
+                return;
+            }
+
             // Target tick reflecting input delay. In ServerDriven, extraDelay adds per-command lead margin
             // (used by recovery paths — e.g. spawn cmd PastTick reject escalation).
             // RecommendedExtraDelay compensates LateJoin/Reconnect catchup gap and mid-match RTT shifts.
@@ -1922,6 +1998,10 @@ namespace xpTURN.Klotho.Core
                     targetTick = _lateJoinCommandFloorTick;
                 }
 
+                // The host's stand-ins and this peer's own empty commands hold the ticks below it.
+                if (targetTick < _ownCommandFloorTick)
+                    targetTick = _ownCommandFloorTick;
+
                 // Prevent non-monotonic cmd.Tick when RecommendedExtraDelay decreases on Reconnect / mid-match.
                 // Applied after fault injection to keep production-ordering invariant in fault tests.
                 // Strict-less-than: same-tick multiple cmds are legal in lockstep, so equal targetTick passes through.
@@ -1953,12 +2033,24 @@ namespace xpTURN.Klotho.Core
                     targetTick = clamped;
                 }
 
+                int slotTick = targetTick;
+
+                // Peer-to-peer: a system command goes to a tick after the last one this peer has filled its slot at. A
+                // peer verifies a tick as soon as it holds every player's slot there, and the transport keeps the order
+                // of what this peer sends, so a system command that goes out before its tick's slot is there when any
+                // peer verifies that tick.
+                if (command is ISystemCommand && _networkService is KlothoNetworkService)
+                {
+                    int filledThrough = Math.Max(_lastOwnSlotTick, _lateJoinPrefillEndTick);
+                    if (targetTick <= filledThrough)
+                        targetTick = filledThrough + 1;
+                }
+
                 // Peer-to-peer: the host keeps at most MaxReliableCommandsPerTick reliable commands per tick from
                 // a guest. The clamp above and the late-join floor pile commands from several frames on one tick,
                 // so a reliable command that finds its tick full goes to the next tick that has room. Only the command
                 // moves: this peer's slot stays at the tick before the move, which the forward gap fill and the last
                 // sent tick below use.
-                int slotTick = targetTick;
                 if (command is IReliableCommand spreadReliable && _networkService is KlothoNetworkService p2pService)
                 {
                     int reliableCap = p2pService.MaxReliableCommandsPerTick;
@@ -1974,11 +2066,13 @@ namespace xpTURN.Klotho.Core
                 // forward leaving the in-between ticks with no local cmd. Subsequent frames target
                 // later ticks and never revisit the gap, so the chain stalls at the first missing
                 // tick. Emit empty cmds across the gap to keep the chain unbroken. Outside ServerDriven
-                // extraDelay is 0, so the fill reaches the tick before the slot.
-                if (_simConfig.Mode != NetworkMode.ServerDriven && sentTick >= 0)
+                // extraDelay is 0, so the fill reaches the tick before the slot. It starts after the last slot this
+                // peer filled, which may lie below the last sent tick: a system command leaves its tick's slot open.
+                int slotsHeldThrough = Math.Max(_lastOwnSlotTick, _lateJoinPrefillEndTick);
+                if (_simConfig.Mode != NetworkMode.ServerDriven && slotsHeldThrough != int.MinValue)
                 {
                     int fillEnd = slotTick - extraDelay - 1;
-                    int fillStart = sentTick + 1;
+                    int fillStart = slotsHeldThrough + 1;
                     if (fillStart <= fillEnd)
                     {
                         for (int t = fillStart; t <= fillEnd; t++)
@@ -1987,7 +2081,7 @@ namespace xpTURN.Klotho.Core
                             fillEmpty.PlayerId = LocalPlayerId;
                             fillEmpty.Tick = t;
                             _networkService.SendCommand(fillEmpty);
-                            _lastSentCmdTick = t;
+                            _lastOwnSlotTick = t;
                         }
 #if DEBUG || UNITY_EDITOR
                         _logger?.KInformation($"[KlothoEngine][GapFill] Forward gap filled: [{fillStart}, {fillEnd}], count={fillEnd - fillStart + 1}");
@@ -1997,6 +2091,8 @@ namespace xpTURN.Klotho.Core
 
                 if (slotTick > _lastSentCmdTick)
                     _lastSentCmdTick = slotTick;
+                if (!(command is ISystemCommand) && slotTick > _lastOwnSlotTick)
+                    _lastOwnSlotTick = slotTick;
 
                 // LagReductionLatency: first non-clamped InputCommand after an ApplyExtraDelay decrease
                 // marks the natural resolution. Emit one-shot, then clear pending state.
@@ -2218,12 +2314,16 @@ namespace xpTURN.Klotho.Core
             // A late joiner's join tick belongs to this session; the next one may give the id to another player.
             _inputBuffer.ClearJoinTicks();
 
-            // This session's own sent ticks, late-join floor and prefill, follow window and catch-up match: the next
-            // session starts from a new engine's values.
+            // This session's own sent ticks, late-join floor, prefill and pending activation, follow window and catch-up
+            // match: the next session starts from a new engine's values.
             _lastSentCmdTick = int.MinValue;
+            _lastOwnSlotTick = int.MinValue;
+            _pendingLateJoinActivation = false;
             _sentTickAtCorrectiveReset = -1;
             _lateJoinCommandFloorTick = 0;
             _lateJoinPrefillEndTick = int.MinValue;
+            _awaitsStandInEnd = false;
+            _ownCommandFloorTick = int.MinValue;
             CloseFollowWindow();
             _followWindowWarm = false;
             _followWindowElapsedMs = 0f;
@@ -2237,6 +2337,11 @@ namespace xpTURN.Klotho.Core
             _resyncRetryCount = 0;
             _resyncAnswersAwaited = 0;
             _lastResyncAppliedTick = int.MinValue;
+            for (int i = 0; i < _heldReliableCommands.Count; i++)
+                CommandPool.Return(_heldReliableCommands[i]);
+            _heldReliableCommands.Clear();
+            _holdsOwnReliableCommands = false;
+            _hostReliableSequence = -1;
             Array.Fill(_newestMatchedTickByPlayer, int.MinValue);
             _expectingFullState = false;
             _lastFullStateApplied = false;
@@ -2615,7 +2720,7 @@ namespace xpTURN.Klotho.Core
             // there also closes the old pattern of reading a pool-returned instance).
             var storeResult = _inputBuffer.AddCommandChecked(command);
             RollBackForLateSystemCommand(command, systemCommandsBefore, resyncOnDeepRollback: false);
-            ReconcileConfirmedAgainstPrediction(command, storeResult, resyncOnDeepRollback: false);
+            ReconcileConfirmedAgainstPrediction(command, storeResult, resyncOnDeepRollback: false, advanceChain: true);
         }
 
         // Shared reconcile of a confirmed command (network arrival via HandleCommandReceived,
@@ -2625,9 +2730,12 @@ namespace xpTURN.Klotho.Core
         // catchup callers pass true so a rollback target below the snapshot-ring window (CurrentTick -
         // MaxRollbackTicks) falls back to FullStateResync instead of a partial clamp re-sim that cannot
         // correct the mispredicted gap tick; the normal arrival path passes false to keep the
-        // existing clamp-and-continue behavior. storeResult is by-value — the overwrite branch's
+        // existing clamp-and-continue behavior. advanceChain: catchup callers pass false — a batch
+        // writes a tick's slots before its system commands, so the chain would verify the tick
+        // without them; ConfirmCatchupTick advances it once the whole tick is seated.
+        // storeResult is by-value — the overwrite branch's
         // reassignment and the trailing Dropped* Return both read this local copy.
-        private void ReconcileConfirmedAgainstPrediction(ICommand command, CommandStoreResult storeResult, bool resyncOnDeepRollback)
+        private void ReconcileConfirmedAgainstPrediction(ICommand command, CommandStoreResult storeResult, bool resyncOnDeepRollback, bool advanceChain)
         {
             // A reconnecting player's real input must overwrite an UNSEALED empty
             // placeholder on EVERY P2P peer — the host's proactive proxy-fill (InjectDisconnected-
@@ -2696,7 +2804,7 @@ namespace xpTURN.Klotho.Core
             }
 
             // Advance the verified chain only when there is no pending rollback.
-            if (!_hasPendingRollback)
+            if (advanceChain && !_hasPendingRollback)
             {
                 TryAdvanceVerifiedChain();
             }

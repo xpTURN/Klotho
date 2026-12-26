@@ -380,7 +380,7 @@ namespace xpTURN.Klotho.Network.Tests
             foreach (string ev in new[] { "resync", "reconnect" })
                 foreach (bool once in new[] { true, false })
                     foreach (int link in new[] { 4, 8, 20 })
-                        foreach (int held in new[] { 58, 70, 150 })
+                        foreach (int held in new[] { 58, 74, 150 })
                             yield return new TestCaseData(ev, link, held, once);
         }
 
@@ -404,7 +404,7 @@ namespace xpTURN.Klotho.Network.Tests
         static IEnumerable<TestCaseData> WindowEndForms()
         {
             foreach (int link in new[] { 4, 8, 12 })
-                foreach (int held in new[] { 54, 56, 58, 60 })
+                foreach (int held in new[] { 56, 59, 60, 61 })
                     yield return new TestCaseData(link, held);
         }
 
@@ -428,19 +428,21 @@ namespace xpTURN.Klotho.Network.Tests
         // frame the host's ticks run.
         static readonly (int TicksPerFrame, int Link)[] BurstLinks = { (2, 4), (2, 8), (3, 6), (3, 12) };
 
+        // Held 53, 54 or 55 frames, by the link and the burst, or 74, a command of g1's reaches the host in a burst near its
+        // window's end.
         static IEnumerable<TestCaseData> BurstHeldForms()
         {
             foreach (var (ticksPerFrame, link) in BurstLinks)
                 foreach (string ev in new[] { "resync", "reconnect" })
                     foreach (bool once in new[] { true, false })
-                        foreach (int held in new[] { 54, 58 })
+                        foreach (int held in new[] { link == 12 ? 53 : ticksPerFrame == 2 ? 55 : 54, 74 })
                             yield return new TestCaseData(ev, link, held, once, ticksPerFrame);
         }
 
         static IEnumerable<TestCaseData> BurstWindowEndForms()
         {
             foreach (var (ticksPerFrame, link) in BurstLinks)
-                foreach (int held in new[] { 54, 56, 58, 60 })
+                foreach (int held in new[] { 55, 74, 78, 80 })
                     yield return new TestCaseData(link, held, ticksPerFrame);
         }
 
@@ -925,12 +927,17 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         static readonly FieldInfo ResyncStateField = typeof(KlothoEngine).GetField("_resyncState", Priv);
+        static readonly FieldInfo AwaitsStandInEndField = typeof(KlothoEngine).GetField("_awaitsStandInEnd", Priv);
 
         sealed class AnswerRun
         {
             public int Resyncs;
             public int AnswersReleased;
             public int G1DesyncsAfterTheDivergence = -1;
+            // The full states g1 took while it waited for the end of the host's stand-ins, and the ticks at which the
+            // host received an empty command of g1's after one of its own.
+            public int StatesTakenWhileWaiting;
+            public readonly List<int> EmptiesOverItsOwn = new List<int>();
         }
 
         // g1 asks for a resync at the event frame. Everything on its link from the first full state on is held `held`
@@ -950,6 +957,25 @@ namespace xpTURN.Klotho.Network.Tests
             var run = new AnswerRun();
             var serializer = new MessageSerializer();
             G1.Engine.OnResyncCompleted += t => run.Resyncs++;
+            Assert.IsNotNull(AwaitsStandInEndField, "KlothoEngine._awaitsStandInEnd is missing");
+            G1.NetworkService.OnFullStateReceived += (t, d, h, k) =>
+            {
+                if ((bool)AwaitsStandInEndField.GetValue(G1.Engine))
+                    run.StatesTakenWhileWaiting++;
+            };
+            var commandFactory = new CommandFactory();
+            var ownOfG1 = new HashSet<int>();
+            int g1Player = G1.LocalPlayerId;
+            Host.Transport.OnDataReceived += (from, data, length) =>
+            {
+                if (!(serializer.Deserialize(data, length) is CommandMessage command) || command.PlayerId != g1Player)
+                    return;
+                var reader = new SpanReader(command.CommandDataSpan);
+                if (!(commandFactory.DeserializeCommandRaw(ref reader) is EmptyCommand))
+                    ownOfG1.Add(command.Tick);
+                else if (ownOfG1.Contains(command.Tick))
+                    run.EmptiesOverItsOwn.Add(command.Tick);
+            };
             int releaseFrame = -1, firstRelease = -1, desyncsBefore = 0;
             bool armed = false, holding = false, releasing = false;
             var heldMessages = new List<(int, byte[])>();
@@ -1066,13 +1092,41 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.IsTrue(G1AsksAgain(), "g1 asks for a resync again");
         }
 
+        static IEnumerable<TestCaseData> LaterAnswersHeldLonger()
+        {
+            foreach (int link in new[] { 4, 8 })
+                foreach (int held in new[] { 205, 220, 400 })
+                {
+                    yield return new TestCaseData(link, held, 60, 50);
+                    foreach (int gap in new[] { 60, 150, 300 })
+                        if (held < 400 || gap < 300)
+                            yield return new TestCaseData(link, held, gap, 300);
+                }
+        }
+
+        // The later answer reaches g1 up to 300 frames after the first, and the host's answer to g1's marker queues behind it:
+        // g1's wait does not run out while it awaits a resync answer, and no peer desyncs. Held 400 and 300 frames g1 is
+        // further behind the host than a first own tick may lie, and it does not take the host's answer.
+        [TestCaseSource(nameof(LaterAnswersHeldLonger))]
+        public void ALaterAnswerHeldBehindTheFirst_LeavesNoDesync(int link, int held, int gap, int maxRollbackTicks)
+        {
+            var run = RunAHeldAnswer(link, held, gap, maxRollbackTicks, g1Inputs: true, after: 600);
+
+            Assert.GreaterOrEqual(run.Resyncs, 2, "precondition: g1 applied the first answer and a later one");
+            Assert.GreaterOrEqual(run.StatesTakenWhileWaiting, 1, "precondition: a later answer reached g1 while it waited for the end of the host's stand-ins");
+            Assert.IsEmpty(run.EmptiesOverItsOwn, "the ticks g1 sent an empty command for after one of its own");
+            foreach (var peer in _h.AllPeers)
+                Assert.AreEqual(0, _desyncs[peer], $"desyncs of player {peer.LocalPlayerId}");
+            var endDiffering = EndTicksDiffering(_h.AllPeers.ToList());
+            Assert.IsEmpty(endDiffering, $"the peers' states differ at the end: {string.Join(",", endDiffering)} ({Ticks()})");
+        }
+
         // T10 — the window is 300 ticks and the later answer reaches g1 60 frames after the first. When it answered the
         // later request, the host confirmed g1's ticks from the first answer's on with the empty commands it ran there,
-        // sealed; g1, which drops what the network brings for its own player, runs its own commands at those ticks after
-        // the first answer and desyncs. The later answer puts it right: the host and g2 never desync and run the same
-        // commands, and the peers end on one state.
+        // sealed. g1 sends empty commands only from the first answer until the host has told it the last tick filled for
+        // it, so it runs no command of its own at those ticks: no peer desyncs, and the peers end on one state.
         [TestCase(4, 205)] [TestCase(4, 220)] [TestCase(8, 205)] [TestCase(8, 220)]
-        public void ALaterAnswerHeldBehindTheFirst_LeavesTheGuestOnItsOwnCommandsWhereTheHostFilledIt_UntilThatAnswer(int link, int held)
+        public void ALaterAnswerHeldBehindTheFirst_LeavesTheGuestRunningNoCommandOfItsOwnWhereTheHostFilledIt(int link, int held)
         {
             var run = RunAHeldAnswer(link, held, 60, 300, g1Inputs: true, after: 600);
 
@@ -1083,8 +1137,8 @@ namespace xpTURN.Klotho.Network.Tests
                 => _ran[peer].TryGetValue(tick, out var ran) ? ran.Split(',').FirstOrDefault(c => c.StartsWith($"{g1Player}:")) : null;
             int ownWhereTheHostRanEmpty = TicksRunDifferently(Host, G1, EventFrame).Count(t =>
                 G1Slot(Host, t)?.Contains("Empty") == true && G1Slot(G1, t) != null && !G1Slot(G1, t).Contains("Empty"));
-            Assert.GreaterOrEqual(ownWhereTheHostRanEmpty, 1, "ticks at which g1 ran its own command where the host ran an empty one");
-            Assert.GreaterOrEqual(_desyncs[G1], 1, "g1 desyncs between the answers");
+            Assert.AreEqual(0, ownWhereTheHostRanEmpty, "ticks at which g1 ran its own command where the host ran an empty one");
+            Assert.AreEqual(0, _desyncs[G1], "g1 desyncs");
             Assert.AreEqual(0, _desyncs[Host], "host desyncs");
             Assert.AreEqual(0, _desyncs[G2], "g2 desyncs");
             var differing = TicksRunDifferently(Host, G2, EventFrame);

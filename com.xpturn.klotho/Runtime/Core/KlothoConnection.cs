@@ -37,7 +37,7 @@ namespace xpTURN.Klotho.Core
         // Late Join path buffering
         private SimulationConfigMessage _pendingSimConfig;
         private LateJoinAcceptMessage _pendingLateJoin;
-        private (int tick, byte[] data, long hash, int newestHeldTick)? _pendingFullState;
+        private (int tick, byte[] data, long hash, int newestHeldTick, int newestReliableSequence)? _pendingFullState;
 
         // cold-start Reconnect path buffering
         private PersistedReconnectCredentials _reconnectCreds;        // null = Normal/LateJoin mode
@@ -424,7 +424,7 @@ namespace xpTURN.Klotho.Core
         {
             // FullStateResponseMessage.StateData is allocated as a fresh copy by the generator via ToArray(),
             // so MessageSerializer._messageCache singleton reuse has no impact (primitives + byte[] reference copy).
-            _pendingFullState = (msg.Tick, msg.StateData, msg.StateHash, msg.NewestHeldTick);
+            _pendingFullState = (msg.Tick, msg.StateData, msg.StateHash, msg.NewestHeldTick, msg.NewestReliableSequence);
             TryComplete();
         }
 
@@ -489,10 +489,13 @@ namespace xpTURN.Klotho.Core
                 _result.ReconnectPayload.FullStateData = _pendingFullState.Value.data;
                 _result.ReconnectPayload.FullStateHash = _pendingFullState.Value.hash;
                 _result.ReconnectPayload.FullStateNewestHeldTick = _pendingFullState.Value.newestHeldTick;
+                _result.ReconnectPayload.FullStateNewestReliableSequence = _pendingFullState.Value.newestReliableSequence;
             }
 
             _completed = true;
             Dispose();
+            // The game may make the session later; its service takes what arrives until then.
+            _result.StartHolding();
 
             switch (_result.Kind)
             {

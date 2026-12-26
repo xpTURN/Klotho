@@ -335,6 +335,7 @@ namespace xpTURN.Klotho.Network.Tests
             EF("_lateJoinCommandFloorTick").SetValue(e, 500);
             EF("_sentTickAtCorrectiveReset").SetValue(e, 77);
             EF("_lateJoinPrefillEndTick").SetValue(e, 90);
+            EF("_pendingLateJoinActivation").SetValue(e, true);
             EF("_followWindowOpen").SetValue(e, true);
             EF("_followWindowWarm").SetValue(e, true);
             EF("_followWindowElapsedMs").SetValue(e, 12f);
@@ -344,12 +345,15 @@ namespace xpTURN.Klotho.Network.Tests
             ((List<ICommand>)EF("_catchupMatchHeld").GetValue(e)).Add(new EmptyCommand());
             ((List<bool>)EF("_catchupMatchTaken").GetValue(e)).Add(true);
             Assert.That((int)EF("_lastSentCmdTick").GetValue(e), Is.GreaterThan(0), "precondition: this peer sent commands");
+            Assert.That((int)EF("_lastOwnSlotTick").GetValue(e), Is.GreaterThan(0), "precondition: this peer filled its slots");
 
             e.Stop();
 
             Assert.Multiple(() =>
             {
                 Assert.That(EF("_lastSentCmdTick").GetValue(e), Is.EqualTo(int.MinValue), "last sent tick");
+                Assert.That(EF("_lastOwnSlotTick").GetValue(e), Is.EqualTo(int.MinValue), "last own slot tick");
+                Assert.That(EF("_pendingLateJoinActivation").GetValue(e), Is.False, "pending late-join activation");
                 Assert.That(EF("_sentTickAtCorrectiveReset").GetValue(e), Is.EqualTo(-1), "sent tick at corrective reset");
                 Assert.That(EF("_lateJoinCommandFloorTick").GetValue(e), Is.EqualTo(0), "late-join floor");
                 Assert.That(EF("_lateJoinPrefillEndTick").GetValue(e), Is.EqualTo(int.MinValue), "prefill end");

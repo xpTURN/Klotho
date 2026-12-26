@@ -216,12 +216,151 @@ namespace xpTURN.Klotho.Network
             return newest == int.MinValue ? int.MinValue : newest + marginTicks;
         }
 
-        // Tells the host this guest's catch-up has ended and its own commands start at firstOwnTick.
-        private void SendCatchupComplete(int firstOwnTick)
+        // Tells the host this guest's catch-up has ended and its own commands start at firstOwnTick, and waits for the
+        // host's answer (HandleStandInEnd). pastLeadCap: the host is further ahead than a first own tick may lie, so its
+        // stand-ins end past what this guest could take, and the guest neither waits nor takes an answer.
+        private void SendCatchupComplete(int firstOwnTick, bool pastLeadCap = false)
         {
+            _standInEndsToSkip = pastLeadCap ? _standInEndsOutstanding + 1 : _standInEndsOutstanding;
+            _standInEndsOutstanding++;
+            if (pastLeadCap)
+            {
+                _awaitsStandInEnd = false;
+                (_engine as KlothoEngine)?.CancelStandInEndWait();
+            }
+            else if (_engine is KlothoEngine engine)
+            {
+                int lastOwnSlotTick = engine.LastOwnSlotTick;
+                _standInFillFrom = lastOwnSlotTick >= firstOwnTick ? lastOwnSlotTick + 1 : firstOwnTick;
+                _standInFillEnd = _standInFillFrom - 1;
+                _standInEndWaitMs = 0f;
+                _standInEndWaitTotalMs = 0f;
+                _awaitsStandInEnd = true;
+                engine.BeginStandInEndWait();
+            }
             _catchupCompleteMessageCache.PlayerId = LocalPlayerId;
             _catchupCompleteMessageCache.FirstOwnTick = firstOwnTick;
             BroadcastMessagePooled(_catchupCompleteMessageCache, DeliveryMethod.ReliableOrdered); // star topology — reaches the host only
+        }
+
+        // How long this guest waits for the end of the host's stand-ins before it goes on with its own estimate, not
+        // counting the frames in which it awaits the answer to a resync request — the host's answer queues behind that
+        // full state — and at most in all: the host may leave a repeated request unanswered. A frame counts for one tick
+        // interval at most, so that a hitch does not use up the wait.
+        private const float StandInEndWaitMs = 2500f;
+        private const float StandInEndWaitMaxMs = 15000f;
+
+        // Guest: waiting for the host's last stand-in tick. The host answers each CatchupComplete in order;
+        // _standInEndsOutstanding counts the answers to come and _standInEndsToSkip those of them to pass over: only the
+        // answer to the newest one covers every tick the host filled.
+        private bool _awaitsStandInEnd;
+        private int _standInEndsOutstanding;
+        private int _standInEndsToSkip;
+        private float _standInEndWaitMs;
+        private float _standInEndWaitTotalMs;
+
+        // The guest's own slots it fills with empty commands while it waits: from here on, and as far as it has.
+        private int _standInFillFrom;
+        private int _standInFillEnd;
+
+        // Host: stops every fill for the player — the stand-ins stop with CompletionReceived, and a player presumed
+        // dropped is back — and tells the guest the last tick filled.
+        private void SendStandInEnd(int peerId, int playerId)
+        {
+            var dropped = FindDisconnectedInfo(playerId);
+            if (dropped != null && dropped.IsPresumedDrop)
+                ReleasePresumedDrop(dropped, "the guest's catch-up ended");
+
+            _catchupCompleteMessageCache.PlayerId = playerId;
+            _catchupCompleteMessageCache.FirstOwnTick = _newestFillTicks.TryGetValue(playerId, out int tick) ? tick : int.MinValue;
+            using (var serialized = _messageSerializer.SerializePooled(_catchupCompleteMessageCache))
+            {
+                _transport.Send(peerId, serialized.Data, serialized.Length, DeliveryMethod.ReliableOrdered);
+            }
+        }
+
+        // Guest: the host has stopped standing in for this player, and msg names the last tick it filled. This peer's
+        // slots up to it hold empty commands, and its own commands start after them and after every command it has sent.
+        // An answer that comes after the wait ran out moves the start of its own commands in the same way.
+        // An end further ahead than a first own tick may lie (CompleteInSessionReconnect) is not taken, and the wait runs
+        // out: every command of this peer's would go to the tick after it until this peer's own ticks reach it, and the
+        // host's verified tick would stand there meanwhile.
+        private void HandleStandInEnd(CatchupCompleteMessage msg)
+        {
+            if (msg.PlayerId != LocalPlayerId)
+                return;
+            if (_standInEndsOutstanding == 0)
+                return;
+            _standInEndsOutstanding--;
+            if (_standInEndsToSkip > 0)
+            {
+                _standInEndsToSkip--;
+                return;
+            }
+            if (msg.FirstOwnTick > _engine.CurrentTick + _simConfig.MaxRollbackTicks + InSessionReconnectLeadMarginTicks)
+            {
+                _logger?.KWarning($"[KlothoNetworkService][LateJoin] Dropped the host's stand-in end: tick={_engine.CurrentTick}, standInEnd={msg.FirstOwnTick}");
+                return;
+            }
+            EndStandInEndWait(msg.FirstOwnTick);
+            _logger?.KInformation($"[KlothoNetworkService][LateJoin] Host's stand-ins ended: tick={_engine.CurrentTick}, standInEnd={msg.FirstOwnTick}, prefillEnd={_standInFillEnd}");
+        }
+
+        // Guest, once per engine update while it runs: keeps its slots up to its input frontier filled with empty
+        // commands while it waits, and ends a wait the host does not answer.
+        internal void UpdateStandInEndWait(float deltaTime)
+        {
+            if (!_awaitsStandInEnd)
+                return;
+            float frameMs = Math.Min(deltaTime * 1000f, _simConfig.TickIntervalMs);
+            _standInEndWaitTotalMs += frameMs;
+            if (!((KlothoEngine)_engine).AwaitsResyncAnswer)
+                _standInEndWaitMs += frameMs;
+            if (_standInEndWaitMs > StandInEndWaitMs || _standInEndWaitTotalMs > StandInEndWaitMaxMs)
+            {
+                EndStandInEndWait(int.MinValue);
+                _logger?.KWarning($"[KlothoNetworkService][LateJoin] No answer from the host on its stand-ins: tick={_engine.CurrentTick}, prefillEnd={_standInFillEnd}");
+                return;
+            }
+            FillWaitingSlots();
+        }
+
+        // Guest: keeps its slots filled up to its input frontier while it waits. The engine calls it for each tick it runs.
+        internal void FillWaitingSlots()
+            => FillOwnSlotsThrough(_engine.CurrentTick + _engine.InputDelay + _engine.RecommendedExtraDelay);
+
+        private void EndStandInEndWait(int standInEnd)
+        {
+            FillOwnSlotsThrough(Math.Max(standInEnd, _newestOwnSentTick));
+            _awaitsStandInEnd = false;
+            ((KlothoEngine)_engine).EndStandInEndWait(_standInFillEnd);
+        }
+
+        private void FillOwnSlotsThrough(int end)
+        {
+            var engine = (KlothoEngine)_engine;
+            for (int tick = Math.Max(_standInFillFrom, engine.LastVerifiedTick + 1); tick <= end; tick++)
+            {
+                if (engine.HasCommand(tick, LocalPlayerId))
+                    continue;
+                _commandFactory.PopulateEmpty(_emptyCommandCache, LocalPlayerId, tick);
+                // _emptyCommandCache reuse: sent through BroadcastCommand, which does not pool-return it.
+                BroadcastCommand(_emptyCommandCache);
+            }
+            if (end > _standInFillEnd)
+                _standInFillEnd = end;
+            engine.SetLateJoinPrefillEnd(Math.Max(_standInFillEnd, _newestOwnSentTick));
+        }
+
+        // The answers to the markers sent on the lost link do not come, and a reconnect the link was lost behind sends no
+        // marker of its own.
+        private void EndStandInEndWaitOnLinkLoss()
+        {
+            _awaitsStandInEnd = false;
+            _standInEndsOutstanding = 0;
+            _standInEndsToSkip = 0;
+            _inSessionReconnectCompletionPending = false;
+            (_engine as KlothoEngine)?.CancelStandInEndWait();
         }
 
         private void HandleCatchupInputMessage(SpectatorInputMessage msg)
@@ -230,7 +369,7 @@ namespace xpTURN.Klotho.Network
             // catchup (host CurrentTick already at _catchupLastConfirmedTick + 1), state
             // transitions to Active immediately, but the gap-tick input batches still need to
             // flow into _inputBuffer for chain advance to proceed past the LateJoin gap.
-            // ConfirmCatchupTick is a no-op once catchup ended.
+            // ConfirmCatchupTick advances the chain, in both states.
             if (_lateJoinState != LateJoinState.CatchingUp && _lateJoinState != LateJoinState.Active)
                 return;
 
@@ -373,6 +512,10 @@ namespace xpTURN.Klotho.Network
 
             // 2. Target tick for PlayerJoinCommand
             int joinTick = _engine.CurrentTick + _sessionConfig.LateJoinDelayTicks;
+            // The host has already sent its slots up to its last own one, and another guest can verify a tick once it
+            // holds every slot there: the join goes after them.
+            if (_engine is KlothoEngine ownSlots && ownSlots.LastOwnSlotTick >= joinTick)
+                joinTick = ownSlots.LastOwnSlotTick + 1;
 
             // Send SimulationConfig first so the guest's KlothoConnection can build
             // the Late Join result. Mirrors the SD path order.
@@ -445,6 +588,7 @@ namespace xpTURN.Klotho.Network
                 // LateJoinDelayTicks, and it was sent before the joiner connected.
                 CatchupEndTick = CatchupEndTickFor(joinTick),
             };
+            SendHeldSystemCommands(peerId, ServedFullStateTickOr(_engine.CurrentTick));
 
             // 6. Send the LateJoinNotification BEFORE the PlayerJoinCommand. The notification carries the
             // entitlement-bearing OriginalTicket → existing guests set PlayerInfo.Entitlement in

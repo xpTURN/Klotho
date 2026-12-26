@@ -302,6 +302,7 @@ namespace xpTURN.Klotho.Network.Tests
             [Values(Sim.Plain, Sim.ParticipantsHashed, Sim.ParticipantsUnhashed)] Sim sim)
         {
             Start(sim);
+            _h.DropMessagesBeforeBuild = true;
             var late = ConnectLateJoiner("late joiner", insideConnectionCallback: false, linkLatencyFrames);
             int joinTick = FindJoinTick(Host.Engine, late.LocalPlayerId);
             var arrival = new Arrival(late, () => HoldsJoin(late, joinTick, late.LocalPlayerId));
@@ -318,6 +319,7 @@ namespace xpTURN.Klotho.Network.Tests
 
         // ── T2: a cold reconnect while a join is pending ──
 
+        // By then the host's own slots go past the join tick, so the guest gets the join in a catch-up batch only.
         [Test]
         public void AGuestColdReconnectingWhileAJoinIsPending_RunsTheJoinThatArrivesAfterItsTick(
             [Values(false, true)] bool insideConnectionCallback,
@@ -330,7 +332,7 @@ namespace xpTURN.Klotho.Network.Tests
             var disconnected = G1;
             _h.DisconnectPeer(disconnected);
             _watches.Remove(disconnected);
-            Run(1);
+            Run(8);
             var reconnected = _h.ColdReconnectGuest(disconnected, new TestTransport(), insideConnectionCallback, deterministicHash: false);
             reconnected.Transport.LinkLatencyFrames = linkLatencyFrames;
             Watch(reconnected, "reconnected guest");
@@ -366,12 +368,24 @@ namespace xpTURN.Klotho.Network.Tests
         {
             const int holdFrames = 3;
             Start(sim, g1LinkLatencyFrames: 3);
+            _h.DropMessagesBeforeBuild = true;
             var late = ConnectLateJoiner("late joiner", insideConnectionCallback: false, linkLatencyFrames: 0);
             int joinTick = FindJoinTick(Host.Engine, late.LocalPlayerId);
             int reconnectTick = -1;
             G1.NetworkService.OnReconnected += () => reconnectTick = G1.Engine.CurrentTick;
             var guestArrival = new Arrival(G1, () => reconnectTick >= 0 && HoldsJoin(G1, joinTick, late.LocalPlayerId));
             var lateArrival = new Arrival(late, () => HoldsJoin(late, joinTick, late.LocalPlayerId));
+            // Without the copy the host sends behind the full state, the guest gets the join in the catch-up batch only.
+            int dropped = 0;
+            var serializer = new MessageSerializer();
+            G1.Transport.DropIncoming = (from, data) =>
+            {
+                if (!(serializer.Deserialize(data, data.Length) is CommandMessage message)
+                    || message.TimingFlags == 0 || message.PlayerId != Host.LocalPlayerId || message.Tick != joinTick)
+                    return false;
+                dropped++;
+                return true;
+            };
             int hostVerifiedBefore = Host.Engine.LastVerifiedTick;
 
             for (int frame = 1; frame <= Frames; frame++)
@@ -387,6 +401,7 @@ namespace xpTURN.Klotho.Network.Tests
                 RunWhileDisconnected(G1);
             }
 
+            Assert.AreEqual(1, dropped, "precondition: the copy sent behind the full state was dropped");
             Assert.GreaterOrEqual(reconnectTick, 0, "precondition: the guest reconnected");
             Assert.Less(reconnectTick, joinTick, "precondition: the guest reconnected before the join tick");
             guestArrival.AssertAfterItsTick(joinTick, "the pending join at the reconnected guest");
@@ -400,9 +415,11 @@ namespace xpTURN.Klotho.Network.Tests
 
         // ── T4: a second late joiner that joins while the first one's join is pending ──
 
+        // After the gap the host's own slots go past the first one's join tick, so the second gets that join in a catch-up
+        // batch only.
         [Test]
         public void ASecondLateJoiner_RunsTheFirstOnesJoinThatArrivesAfterItsTick(
-            [Values(1, 4)] int gapFrames,
+            [Values(8, 9)] int gapFrames,
             [Values(false, true)] bool insideConnectionCallback,
             [Values(Sim.Plain, Sim.ParticipantsHashed)] Sim sim)
         {
@@ -434,6 +451,7 @@ namespace xpTURN.Klotho.Network.Tests
         {
             Start(sim, g1LinkLatencyFrames: 3);
             Run(20);
+            _h.DropMessagesBeforeBuild = true;
             var late = ConnectLateJoiner("late joiner", insideConnectionCallback: false, linkLatencyFrames: 0);
             int joinTick = FindJoinTick(Host.Engine, late.LocalPlayerId);
             var arrival = new Arrival(late, () => HoldsJoin(late, joinTick, late.LocalPlayerId));
@@ -458,6 +476,7 @@ namespace xpTURN.Klotho.Network.Tests
             Start(Sim.CommandsHashed, g1LinkLatencyFrames: 3);
             Run(20);
             _log.Clear();
+            _h.DropMessagesBeforeBuild = true;
             var late = ConnectLateJoiner("late joiner", insideConnectionCallback: false, linkLatencyFrames: 0, hashCommands: true);
             int joinTick = FindJoinTick(Host.Engine, late.LocalPlayerId);
             var arrival = new Arrival(late, () => HoldsJoin(late, joinTick, late.LocalPlayerId));
@@ -718,10 +737,10 @@ namespace xpTURN.Klotho.Network.Tests
 
         [Test]
         public void AReliableCommandALateJoinerIssuesRightAfterItsCatchUp_RunsOnEveryPeer(
-            [Values(8, 12)] int linkLatencyFrames,
+            [Values(12, 14)] int linkLatencyFrames,
             [Values(Sim.Plain, Sim.ParticipantsHashed)] Sim sim)
         {
-            int framesAfterCatchUp = linkLatencyFrames == 8 ? 4 : 0;
+            int framesAfterCatchUp = linkLatencyFrames == 14 ? 4 : 0;
             Start(sim);
             var late = ConnectLateJoiner("late joiner", insideConnectionCallback: false, linkLatencyFrames);
             int joinTick = FindJoinTick(Host.Engine, late.LocalPlayerId);
@@ -906,10 +925,10 @@ namespace xpTURN.Klotho.Network.Tests
         // The late joiner's reliable command reaches the host after the host sent the spectator that tick.
         [Test]
         public void AReliableCommandTheHostStoresAfterItSentItsTickToASpectator_RunsOnTheSpectator_WithTheHostsState(
-            [Values(8, 12)] int linkLatencyFrames,
+            [Values(12, 14)] int linkLatencyFrames,
             [Values(Sim.Plain, Sim.ReliableCommandsHashed)] Sim sim)
         {
-            int framesAfterCatchUp = linkLatencyFrames == 8 ? 4 : 0;
+            int framesAfterCatchUp = linkLatencyFrames == 14 ? 4 : 0;
             bool hashed = sim == Sim.ReliableCommandsHashed;
             Start(sim);
             _spectator = new Spectator(_log, new TestSimulation { TrackParticipants = hashed, HashParticipants = hashed, TrackReliableCommands = hashed });
@@ -1150,9 +1169,9 @@ namespace xpTURN.Klotho.Network.Tests
         [Test]
         public void AStateChangingReliableCommandThatArrivesAfterASyncCheck_RunsOnEveryPeer_WithoutAResync(
             [Values(1, 2, 5)] int syncCheckInterval,
-            [Values(8, 12)] int linkLatencyFrames)
+            [Values(12, 14)] int linkLatencyFrames)
         {
-            int framesAfterCatchUp = linkLatencyFrames == 8 ? 4 : 0;
+            int framesAfterCatchUp = linkLatencyFrames == 14 ? 4 : 0;
             Start(Sim.ReliableCommandsHashed, config: new SimulationConfig { SyncCheckInterval = syncCheckInterval });
             var late = ConnectLateJoiner("late joiner", insideConnectionCallback: false, linkLatencyFrames);
             int catchUpEndTick = -1;
@@ -1281,10 +1300,10 @@ namespace xpTURN.Klotho.Network.Tests
         // command reaches it.
         [Test]
         public void ASystemCommandForATickASpectatorCannotRollBackTo_DoesNotStopItRunningItsPredictedTicksAgain(
-            [Values(8, 12)] int linkLatencyFrames,
+            [Values(12, 14)] int linkLatencyFrames,
             [Values(0, 1)] int spectatorLinkLatencyFrames)
         {
-            int framesAfterCatchUp = linkLatencyFrames == 8 ? 4 : 0;
+            int framesAfterCatchUp = linkLatencyFrames == 14 ? 4 : 0;
             Start(Sim.Plain);
             _spectator = new Spectator(_log, new TestSimulation { UseDeterministicHash = true });
             _spectator.Transport.LinkLatencyFrames = spectatorLinkLatencyFrames;
@@ -1355,12 +1374,12 @@ namespace xpTURN.Klotho.Network.Tests
         // As T15, with the host issuing a system command of the game's own for the late joiner's command tick, so
         // the rollback the late command causes on the host resends that tick to the spectator. The late joiner is not
         // checked: a peer-to-peer peer can run such a command twice, apart from this.
-        [TestCase(8, 1)]
+        [TestCase(14, 1)]
         [TestCase(12, 5)]
         public void ASystemCommandOfTheGamesOwnThatTheHostResendsToASpectator_RunsOnceOnTheSpectator(
             int linkLatencyFrames, int framesAfterTheLateJoinersCommand)
         {
-            int framesAfterCatchUp = linkLatencyFrames == 8 ? 4 : 0;
+            int framesAfterCatchUp = linkLatencyFrames == 14 ? 4 : 0;
             Start(Sim.Plain);
             _spectator = new Spectator(_log, new TestSimulation());
             var counts = new Dictionary<string, Dictionary<int, int>>();

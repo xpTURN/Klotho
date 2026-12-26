@@ -20,9 +20,11 @@ namespace xpTURN.Klotho.Core
         private int _catchupFramesWithoutProgress;
         public event Action OnCatchupComplete;
 
-        // SD-only: ratchet flag to delay firing OnLateJoinActivated until the warmup burst finishes right after catchup ends.
-        // Checked and fired in UpdateServerDrivenClient after ProcessVerifiedBatch and before FlushSendQueue.
-        // Same pattern as _consumePendingDeltaTime.
+        // Ratchet flag to delay firing OnLateJoinActivated. Same pattern as _consumePendingDeltaTime.
+        // SD: until the warmup burst finishes right after catchup ends — checked and fired in UpdateServerDrivenClient
+        // after ProcessVerifiedBatch and before FlushSendQueue.
+        // P2P: until this guest's wait for the end of the host's stand-ins ends — checked and fired in Update, on a
+        // live link only.
         private bool _pendingLateJoinActivation;
 
 #if DEBUG || UNITY_EDITOR
@@ -60,6 +62,12 @@ namespace xpTURN.Klotho.Core
             EndCatchupMatch();
             if (tick > _catchupLastConfirmedTick)
                 _catchupLastConfirmedTick = tick;
+
+            // P2P: every command of the tick is seated, so it can be verified. With a rollback pending the chain
+            // advances once the rollback has run. SD: the catch-up verifies each tick as it runs it, and this does
+            // nothing.
+            if (!_hasPendingRollback)
+                TryAdvanceVerifiedChain();
         }
 
         private void HandleCatchupUpdate()
@@ -153,8 +161,9 @@ namespace xpTURN.Klotho.Core
                 // SD mode: OnLateJoinActivated fires after the warmup burst completes.
                 //   Game code sends Spawn etc. with the CurrentTick at the callback moment;
                 //   if it is a pre-burst value, the server rejects it as a past tick. Single-flag ratchet.
-                // P2P has no ApplySDWarmUpLead path and therefore no burst, so it fires immediately.
-                if (_simConfig.Mode == NetworkMode.ServerDriven)
+                // P2P has no ApplySDWarmUpLead path and therefore no burst. InputCommand drops the game's commands while
+                // this guest waits for the end of the host's stand-ins, so it fires once that wait has ended.
+                if (_simConfig.Mode == NetworkMode.ServerDriven || _awaitsStandInEnd)
                     _pendingLateJoinActivation = true;
                 else
                     _viewCallbacks?.OnLateJoinActivated(this);
@@ -287,7 +296,8 @@ namespace xpTURN.Klotho.Core
         /// SeedLateJoinFullState — only the payload source differs.
         /// Peer-to-peer, this peer then goes on after the newest tick at which the host holds its command, as after the
         /// full state of a reconnect within the session (ResetInputsAfterFullState): the host keeps what the app sent
-        /// before it restarted, and an input that would aim at that tick or before goes to the tick after it.
+        /// before it restarted, and an input that would aim at that tick or before goes to the tick after it. Its reliable
+        /// commands go on from the newest sequence number the host has taken of this player.
         /// A player that joined late holds its join tick (ReconnectPayload.JoinTick) as a late joiner does: it takes
         /// none of its own commands before it, and neither requires nor predicts itself there.
         /// </summary>
@@ -309,8 +319,10 @@ namespace xpTURN.Klotho.Core
                 if (newestHeldTick != int.MinValue)
                 {
                     _lastSentCmdTick = newestHeldTick;
+                    _lastOwnSlotTick = newestHeldTick;
                     _sentTickAtCorrectiveReset = newestHeldTick >= payload.FullStateTick ? newestHeldTick : -1;
                 }
+                _reliableTracker.ContinueSequenceAfter(LocalPlayerId, payload.FullStateNewestReliableSequence);
                 if (payload.JoinTick != int.MinValue)
                     _inputBuffer.SetJoinTick(LocalPlayerId, payload.JoinTick);
             }
@@ -319,6 +331,8 @@ namespace xpTURN.Klotho.Core
         /// <summary>
         /// P2P Late Join full-state application. Mirrors the SD path's catchup entry but skips
         /// SD-only fields (_serverDrivenNetwork, _pendingVerifiedQueue, _lastServerVerifiedTick).
+        /// The state is the one before tick runs, so the verified ticks end at tick - 1: a P2P peer's verified tick is
+        /// the last tick it ran on confirmed commands, where an SD client's is the tick after it.
         /// </summary>
         private void ApplyP2PLateJoinFullState(int tick, byte[] stateData, long stateHash)
         {
@@ -330,7 +344,7 @@ namespace xpTURN.Klotho.Core
                 CommandPool.Return(_pendingCommands[i]);
             _pendingCommands.Clear();
 
-            _lastVerifiedTick = tick;
+            _lastVerifiedTick = tick - 1;
             _lastMatchedSyncTick = tick;
             _prevMatchedSyncTick = 0;
             _lastMismatchedSyncTick = -1; // new baseline — stale mismatch records no longer apply

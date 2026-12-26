@@ -54,11 +54,42 @@ namespace xpTURN.Klotho.Core
         // request, from the tick it served then. Cleared when no answer is awaited any more: a reconnect, a corrective
         // reset, the end of the session.
         private int _resyncAnswersAwaited;
+        internal bool AwaitsResyncAnswer => _resyncAnswersAwaited > 0;
         private int _lastResyncAppliedTick = int.MinValue;
 
         // Whether the last full state applied was such a later answer. The network service sends this guest's
         // CatchupComplete again after it.
         internal bool LastFullStateWasLaterResyncAnswer { get; private set; }
+
+        // Peer-to-peer guest: its own reliable commands, in sequence order, from when it asks for a full state or loses
+        // its link until it goes on from the state it applied. They are neither stored nor sent meanwhile, so the
+        // sequence number the host sends with the state stays the newest the host has taken: a command sent in between
+        // could run on the host at a tick this guest never runs it at. Applying the state adds those the input buffer
+        // held (ResetInputsAfterFullState).
+        private bool _holdsOwnReliableCommands;
+        private readonly List<ICommand> _heldReliableCommands = new List<ICommand>();
+
+        // The held command InputCommand is given to send, which it does not hold again.
+        private ICommand _releasedReliableCommand;
+
+        // How long the commands are held after a state is applied while another answer is awaited, and for how long they
+        // have been. A guest that gave its resync up holds them for as long as a request waits for its answer at most.
+        private const float ReliableHoldMs = ResyncPolicy.RESYNC_RESPONSE_COOLDOWN_MS + 500f;
+        private float _reliableHoldMs;
+
+        // The answers still awaited when the hold last ended without them: the host answers the requests that reach it
+        // within one cooldown with a single state, so as many may never come. The commands are not held for them again.
+        // One that comes is taken as any other.
+        private int _resyncAnswersOverdue;
+
+        // Set when this guest gives its resync up. Its ticks stand far behind the host's then, and a command sent at one
+        // of them reaches the host past its rollback window: the commands wait for the host's corrective reset, or the
+        // next full state, which brings the guest back to the host's ticks.
+        private bool _holdsUntilReset;
+
+        // FullStateResponseMessage.NewestReliableSequence of the last such state applied: this guest's reliable commands
+        // up to it are the host's to bring, and InputCommand drops this guest's copies.
+        private int _hostReliableSequence = -1;
 
         // The tick of the last full state this host served, and its current tick then. The network service registers
         // the requester's catch-up from the served tick.
@@ -301,20 +332,79 @@ namespace xpTURN.Klotho.Core
                 // The answers asked for are no longer awaited: the network service stops expecting them with the
                 // report, and one that arrives late is dropped as unexpected rather than applied as a later answer.
                 _resyncAnswersAwaited = 0;
+                _holdsUntilReset = true;
+                _reliableHoldMs = 0f;
                 return;
             }
 
             _resyncState = ResyncState.Requested;
             _resyncElapsedMs = 0;
             CloseFollowWindow();
+            HoldOwnReliableCommands();
 
             _logger?.KWarning($"[KlothoEngine][FullStateResync] requested (attempt {_resyncRetryCount}/{_simConfig.ResyncMaxRetries})");
+            _resyncAnswersOverdue = Math.Min(_resyncAnswersOverdue, _resyncAnswersAwaited);
             _resyncAnswersAwaited++;
             _networkService.SendFullStateRequest(CurrentTick);
         }
 
+        // A network service that does not carry the host's sequence number leaves the commands as they are.
+        private void HoldOwnReliableCommands()
+        {
+            _holdsOwnReliableCommands = _networkService is KlothoNetworkService;
+            _holdsUntilReset = false;
+        }
+
+        private void HoldReliableCommand(ICommand command)
+        {
+            int sequence = ((IReliableCommand)command).SequenceNumber;
+            int index = _heldReliableCommands.Count;
+            while (index > 0 && ((IReliableCommand)_heldReliableCommands[index - 1]).SequenceNumber > sequence)
+                index--;
+            if (index > 0 && ((IReliableCommand)_heldReliableCommands[index - 1]).SequenceNumber == sequence)
+            {
+                CommandPool.Return(command);
+                return;
+            }
+            _heldReliableCommands.Insert(index, command);
+        }
+
+        // Once per update that runs ticks, after the network service's: this guest has applied the full state it asked
+        // for, or given it up, and its CatchupComplete is out. While another answer to its resync may still come the
+        // commands are held on: the host leaves out of that state what reaches it after it has served it. The answer
+        // comes once the host's cooldown has passed; a host that was sent several requests meanwhile answers only the
+        // last, so the hold ends ReliableHoldMs after the state applied at the latest. A guest that gave its resync up
+        // holds them until the host's reset (_holdsUntilReset), for RESYNC_TIMEOUT_MS at most. A frame counts for one tick
+        // interval at most, so that a hitch does not use up the hold. A command the game issues while these go out joins
+        // the list behind them.
+        private void ReleaseHeldReliableCommands(float deltaTime)
+        {
+            if (!_holdsOwnReliableCommands)
+                return;
+            if (_holdsUntilReset || _resyncAnswersAwaited > _resyncAnswersOverdue)
+            {
+                _reliableHoldMs += Math.Min(deltaTime * 1000f, _simConfig.TickIntervalMs);
+                if (_reliableHoldMs <= (_holdsUntilReset ? RESYNC_TIMEOUT_MS : ReliableHoldMs))
+                    return;
+                _resyncAnswersOverdue = _resyncAnswersAwaited;
+            }
+            while (_heldReliableCommands.Count > 0)
+            {
+                _releasedReliableCommand = _heldReliableCommands[0];
+                _heldReliableCommands.RemoveAt(0);
+                InputCommand(_releasedReliableCommand);
+            }
+            _holdsOwnReliableCommands = false;
+        }
+
+        internal void EndResyncWait() => _resyncState = ResyncState.None;
+
         private void CheckResyncTimeout(float deltaTime)
         {
+            // The host sends a full state with the reconnect. A request that times out meanwhile is lost with the link, or
+            // asks for a second state; given up, the reconnect's own state would come as an unexpected one.
+            if (_networkService is KlothoNetworkService service && service.IsReconnecting)
+                return;
             _resyncElapsedMs += deltaTime * 1000f;
             if (_resyncElapsedMs >= RESYNC_TIMEOUT_MS)
             {
@@ -644,11 +734,23 @@ namespace xpTURN.Klotho.Core
 
             // The catchup brings back the reliable commands held at `tick` and later, and the state holds the effect
             // of those before it. Each player's high-water for that earlier part survives the clear, so a retry of
-            // one is dropped here as it is on the host.
+            // one is dropped here as it is on the host. This guest's own go by the host's sequence number instead: those
+            // the host has not taken are held here and sent again (ReleaseHeldReliableCommands), at a new tick.
             _inputBuffer.SnapshotReliableHighWaterBefore(tick, _reliableHighWaterScratch);
+            HoldOwnReliableCommands();
+            if (_holdsOwnReliableCommands)
+            {
+                ICommand own;
+                while ((own = _inputBuffer.TakeReliableCommand(LocalPlayerId)) != null)
+                    HoldReliableCommand(own);
+                _reliableHighWaterScratch.Remove(LocalPlayerId);
+                _reliableHoldMs = 0f;
+                _hostReliableSequence = ((KlothoNetworkService)_networkService).FullStateNewestReliableSequence;
+            }
             _inputBuffer.Clear();
             _inputBuffer.RestoreReliableHighWater(_reliableHighWaterScratch);
             _lateJoinPrefillEndTick = int.MinValue;
+            _ownCommandFloorTick = int.MinValue;
             // The forward gap fill starts after the host's tick, so a command lost on the way after that tick is sent
             // again and none at or before it is. An input that would aim at that tick or before goes to the tick after
             // it, as after a corrective reset. Below `tick` no input aims that low, and the marker is cleared so that an earlier
@@ -657,10 +759,14 @@ namespace xpTURN.Klotho.Core
             {
                 int newestHeldTick = service.FullStateNewestHeldTick;
                 _lastSentCmdTick = newestHeldTick;
+                _lastOwnSlotTick = newestHeldTick;
                 _sentTickAtCorrectiveReset = newestHeldTick >= tick ? newestHeldTick : -1;
             }
             else if (_lastSentCmdTick < 0)
+            {
                 _lastSentCmdTick = tick - 1;
+                _lastOwnSlotTick = tick - 1;
+            }
         }
 
         /// <summary>
@@ -1053,6 +1159,7 @@ namespace xpTURN.Klotho.Core
                 _sentTickAtCorrectiveReset = _lastSentCmdTick;
                 // The reset ends the resync awaited (the host drops the requests it holds when it resets).
                 _resyncAnswersAwaited = 0;
+                _holdsUntilReset = false;
             }
 
             if (hashMatched)
@@ -1106,6 +1213,11 @@ namespace xpTURN.Klotho.Core
             if (!_networkService.IsHost) return;
 
             LastServedFullStateAtTick = CurrentTick;
+
+            // A pending rollback to a tick before the end of the verified ticks changes the state there — a reliable
+            // command stored for such a tick, say — so it runs first. One to that end or later leaves that state as it is.
+            if (_hasPendingRollback && _pendingRollbackTick < _lastVerifiedTick + 1)
+                FlushPendingRollback();
 
             // A P2P host's ticks past its verified tick ran on predicted inputs — of the requester above all, whose
             // commands reach it a link late. It serves the state at the end of its verified ticks when the simulation

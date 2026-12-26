@@ -58,6 +58,9 @@ namespace xpTURN.Klotho.Input
         private readonly Dictionary<int, int> _reliableSeqHighWater
             = new Dictionary<int, int>();
 
+        // The tick below which ClearBefore has discarded the commands.
+        private int _clearedBeforeTick = int.MinValue;
+
         private int _oldestTick = int.MaxValue;
         private int _newestTick = int.MinValue;
 
@@ -124,8 +127,10 @@ namespace xpTURN.Klotho.Input
         /// for the ownership contract. The buffer never returns a rejected arrival to
         /// CommandPool; checked callers dispose Dropped* instances themselves when they can prove
         /// sole ownership, and must never Return an AlreadyStored arrival (buffer property).
+        /// <paramref name="confirmed"/>: the command comes in a peer-to-peer host's catch-up batch, which holds every
+        /// reliable command of its ticks (see AddSystemCommand).
         /// </summary>
-        public CommandStoreResult AddCommandChecked(ICommand command, bool overwriteExisting = false)
+        public CommandStoreResult AddCommandChecked(ICommand command, bool overwriteExisting = false, bool confirmed = false)
         {
             if (command == null)
                 return CommandStoreResult.DroppedNull;
@@ -142,7 +147,7 @@ namespace xpTURN.Klotho.Input
 
             if (command is ISystemCommand)
             {
-                AddSystemCommand(command);
+                AddSystemCommand(command, confirmed);
                 return CommandStoreResult.Stored;
             }
 
@@ -242,7 +247,7 @@ namespace xpTURN.Klotho.Input
             return _sealedTickPlayer.Contains(sealKey);
         }
 
-        private void AddSystemCommand(ICommand command)
+        private void AddSystemCommand(ICommand command, bool confirmed)
         {
             // Client-side reliable dedup. AddSystemCommand is a dedup-free List.Add, so a reliable
             // command redelivered/reprocessed at the same commit tick would double-execute. The
@@ -250,12 +255,19 @@ namespace xpTURN.Klotho.Input
             // drops any seq <= high-water silently. Safe against rollback: server-driven reliable lands
             // at a verified tick (below the rollback floor, never wiped/re-added); peer-to-peer preserves
             // committed reliable across the rollback wipe (see ClearAfter) — neither path re-adds.
+            // A peer-to-peer catch-up batch can reach this peer after a later command of the same player — one relayed
+            // to it, or its own, issued since — so there a sequence number at or below the high-water is a duplicate only
+            // when the buffer holds that command, or when the buffer has discarded the command's tick.
             if (command is IReliableCommand rel)
             {
                 if (_reliableSeqHighWater.TryGetValue(command.PlayerId, out int hw)
                     && rel.SequenceNumber <= hw)
-                    return;   // duplicate — ignore (arrival is caller-owned; not buffer property)
-                _reliableSeqHighWater[command.PlayerId] = rel.SequenceNumber;
+                {
+                    if (!confirmed || command.Tick < _clearedBeforeTick || HoldsReliableCommand(command.PlayerId, rel.SequenceNumber))
+                        return;   // duplicate — ignore (arrival is caller-owned; not buffer property)
+                }
+                else
+                    _reliableSeqHighWater[command.PlayerId] = rel.SequenceNumber;
             }
 
             int tick = command.Tick;
@@ -282,9 +294,48 @@ namespace xpTURN.Klotho.Input
             UpdateBounds(tick);
         }
 
-        // True when AddSystemCommand would drop a reliable command with this sequence number as a duplicate.
+        private bool HoldsReliableCommand(int playerId, int sequenceNumber)
+        {
+            foreach (var kv in _systemCommands)
+            {
+                var list = kv.Value;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i].PlayerId == playerId && list[i] is IReliableCommand rel && rel.SequenceNumber == sequenceNumber)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        // True when AddSystemCommand would drop a reliable command with this sequence number as a duplicate, unless it
+        // comes in a catch-up batch.
         internal bool IsReliableDuplicate(int playerId, int sequenceNumber)
             => _reliableSeqHighWater.TryGetValue(playerId, out int hw) && sequenceNumber <= hw;
+
+        // The newest sequence number taken of playerId's reliable commands, or -1.
+        internal int NewestReliableSequenceOf(int playerId)
+            => _reliableSeqHighWater.TryGetValue(playerId, out int hw) ? hw : -1;
+
+        // Takes one of playerId's reliable commands out of the buffer, whatever its tick, or returns null when the buffer
+        // holds none. The caller owns it.
+        internal ICommand TakeReliableCommand(int playerId)
+        {
+            foreach (var kv in _systemCommands)
+            {
+                var list = kv.Value;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var command = list[i];
+                    if (command.PlayerId == playerId && command is IReliableCommand)
+                    {
+                        list.RemoveAt(i);
+                        return command;
+                    }
+                }
+            }
+            return null;
+        }
 
         // Each player's high-water among the reliable commands before `tick`: one below the lowest sequence
         // number held at `tick` or later, which a full state applied at `tick` gets back through the catchup;
@@ -524,6 +575,9 @@ namespace xpTURN.Klotho.Input
 
         public void ClearBefore(int tick)
         {
+            if (tick > _clearedBeforeTick)
+                _clearedBeforeTick = tick;
+
             // Use cached list (GC prevention)
             _ticksToRemoveCache.Clear();
 
@@ -665,6 +719,7 @@ namespace xpTURN.Klotho.Input
 
             _sealedTickPlayer.Clear();
             _reliableSeqHighWater.Clear();   // match reset — fresh reliable seq sequence
+            _clearedBeforeTick = int.MinValue;
 
             _oldestTick = int.MaxValue;
             _newestTick = int.MinValue;

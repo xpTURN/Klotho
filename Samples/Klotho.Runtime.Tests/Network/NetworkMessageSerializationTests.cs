@@ -303,12 +303,47 @@ namespace xpTURN.Klotho.Network.Tests
             });
 
             Assert.IsNotNull(new MessageSerializer().Deserialize(current, current.Length), "precondition: the current layout is read");
+            Assert.IsNull(new MessageSerializer().Deserialize(current, current.Length - 8));
+        }
+
+        [Test]
+        public void FullStateResponseMessage_RoundTrip_PreservesTheNewestReliableSequence()
+        {
+            var original = new FullStateResponseMessage
+            {
+                Tick = 500,
+                StateHash = 7,
+                StateData = new byte[] { 1, 2, 3 },
+                NewestHeldTick = 523,
+                NewestReliableSequence = 12,
+            };
+            var restored = RoundTrip<FullStateResponseMessage>(original);
+
+            Assert.AreEqual(12, restored.NewestReliableSequence);
+            Assert.AreEqual(523, restored.NewestHeldTick);
+            Assert.AreEqual(-1, RoundTrip<FullStateResponseMessage>(new FullStateResponseMessage { StateData = new byte[] { 1 } }).NewestReliableSequence,
+                "a response that sets none");
+        }
+
+        // An earlier build's message, which ends with the newest held tick.
+        [Test]
+        public void AFullStateResponseWithoutTheNewestReliableSequence_IsNotRead()
+        {
+            var current = new MessageSerializer().Serialize(new FullStateResponseMessage
+            {
+                Tick = 500,
+                StateHash = 7,
+                StateData = new byte[] { 1, 2, 3 },
+                NewestReliableSequence = 12,
+            });
+
+            Assert.IsNotNull(new MessageSerializer().Deserialize(current, current.Length), "precondition: the current layout is read");
             Assert.IsNull(new MessageSerializer().Deserialize(current, current.Length - 4));
         }
 
-        // A later build's message with a field past the newest held tick.
+        // A later build's message with a field past the newest reliable sequence.
         [Test]
-        public void AFullStateResponseWithBytesAfterTheNewestHeldTick_KeepsItsFields()
+        public void AFullStateResponseWithBytesAfterTheNewestReliableSequence_KeepsItsFields()
         {
             var current = new MessageSerializer().Serialize(new FullStateResponseMessage
             {
@@ -317,6 +352,7 @@ namespace xpTURN.Klotho.Network.Tests
                 StateData = new byte[] { 1, 2, 3 },
                 StaticFingerprint = 9,
                 NewestHeldTick = 523,
+                NewestReliableSequence = 12,
             });
             var longer = new byte[current.Length + 4];
             Array.Copy(current, longer, current.Length);
@@ -330,6 +366,7 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(3, restored.StateData.Length);
             Assert.AreEqual(9, restored.StaticFingerprint);
             Assert.AreEqual(523, restored.NewestHeldTick);
+            Assert.AreEqual(12, restored.NewestReliableSequence);
         }
 
         #endregion

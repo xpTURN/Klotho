@@ -326,7 +326,8 @@ namespace xpTURN.Klotho.Network.Tests
                 n++;
                 int target = peer.Engine.CurrentTick + peer.Engine.InputDelay + peer.Engine.RecommendedExtraDelay;
                 peer.Engine.InputCommand(command);
-                if (recordInputs)
+                // The engine takes no input while the guest awaits the end of the host's stand-ins.
+                if (recordInputs && command.Tick != 0)
                     _rec.NewInputs.Add((target, command.Tick));
             };
         }

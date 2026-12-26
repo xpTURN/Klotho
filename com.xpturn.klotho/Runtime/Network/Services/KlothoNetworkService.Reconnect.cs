@@ -12,7 +12,6 @@ namespace xpTURN.Klotho.Network
         private const int DISCONNECT_INPUT_PREDICTION_LIMIT = 0; // 0 = unlimited until timeout
         private const int TRANSPORT_RECONNECT_INTERVAL_MS = 1000;
         private const int RECONNECT_REQUEST_TIMEOUT_MS = 5000;
-        private const int RECONNECT_FULLSTATE_TIMEOUT_MS = 5000;
         private DisconnectedPlayerInfo[] _disconnectedPlayerInfoPool;
         private int _disconnectedPlayerCount;
         private ICommand _emptyCommandCache;
@@ -29,9 +28,12 @@ namespace xpTURN.Klotho.Network
         // Reconnect: guest reconnect state
         private enum ReconnectState { None, WaitingForTransport, SendingRequest, WaitingForFullState, Failed }
         private ReconnectState _reconnectState;
+
+        // Guest: from the link loss until the reconnect's full state has arrived or the reconnect has failed.
+        internal bool IsReconnecting => _reconnectState != ReconnectState.None && _reconnectState != ReconnectState.Failed;
+
         private long _reconnectStartTimeMs;
         private long _reconnectRequestSentTime;
-        private long _fullStateRequestTime;
         private int _reconnectRetryCount;
         private long _lastTransportReconnectTime;
 
@@ -99,10 +101,8 @@ namespace xpTURN.Klotho.Network
         // Returns true ONLY for actively reconnecting peers (IsReconnect=true). Cold-start
         // LateJoin peers (IsReconnect=false) return false — the watchdog may presume one dropped once
         // the stall tick reaches its JoinTick; below it the watchdog passes it by (JoinTickOf).
-        // A reconnect whose CatchupComplete named a tick past its JoinTick returns false too: the
-        // stand-in has stopped for it, and the ticks below the tick it named are the player's own. So
-        // does one whose own command has reached the host after its CatchupComplete (OwnCommandHeard):
-        // the stand-in has stopped for it as well, and no peer fills a tick it leaves empty. So does an
+        // A reconnect whose CatchupComplete has arrived returns false too: the stand-in has stopped for it,
+        // and no peer fills a tick it leaves empty. So does an
         // in-session resync whose CatchupComplete has not arrived once a stall at its JoinTick reaches the end
         // of the rollback window: _localTick is the tick last run and the verified tick stops one below the
         // join tick, so the host's verified tick is then MaxRollbackTicks behind its current tick. The stand-in
@@ -115,9 +115,8 @@ namespace xpTURN.Klotho.Network
             foreach (var kvp in _lateJoinCatchups)
             {
                 var info = kvp.Value;
-                if (info.PlayerId == playerId && info.IsReconnect && !info.OwnCommandHeard
-                    && !(info.CompletionReceived && info.FirstOwnTick > info.JoinTick)
-                    && !(info.IsInSessionResync && !info.CompletionReceived && _localTick >= info.JoinTick + _simConfig.MaxRollbackTicks - 2))
+                if (info.PlayerId == playerId && info.IsReconnect && !info.CompletionReceived
+                    && !(info.IsInSessionResync && _localTick >= info.JoinTick + _simConfig.MaxRollbackTicks - 2))
                     return true;
             }
             return false;
@@ -272,18 +271,10 @@ namespace xpTURN.Klotho.Network
                 int joinTick = JoinTickOf(info.PlayerId);
                 if (joinTick > injectStartTick)
                     injectStartTick = joinTick;
-                // A CatchupComplete past the join tick: the guest sends its own commands from the tick it names, so the
-                // stand-in stops, and the quorum-miss watchdog takes the player as any other (IsPlayerInActiveCatchup).
-                // One that names the join tick leaves the stand-in on until the catch-up completes or a command of the
-                // guest's own reaches the host after it — the guest's first command there can reach the host after the
-                // host has run that tick.
-                if (info.CompletionReceived && info.FirstOwnTick > info.JoinTick)
-                    continue;
-                // A command of the guest's own has reached the host after its CatchupComplete: the guest sends its own
-                // commands, so the stand-in stops, and the quorum-miss watchdog takes the player as any other
-                // (IsPlayerInActiveCatchup). A stand-in past it would land on ticks the guest's commands hold on the
-                // other peers.
-                if (info.OwnCommandHeard)
+                // The guest's CatchupComplete has arrived: the host has told it the last tick filled for it
+                // (SendStandInEnd), and the guest's own commands start after that tick. The quorum-miss watchdog takes
+                // the player as any other (IsPlayerInActiveCatchup).
+                if (info.CompletionReceived)
                     continue;
                 // An in-session resync: the guest sends its own commands from the join tick on, so the stand-in stops
                 // below it. A stand-in there would be overwritten by the guest's command on every peer after they had
@@ -484,8 +475,7 @@ namespace xpTURN.Klotho.Network
                 // already initiated the catchup flow (peerId<->playerId remapped in
                 // HandleReconnectRequest, catchup batches in transit), and presuming a drop here
                 // would emit a false positive every reconnect whose first-real-input latency
-                // exceeds QuorumMissDropTicks. Not once its CatchupComplete named a tick past its
-                // JoinTick, nor once a command of its own has reached the host after its CatchupComplete:
+                // exceeds QuorumMissDropTicks. Not once its CatchupComplete has arrived:
                 // the stand-in has stopped, and no peer fills a tick the player leaves empty. Nor an in-session
                 // resync whose CatchupComplete has not arrived once a stall at its JoinTick reaches the end of the
                 // rollback window.
@@ -559,6 +549,15 @@ namespace xpTURN.Klotho.Network
             if (_simConfig != null && command.Tick > currentTick + _simConfig.MaxRollbackTicks)
                 return;
 
+            ReleasePresumedDrop(info, $"real input arrived at tick {command.Tick}");
+        }
+
+        private void ReleasePresumedDrop(DisconnectedPlayerInfo info, string reason)
+        {
+            int playerId = info.PlayerId;
+            int stallTick = (_engine?.LastVerifiedTick ?? info.LastConfirmedTick) + 1;
+            int currentTick = _engine?.CurrentTick ?? stallTick;
+
             // Close the unfilled window BEFORE releasing, so the chain cannot stall once the
             // fill paths deactivate (presumed-drop clear → player "connected" → disconnect-fill
             // stops). Fill the ENTIRE presumed window [stallTick, currentTick],
@@ -583,7 +582,7 @@ namespace xpTURN.Klotho.Network
             _engine?.NotifyPlayerReconnected(playerId);
             BroadcastPlayerState(playerId, PlayerStateChange.Reconnected);
 
-            _logger?.KInformation($"[KlothoNetworkService][PresumedDrop] False positive — real input arrived at tick {command.Tick} (stallTick={stallTick}): playerId={playerId}, presumedDurationTicks={presumedDuration}");
+            _logger?.KInformation($"[KlothoNetworkService][PresumedDrop] False positive — {reason} (stallTick={stallTick}): playerId={playerId}, presumedDurationTicks={presumedDuration}");
         }
 
         // Promote a presumed-drop entry to a confirmed transport disconnect. Called from
@@ -798,8 +797,9 @@ namespace xpTURN.Klotho.Network
             if (!_transport.Connect(_transport.RemoteAddress, _transport.RemotePort))
             {
                 _logger?.KError($"[KlothoNetworkService] Reconnect transport start failed — aborting reconnect");
-                _reconnectState = ReconnectState.None;
+                _reconnectState = ReconnectState.Failed;
                 Phase = SessionPhase.Disconnected;
+                OnReconnectFailed?.Invoke(ReconnectRejectReason.TransportStartFailed);
             }
         }
 
@@ -819,7 +819,7 @@ namespace xpTURN.Klotho.Network
 
         private void UpdateReconnect()
         {
-            if (_reconnectState == ReconnectState.None)
+            if (!IsReconnecting)
                 return;
 
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -832,6 +832,10 @@ namespace xpTURN.Klotho.Network
                 OnReconnectFailed?.Invoke(ReconnectRejectReason.TimedOut);
                 return;
             }
+
+            // The answer and the state come on the link the request went out on: without it, connect and ask anew.
+            if (!_transport.IsConnected)
+                _reconnectState = ReconnectState.WaitingForTransport;
 
             switch (_reconnectState)
             {
@@ -863,26 +867,7 @@ namespace xpTURN.Klotho.Network
                     break;
 
                 case ReconnectState.WaitingForFullState:
-                    if (now - _fullStateRequestTime > RECONNECT_FULLSTATE_TIMEOUT_MS)
-                    {
-                        _reconnectRetryCount++;
-                        if (_reconnectRetryCount > _sessionConfig.ReconnectMaxRetries)
-                        {
-                            _reconnectState = ReconnectState.Failed;
-                            Phase = SessionPhase.Disconnected;
-                            OnReconnectFailed?.Invoke(ReconnectRejectReason.MaxRetries);
-                            return;
-                        }
-                        if (_transport.IsConnected)
-                        {
-                            _reconnectState = ReconnectState.SendingRequest;
-                            SendReconnectRequest();
-                        }
-                        else
-                        {
-                            _reconnectState = ReconnectState.WaitingForTransport;
-                        }
-                    }
+                    // The state follows the accept on the same reliable link: it arrives, or the link is lost.
                     break;
             }
         }
@@ -903,7 +888,6 @@ namespace xpTURN.Klotho.Network
             RebuildPlayerList(msg.Roster, useReady: false, useNames: true, rosterTickets: msg.RosterTickets);
 
             _reconnectState = ReconnectState.WaitingForFullState;
-            _fullStateRequestTime = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
             // Defensive — primary application happens via InitializeFromConnection pending buffer.
             // Warm Reconnect (this handler reached): engine reused → overwrites prior value.
@@ -977,7 +961,7 @@ namespace xpTURN.Klotho.Network
 
         private void HandleReconnectReject(ReconnectRejectMessage msg)
         {
-            if (_reconnectState == ReconnectState.None)
+            if (!IsReconnecting)
                 return;
 
             _reconnectState = ReconnectState.Failed;
@@ -1216,11 +1200,13 @@ namespace xpTURN.Klotho.Network
             {
                 PeerId = peerId,
                 PlayerId = msg.PlayerId,
+                ServedTick = ServedFullStateTickOr(currentTick),
                 LastSentTick = ServedFullStateTickOr(currentTick) - 1,
                 JoinTick = joinTick,
                 CatchupEndTick = CatchupEndTickFor(joinTick),
                 IsReconnect = true,
             };
+            SendHeldSystemCommands(peerId, ServedFullStateTickOr(currentTick));
 
             // Zombie cleanup: disconnect port-retry sibling sockets from the same reconnecting
             // client. KlothoConnection's reconnect pattern accepts multiple transport sockets;

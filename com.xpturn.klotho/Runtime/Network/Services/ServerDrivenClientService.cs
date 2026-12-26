@@ -62,6 +62,9 @@ namespace xpTURN.Klotho.Network
         private const int RECONNECT_REQUEST_TIMEOUT_MS = 5000;
         private const int TRANSPORT_RECONNECT_INTERVAL_MS = 1000;
 
+        // Guest: what reached the transport between the connection's completion and this service.
+        private List<(int peerId, byte[] data)> _heldByConnection;
+
         // Message cache (GC avoidance)
         private readonly ClientInputMessage _clientInputCache = new ClientInputMessage();
         private readonly ClientInputBundleMessage _bundleCache = new ClientInputBundleMessage();
@@ -283,9 +286,23 @@ namespace xpTURN.Klotho.Network
             }
             ApplyOrPendExtraDelay(seedExtraDelay, seedSource);
 
+            _heldByConnection = result.TakeHeld();
+
             _transport.OnDataReceived += HandleDataReceived;
             _transport.OnConnected += HandleConnected;
             _transport.OnDisconnected += HandleDisconnected;
+        }
+
+        // The first Update, or a message that comes before it, runs these first: they are older.
+        private void HandleHeldByConnection()
+        {
+            var held = _heldByConnection;
+            if (held == null)
+                return;
+            _heldByConnection = null;
+            // The game may leave the room from a callback of one of them.
+            for (int i = 0; i < held.Count && Phase != SessionPhase.Disconnected; i++)
+                HandleDataReceived(held[i].peerId, held[i].data, held[i].data.Length);
         }
 
         public void SubscribeEngine(IKlothoEngine engine)
@@ -399,6 +416,8 @@ namespace xpTURN.Klotho.Network
         public void JoinRoom(string roomName)
         {
             _roomId = int.TryParse(roomName, out var id) ? id : -1;
+            if (_reconnectState == ReconnectState.Failed)
+                _reconnectState = ReconnectState.None;
             _sharedClock = new SharedTimeClock(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), 0);
             Phase = SessionPhase.Lobby;
         }
@@ -434,6 +453,8 @@ namespace xpTURN.Klotho.Network
             DrainUnackedInputs();
             _sessionMagic = 0;
             _reconnectToken = 0;
+            _reconnectState = ReconnectState.None;
+            _heldByConnection = null;
             _gameStartTime = 0;
             _localPlayerId = 0;
             Phase = SessionPhase.Disconnected;
@@ -686,6 +707,7 @@ namespace xpTURN.Klotho.Network
 
         public void Update()
         {
+            HandleHeldByConnection();
             _transport?.PollEvents();
 
             UpdateReconnect();
@@ -708,6 +730,13 @@ namespace xpTURN.Klotho.Network
 
         private void HandleDataReceived(int peerId, byte[] data, int length)
         {
+            if (_heldByConnection != null)
+            {
+                HandleHeldByConnection();
+                // The game left the room from a callback of one of them.
+                if (Phase == SessionPhase.Disconnected)
+                    return;
+            }
             var message = _messageSerializer.Deserialize(data, length);
             if (message == null)
             {
@@ -1219,6 +1248,10 @@ namespace xpTURN.Klotho.Network
                 return;
             }
 
+            // The attempt of a reconnect that has failed came up late: the session is over for this client.
+            if (_reconnectState == ReconnectState.Failed)
+                return;
+
             Phase = SessionPhase.Syncing;
             var joinMsg = new PlayerJoinMessage { DeviceId = GetDeviceId() };
             _logger?.KInformation($"[SDClientService] Connected to server, sending PlayerJoinMessage (deviceId='{joinMsg.DeviceId}')");
@@ -1242,7 +1275,7 @@ namespace xpTURN.Klotho.Network
                 _reconnectRetryCount = 0;
                 OnReconnecting?.Invoke();
             }
-            else
+            else if (_reconnectState == ReconnectState.None || _reconnectState == ReconnectState.Failed)
             {
                 Phase = SessionPhase.Disconnected;
             }
@@ -1305,7 +1338,7 @@ namespace xpTURN.Klotho.Network
 
         private void HandleReconnectReject(ReconnectRejectMessage msg)
         {
-            if (_reconnectState == ReconnectState.None)
+            if (_reconnectState == ReconnectState.None || _reconnectState == ReconnectState.Failed)
                 return;
 
             _reconnectState = ReconnectState.Failed;
@@ -1319,7 +1352,7 @@ namespace xpTURN.Klotho.Network
 
         private void UpdateReconnect()
         {
-            if (_reconnectState == ReconnectState.None)
+            if (_reconnectState == ReconnectState.None || _reconnectState == ReconnectState.Failed)
                 return;
 
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -1332,6 +1365,10 @@ namespace xpTURN.Klotho.Network
                 OnReconnectFailed?.Invoke(ReconnectRejectReason.TimedOut);
                 return;
             }
+
+            // The answer and the state come on the link the request went out on: without it, connect and ask anew.
+            if (!_transport.IsConnected)
+                _reconnectState = ReconnectState.WaitingForTransport;
 
             switch (_reconnectState)
             {

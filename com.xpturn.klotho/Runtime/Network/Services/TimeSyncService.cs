@@ -18,6 +18,11 @@ namespace xpTURN.Klotho.Network
         private int _head;
         private int _count;
 
+        // ── The host's lead over this peer (ring buffer; a P2P guest's) ──
+        private readonly float[] _hostLead = new float[FRAME_WINDOW_SIZE];
+        private int _hostHead;
+        private int _hostCount;
+
         // ── Idle input detection ──
         private readonly bool[] _recentInputIdle = new bool[IDLE_INPUT_WINDOW];
         private int _inputHead;
@@ -80,9 +85,31 @@ namespace xpTURN.Klotho.Network
         // Advantage samples in the window (input samples not counted).
         internal int SampleCount => _count;
 
-        // Clears the advantage samples only; the input-idle window is kept.
+        // The host's lead over this peer: its samples in the window and their mean, positive when this peer is behind.
+        internal int HostSampleCount => _hostCount;
+        internal float HostLeadMean { get; private set; }
+
+        internal void AdvanceHostFrame(float hostLead)
+        {
+            _hostLead[_hostHead] = hostLead;
+            _hostHead = (_hostHead + 1) % FRAME_WINDOW_SIZE;
+            if (_hostCount < FRAME_WINDOW_SIZE)
+                _hostCount++;
+
+            HostLeadMean = CalculateMean(_hostLead, _hostCount);
+        }
+
+        private void ResetHostSamples()
+        {
+            _hostHead = 0;
+            _hostCount = 0;
+            HostLeadMean = 0;
+        }
+
+        // Clears the advantage samples, the host's among them; the input-idle window is kept.
         internal void ResetAdvantageSamples()
         {
+            ResetHostSamples();
             _head = 0;
             _count = 0;
             LocalAdvantageMean = 0;
@@ -97,6 +124,7 @@ namespace xpTURN.Klotho.Network
 
         public void Reset()
         {
+            ResetHostSamples();
             _head = 0;
             _count = 0;
             _inputHead = 0;

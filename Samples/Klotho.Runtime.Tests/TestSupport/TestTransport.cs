@@ -86,8 +86,15 @@ namespace xpTURN.Klotho.Helper.Tests
         public event Action<int> OnPeerConnected;
         public event Action<int> OnPeerDisconnected;
 
+        /// <summary>
+        /// With this set, Connect starts nothing and returns false.
+        /// </summary>
+        public bool RefuseConnect { get; set; }
+
         public bool Connect(string address, int port)
         {
+            if (RefuseConnect)
+                return false;
             _isHost = false;
             _peerId = _nextPeerId++;
             _peers[_peerId] = this;
@@ -270,6 +277,16 @@ namespace xpTURN.Klotho.Helper.Tests
         {
             _isConnected = false;
             OnDisconnected?.Invoke(reason);
+        }
+
+        /// <summary>
+        /// The link of this guest is lost for the given reason. Each end hears of it once.
+        /// </summary>
+        public void LoseLink(DisconnectReason reason)
+        {
+            _peers.Remove(_peerId);
+            SimulateDisconnect(reason);
+            _hostInstance?.NotifyOrDeferPeerDisconnected(_peerId);
         }
 
         /// <summary>

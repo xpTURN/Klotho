@@ -23,7 +23,9 @@ namespace xpTURN.Klotho.Core
         ///  - **SD mode**: immediately after catchup ends and the warmup burst completes (~100ms delay).
         ///    `CurrentTick` is already ahead by `SDInputLeadTicks` — commands sent here with
         ///    `CurrentTick + InputDelay` will fall inside the server's acceptance window.
-        ///  - **P2P mode**: immediately after CatchingUp → Active transition.
+        ///  - **P2P mode**: once the host has told this peer that it stopped filling in for it — one round trip after
+        ///    the CatchingUp → Active transition. Commands sent before that, from OnCatchupComplete for one, are dropped
+        ///    unless they are system commands.
         /// Invoked after OnCatchupComplete (empty input prefill).
         /// </summary>
         void OnLateJoinActivated(IKlothoEngine engine);

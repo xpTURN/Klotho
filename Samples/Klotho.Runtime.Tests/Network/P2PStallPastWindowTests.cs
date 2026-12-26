@@ -40,7 +40,7 @@ namespace xpTURN.Klotho.Network.Tests
         const int LastDesyncFrames = 300;
         const int MostFramesRequested = 100;
         const int MostEndLag = 30;
-        const int MostResyncs = 3;
+        const int MostResyncs = 2;
         // The verified ticks compared at the end, and those of which the guest's own command must be verified.
         const int EndTicksCompared = 11;
         const int OwnTicksCompared = 50;
@@ -366,11 +366,12 @@ namespace xpTURN.Klotho.Network.Tests
                             yield return new TestCaseData(ev, stall, link, floor, inputs);
         }
 
-        // T1 — past the window the peers recover.
+        // T1 — past the window the peers recover. g1 measures its round trip to the host, which the follow window needs to
+        // read a guest behind on a late link.
         [TestCaseSource(nameof(PastTheWindow))]
         public void AGuestHeldUpPastTheRollbackWindow_Recovers(string ev, int stall, int link, bool floor, string inputs)
         {
-            var run = RunAStall(ev, stall, 3, link, floor, inputs);
+            var run = RunAStall(ev, stall, 3, link, floor, inputs, ageGuestPings: true);
 
             Assert.LessOrEqual(run.LastDesyncAfter, LastDesyncFrames, $"the last desync {run}");
             Assert.LessOrEqual(run.FramesRequested, MostFramesRequested, $"frames the guest stood at a resync request {run}");
@@ -415,14 +416,16 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         // A guest held up before the answer to its resync takes the host's state past the commands it sent, and the host
-        // confirms those ticks with what it ran: the guest needs no further resync after the next one.
-        [TestCase(3, 80, 8)] [TestCase(3, 120, 1)] [TestCase(3, 120, 8)]
-        [TestCase(4, 80, 8)] [TestCase(4, 120, 1)] [TestCase(4, 120, 8)]
-        public void AGuestHeldUpBeforeTheAnswerToItsResync_ResyncsAtMostTwice(int peers, int stall, int link)
+        // confirms those ticks with what it ran. Held up 80 frames, the guest is told the last tick the host filled for it
+        // and needs no further resync. Held up 120, that tick lies further ahead than the guest takes, so its own commands
+        // start after its wait and it resyncs once more at most.
+        [TestCase(3, 80, 1, 1)] [TestCase(3, 80, 8, 1)] [TestCase(3, 120, 1, 2)] [TestCase(3, 120, 8, 2)]
+        [TestCase(4, 80, 1, 1)] [TestCase(4, 80, 8, 1)] [TestCase(4, 120, 1, 2)] [TestCase(4, 120, 8, 2)]
+        public void AGuestHeldUpBeforeTheAnswerToItsResync_Recovers(int peers, int stall, int link, int mostResyncs)
         {
             var run = RunAStall("resync", stall, peers, link, false, "cont");
 
-            Assert.LessOrEqual(run.Resyncs, 2, $"the guest's resyncs {run}");
+            Assert.LessOrEqual(run.Resyncs, mostResyncs, $"the guest's resyncs {run}");
             AssertTheGuestRecovered(run);
         }
 

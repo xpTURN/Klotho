@@ -108,6 +108,9 @@ namespace xpTURN.Klotho.Core
             return next;
         }
 
+        // The next command issued for playerId takes the sequence number after `sequence`.
+        internal void ContinueSequenceAfter(int playerId, int sequence) => _nextSeq[playerId] = sequence + 1;
+
         private void HandleTickExecuted(int executedTick)
         {
             int currentTick = _engine.CurrentTick;

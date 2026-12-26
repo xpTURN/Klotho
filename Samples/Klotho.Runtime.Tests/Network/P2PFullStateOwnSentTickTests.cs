@@ -923,12 +923,14 @@ namespace xpTURN.Klotho.Network.Tests
 
         // The host fills empty commands for the guest while it is away up to its own extra delay ahead, and the guest
         // comes back with the extra delay the host gives it. One run per reconnect hold; the guest sends a command
-        // every tick. Host extra delays 0 and 2 leave the fill short of the guest's first target.
+        // every tick. Host extra delays 0 and 2 leave the fill short of the guest's first target. The guest's commands
+        // start after the fill: each one aimed at that first tick or later runs at the tick it aims at, and those aimed
+        // below it go to that tick.
         [TestCase(0)]
         [TestCase(2)]
         [TestCase(3)]
         [TestCase(5)]
-        public void AGuestReconnected_WhileTheHostsExtraDelayIsAboveItsOwn_KeepsEveryInput(int hostExtraDelay)
+        public void AGuestReconnected_WhileTheHostsExtraDelayIsAboveItsOwn_KeepsEveryInputPastTheHostsFill(int hostExtraDelay)
         {
             var faults = new List<string>();
             int fillReachedTheFirstTarget = 0;
@@ -941,16 +943,17 @@ namespace xpTURN.Klotho.Network.Tests
                         SendInputs(peer, "alt");
                 _inputs[G1] = new InputSource();
                 Watch();
-                var ticksAfter = new List<int>();
+                var after = new List<(int Target, int Tick)>();
                 bool reconnected = false;
                 int n = 0;
                 G1.Engine.OnPreTick += tick =>
                 {
                     var command = (n % 2 == 1) ? (CommandBase)CommandPool.Get<OwnSentTickBCommand>() : CommandPool.Get<OwnSentTickACommand>();
                     n++;
+                    int target = G1.Engine.CurrentTick + G1.Engine.InputDelay + G1.Engine.RecommendedExtraDelay;
                     G1.Engine.InputCommand(command);
-                    if (reconnected)
-                        ticksAfter.Add(command.Tick);
+                    if (reconnected && command.Tick != 0)
+                        after.Add((target, command.Tick));
                 };
                 int firstTarget = int.MinValue;
                 G1.NetworkService.OnReconnected += () =>
@@ -965,12 +968,12 @@ namespace xpTURN.Klotho.Network.Tests
 
                 RunWithADrop(G1, GuestDropFrame, hold, Frames);
 
-                int overlapping = ticksAfter.Count - ticksAfter.Distinct().Count();
-                int first = ticksAfter.Count > 0 ? ticksAfter[0] : int.MinValue;
+                int first = after.Count > 0 ? after[0].Tick : int.MinValue;
+                int moved = after.Count(input => input.Tick != Math.Max(input.Target, first));
                 var stopped = _h.AllPeers.Where(p => !Follows(p)).Select(Describe).ToList();
                 int desyncs = _desyncs.Values.Sum();
-                if (overlapping > 0 || first != firstTarget || stopped.Count > 0 || desyncs > 0)
-                    faults.Add($"(hold {hold}) first target {firstTarget}, first input at {first}, inputs on a tick already used {overlapping}: {string.Join(", ", stopped)} desyncs {desyncs}");
+                if (moved > 0 || first < firstTarget || stopped.Count > 0 || desyncs > 0)
+                    faults.Add($"(hold {hold}) first target {firstTarget}, first input at {first}, inputs moved past the first {moved}: {string.Join(", ", stopped)} desyncs {desyncs}");
                 _h.Reset();
                 TestTransport.Reset();
             }

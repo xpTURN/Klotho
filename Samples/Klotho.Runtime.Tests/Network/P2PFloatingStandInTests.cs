@@ -624,14 +624,14 @@ namespace xpTURN.Klotho.Network.Tests
         static IEnumerable<TestCaseData> FloorReconnects()
         {
             foreach (int peers in new[] { 3, 4 })
-                foreach (int link in new[] { 1, 4, 8 })
+                foreach (int link in new[] { 1, 4, 8, 12, 15 })
                     foreach (int stall in new[] { 0, 10, 20, 40 })
                         yield return new TestCaseData(peers, link, stall);
         }
 
-        // T4 — no extra delay pushed, as before a round trip is measured: the estimate can fall short of the host's
-        // stand-ins, and up to a link of 8 frames no peer reports a desync. The stand-ins in flight span g1's round trip
-        // and its hold-up; past InputDelay they reach its join tick.
+        // T4 — no extra delay pushed, as before a round trip is measured: g1's own commands start after the last tick the
+        // host stood in for it, which the host tells it. The stand-ins in flight span g1's round trip and its hold-up; past
+        // InputDelay they reach its join tick.
         [TestCaseSource(nameof(FloorReconnects))]
         public void AReconnectOnTheFloor_LeavesNoDesync(int peers, int link, int stall)
         {
@@ -639,6 +639,7 @@ namespace xpTURN.Klotho.Network.Tests
             AssertG1RanAgain(run);
             if (2 * link + 1 + stall > InputDelay)
                 AssertTheHostStoodInPastTheJoinTick(run);
+            Assert.AreEqual(0, run.RollbacksBelowVerified, $"rollbacks of the host and the other guests to a tick they had verified {run}");
             Assert.AreEqual(0, run.Desyncs, $"desyncs {run}");
             Assert.AreEqual(0, run.EndTicksDiffering, $"ticks the peers hold different states for at the end {run}");
         }
@@ -647,18 +648,21 @@ namespace xpTURN.Klotho.Network.Tests
         {
             foreach (int peers in new[] { 3, 4 })
                 foreach (int link in new[] { 20, 25 })
-                    foreach (int hold in new[] { 2, 10 })
-                        yield return new TestCaseData(peers, link, hold);
+                    foreach (int stall in new[] { 0, 10, 20, 40 })
+                        foreach (int hold in new[] { 2, 10 })
+                            yield return new TestCaseData(peers, link, stall, hold);
         }
 
         // T12 — a link whose round trip the extra delay no longer covers: the match ends with the same state on every peer,
         // and the watchdog holds no player dropped.
         [TestCaseSource(nameof(LinksPastTheExtraDelayCap))]
-        public void AReconnectOnALinkPastTheExtraDelayCap_EndsWithTheSameState(int peers, int link, int hold)
+        public void AReconnectOnALinkPastTheExtraDelayCap_EndsWithTheSameState(int peers, int link, int stall, int hold)
         {
-            var run = RunAForm(peers, link, "reconnect", 40, hold);
+            var run = RunAForm(peers, link, "reconnect", stall, hold);
             AssertG1RanAgain(run);
             AssertTheHostStoodInPastTheJoinTick(run);
+            Assert.AreEqual(0, run.Desyncs, $"desyncs {run}");
+            Assert.AreEqual(0, run.RollbacksBelowVerified, $"rollbacks of the host and the other guests to a tick they had verified {run}");
             Assert.AreEqual(0, run.EndTicksDiffering, $"ticks the peers hold different states for at the end {run}");
             Assert.IsFalse(run.Latched, $"the watchdog holds a player dropped at the end {run}");
         }
@@ -705,6 +709,8 @@ namespace xpTURN.Klotho.Network.Tests
                     yield return new TestCaseData(tracking, 5, hold, 3);
             foreach (var (speed, hold, lateLatency) in new[] { (1, 9, 3), (1, 20, 3), (2, 9, 0), (2, 9, 3), (2, 20, 3), (2, 40, 3), (3, 9, 3), (3, 20, 3), (3, 40, 3) })
                 yield return new TestCaseData(false, speed, hold, lateLatency);
+            foreach (int lateLatency in new[] { 12, 15 })
+                yield return new TestCaseData(false, 5, 0, lateLatency);
         }
 
         // T3 — a late joiner held back after its full state: its first real command lands past the host's stand-ins. On a
@@ -766,8 +772,8 @@ namespace xpTURN.Klotho.Network.Tests
                    $"far held by the host at the join {FarHeldByTheHostAtTheJoin}";
         }
 
-        // Every pre-tick of `peer` one command numbered from OwnSeqBase. The first one after its catch-up ends is noted with
-        // the tick it aims at, and the host notes the tick it runs it at.
+        // Every pre-tick of `peer` one command numbered from OwnSeqBase. The first one its engine takes after its catch-up
+        // ends — none while it awaits the end of the host's stand-ins — is noted with the tick it aims at, and the host notes the tick it runs it at.
         void SendOwnInputsAndNoteTheFirst(TestPeer peer, FarRun run)
         {
             int n = 0;
@@ -777,12 +783,14 @@ namespace xpTURN.Klotho.Network.Tests
             {
                 var command = CommandPool.Get<ColdReconnectACommand>();
                 command.Seq = OwnSeqBase + n++;
-                if (run.CatchupEndTick >= 0 && firstSeq < 0)
-                {
-                    firstSeq = command.Seq;
-                    run.FirstOwnTarget = peer.Engine.CurrentTick + peer.Engine.InputDelay + peer.Engine.RecommendedExtraDelay;
-                }
+                int seq = command.Seq;
+                int target = peer.Engine.CurrentTick + peer.Engine.InputDelay + peer.Engine.RecommendedExtraDelay;
                 peer.Engine.InputCommand(command);
+                if (run.CatchupEndTick >= 0 && firstSeq < 0 && command.Tick != 0)
+                {
+                    firstSeq = seq;
+                    run.FirstOwnTarget = target;
+                }
             };
             Host.Simulation.OnTickCommands = (tick, commands) =>
             {
@@ -1145,6 +1153,17 @@ namespace xpTURN.Klotho.Network.Tests
             TestPeer target = cold ? null : G1;
             LateJoinCatchupInfo firstEntry = null;
             int markerFrame = -1, resyncFrame = -1, holdStart = int.MaxValue, activationsAtTheHold = 0;
+            // A command of g1's own reached the host after its marker.
+            bool heardAfterTheMarker = false;
+            var commandFactory = new CommandFactory();
+            var serializer = new MessageSerializer();
+            Host.Transport.OnDataReceived += (peerId, data, length) =>
+            {
+                if (markerFrame < 0 || heardAfterTheMarker || !(serializer.Deserialize(data, length) is CommandMessage command) || command.PlayerId != g1Player)
+                    return;
+                var reader = new SpanReader(command.CommandDataSpan);
+                heardAfterTheMarker = !(commandFactory.DeserializeCommandRaw(ref reader) is EmptyCommand);
+            };
             int frames = EventFrame + FramesAfter + HeldAfterTheMarkerFrames + FramesAfterTheHold;
             for (int frame = 1; frame <= frames; frame++)
             {
@@ -1184,7 +1203,7 @@ namespace xpTURN.Klotho.Network.Tests
                 {
                     var entry = CatchupOf(Host, g1Player);
                     run.OpenAtTheHold = entry != null;
-                    run.HeardAtTheHold = entry != null && entry.OwnCommandHeard;
+                    run.HeardAtTheHold = heardAfterTheMarker;
                     activationsAtTheHold = ActivationsFor(g1Player);
                 }
                 if (holding)
@@ -1225,9 +1244,9 @@ namespace xpTURN.Klotho.Network.Tests
         {
             foreach (int link in new[] { 4, 8 })
                 foreach (int lead in new[] { 100, 300 })
-                    yield return new TestCaseData("reconnect", link, lead, 3);
-            yield return new TestCaseData("cold reconnect", 4, 100, 3);
-            yield return new TestCaseData("reconnect and resync", 4, 100, 1);
+                    yield return new TestCaseData("reconnect", link, lead, 2 * link + 4);
+            yield return new TestCaseData("cold reconnect", 4, 100, 12);
+            yield return new TestCaseData("reconnect and resync", 4, 100, 12);
         }
 
         // g1's catch-up runs on to g2's far command, its marker naming a tick at or below the catch-up's join tick, and g1's
