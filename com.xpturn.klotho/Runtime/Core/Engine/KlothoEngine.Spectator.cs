@@ -23,12 +23,18 @@ namespace xpTURN.Klotho.Core
         private bool _spectatorBootstrapped;
 
         public bool IsSpectatorMode => _isSpectatorMode;
+
+        // The ticks a spectator keeps snapshots and events of. A host rollback reaches MaxRollbackTicks before the host's
+        // tick, and a spectator runs up to its prediction limit past the ticks it confirmed.
+        internal static int SpectatorSnapshotCapacity(ISimulationConfig config)
+            => config.GetSnapshotCapacity() + MAX_SPECTATOR_PREDICTION_TICKS;
  
         #region Spectator
 
         public void StartSpectator(SpectatorStartInfo info)
         {
             _isSpectatorMode = true;
+            _eventBuffer = new EventBuffer(SpectatorSnapshotCapacity(_simConfig), _logger);
             _randomSeed = info.RandomSeed;
             _activePlayerIds.Clear();
             _activePlayerIds.AddRange(info.PlayerIds);
@@ -213,7 +219,7 @@ namespace xpTURN.Klotho.Core
         public void ReceiveConfirmedCommand(ICommand command)
         {
             // Spectator: speculative-ahead does not use _pendingCommands (ResetToTick only Clears
-            // it), so the prediction reconcile is neither needed nor correct — keep the bare add.
+            // it), so the prediction reconcile is neither needed nor correct.
             if (_isSpectatorMode)
             {
                 // The host resends a range a rollback of its own covered, so a system command for a tick this
@@ -226,13 +232,19 @@ namespace xpTURN.Klotho.Core
                     return;
                 }
 
-                // A system command stored for a tick this spectator already ran is re-run from that tick when the
-                // confirmed tick next rises, if a snapshot can restore that tick.
-                int spectatorSystemCommandsBefore = SystemCommandCountBefore(command);
+                // A tick this spectator already ran, and whose commands this one changes, is re-run when the confirmed
+                // tick next rises, if a snapshot can restore it.
                 int commandTick = command.Tick, commandPlayerId = command.PlayerId;
-                _inputBuffer.AddCommand(command);
-                if (spectatorSystemCommandsBefore >= 0 && commandTick < CurrentTick && commandTick >= _lateSystemCommandFloorTick
-                    && _inputBuffer.CountSystemCommands(commandTick, commandPlayerId) != spectatorSystemCommandsBefore
+                bool changesTick;
+                if (command is ISystemCommand)
+                {
+                    int spectatorSystemCommandsBefore = SystemCommandCountBefore(command);
+                    _inputBuffer.AddCommand(command);
+                    changesTick = _inputBuffer.CountSystemCommands(commandTick, commandPlayerId) != spectatorSystemCommandsBefore;
+                }
+                else
+                    changesTick = SpectatorReplacesEmpty(command);
+                if (changesTick && commandTick < CurrentTick && commandTick >= _lateSystemCommandFloorTick
                     && (_spectatorPredictionStartTick < 0 || commandTick < _spectatorPredictionStartTick)
                     && SpectatorCanRollBackTo(commandTick))
                     _spectatorPredictionStartTick = commandTick;
@@ -266,6 +278,24 @@ namespace xpTURN.Klotho.Core
             var storeResult = _inputBuffer.AddCommandChecked(command, confirmed: true);
             RollBackForLateSystemCommand(command, systemCommandsBefore, resyncOnDeepRollback: true);
             ReconcileConfirmedAgainstPrediction(command, storeResult, resyncOnDeepRollback: true, advanceChain: false);
+        }
+
+        // Stores a player's command the host sent this spectator. The host sends a tick again when the player's real
+        // command took the place of the empty one it stood in, and it takes its place here too; true then. Any other
+        // command for a slot this spectator holds is dropped.
+        private bool SpectatorReplacesEmpty(ICommand command)
+        {
+            var held = _inputBuffer.GetCommand(command.Tick, command.PlayerId);
+            if (_inputBuffer.AddCommandChecked(command) != CommandStoreResult.DroppedDuplicate)
+                return false;
+            if (held is EmptyCommand && !(command is EmptyCommand))
+            {
+                _inputBuffer.AddCommandChecked(command, overwriteExisting: true);
+                CommandPool.Return(held);
+                return true;
+            }
+            CommandPool.Return(command);
+            return false;
         }
 
         // The catchup copies of a tick's host system commands that are neither reliable nor a join are matched,
@@ -467,6 +497,7 @@ namespace xpTURN.Klotho.Core
                     _eventBuffer.ClearTick(t, returnToPool: false);
                 }
 
+                int ranTo = CurrentTick;
                 _simulation.Rollback(rollbackTo);
                 CurrentTick = rollbackTo;
                 _lastVerifiedTick = rollbackTo - 1;
@@ -474,7 +505,7 @@ namespace xpTURN.Klotho.Core
                 // Pre-re-advance dispatched-Synced boundary.
                 int dispatchedSyncedMark = _syncedDispatchHighWaterMark;
 
-                while (CurrentTick <= _spectatorLastConfirmedTick)
+                while (CurrentTick < ranTo && CurrentTick <= _spectatorLastConfirmedTick)
                 {
                     SaveSnapshot(CurrentTick);
                     var commands = _inputBuffer.GetCommandList(CurrentTick);
@@ -523,6 +554,7 @@ namespace xpTURN.Klotho.Core
                     _eventBuffer.ClearTick(t, returnToPool: false);
                 }
 
+                int ranTo = CurrentTick;
                 _simulation.Rollback(resolved);
                 CurrentTick = resolved;
                 _lastVerifiedTick = resolved - 1;
@@ -530,7 +562,7 @@ namespace xpTURN.Klotho.Core
                 // Pre-re-advance dispatched-Synced boundary.
                 int dispatchedSyncedMark = _syncedDispatchHighWaterMark;
 
-                while (CurrentTick <= _spectatorLastConfirmedTick)
+                while (CurrentTick < ranTo && CurrentTick <= _spectatorLastConfirmedTick)
                 {
                     SaveSnapshot(CurrentTick);
                     var commands = _inputBuffer.GetCommandList(CurrentTick);
@@ -557,6 +589,10 @@ namespace xpTURN.Klotho.Core
 
                 _spectatorPredictionStartTick = -1;
             }
+
+            // The ticks confirmed past the ones that ran run for the first time.
+            while (CurrentTick <= _spectatorLastConfirmedTick)
+                ExecuteSpectatorVerifiedTick();
         }
 
         public int GetNearestSnapshotTickWithinBuffer()

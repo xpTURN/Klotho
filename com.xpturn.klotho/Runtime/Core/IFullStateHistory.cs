@@ -2,8 +2,8 @@ namespace xpTURN.Klotho.Core
 {
     /// <summary>
     /// A simulation that can serialize the full state of a tick it still holds a rollback snapshot of. A peer-to-peer
-    /// host serves a full state at the end of its verified ticks through it, so the state holds only verified inputs;
-    /// a simulation that does not implement it is served at the host's current tick.
+    /// host serves a full state at the end of its verified ticks through it, or to a spectator at an earlier one, so the
+    /// state holds only verified inputs; a simulation that does not implement it is served at the host's current tick.
     /// </summary>
     public interface IFullStateHistory
     {

@@ -51,6 +51,12 @@ namespace xpTURN.Klotho.Network
         private int _futureWindowTicks;
         private readonly HashSet<int> _futureDropWarnedPeers = new HashSet<int>();
 
+        // The ticks each player's inputs were taken for: a ring where tick % length holds the tick. It tells an input that
+        // comes again after its tick has run from one that comes late. A client's resends reach back about as far as it
+        // predicts (MaxRollbackTicks); one from further back than the ring is refused as late.
+        private readonly Dictionary<int, int[]> _takenTicks = new Dictionary<int, int[]>();
+        private const int TAKEN_TICKS = 256;
+
         // Reliable channel: per-player FIFO of pending reliable commands awaiting authoritative tick
         // placement, plus a per-player high-water sequence number for dedup. Reliably-ordered delivery
         // is gap-free monotone, so a single high-water value suffices (seq <= high-water ⇒ duplicate).
@@ -132,6 +138,7 @@ namespace xpTURN.Klotho.Network
         public void RemovePlayer(int playerId)
         {
             _activePlayerIds.Remove(playerId);
+            _takenTicks.Remove(playerId);
             _reliablePlacementFloor.Remove(playerId);
             _reliableSeqHighWater.Remove(playerId);
             if (_reliableInbox.TryGetValue(playerId, out var queue))
@@ -163,6 +170,23 @@ namespace xpTURN.Klotho.Network
                     CommandPool.Return(queue.Dequeue());
                 _reliableInbox.Remove(playerId);
             }
+        }
+
+        /// <summary>
+        /// Drops the inputs held for a player and the ticks they were taken for, and leaves the active set alone. For a
+        /// player who leaves before the match runs: its id can go to the next player, who must not run them.
+        /// </summary>
+        internal void ClearInputs(int playerId)
+        {
+            foreach (var tickInputs in _inputs.Values)
+            {
+                if (tickInputs.TryGetValue(playerId, out var command))
+                {
+                    tickInputs.Remove(playerId);
+                    CommandPool.Return(command);
+                }
+            }
+            _takenTicks.Remove(playerId);
         }
 
         // Drops pending _systemCommands scheduled for a departed player (currently the late-join
@@ -259,6 +283,11 @@ namespace xpTURN.Klotho.Network
                     _logger?.KDebug($"[InputCollector] Bootstrap redirect: tick={tick} -> {FIRST_SCHEDULED_TICK}, playerId={playerId}, cmd={command.GetType().Name}");
                     tick = FIRST_SCHEDULED_TICK;
                 }
+                else if (WasTaken(playerId, tick))
+                {
+                    // Ran with this input already; the client had not heard so when it sent it again. Not late.
+                    return false;
+                }
                 else
                 {
                     _rejectedPastTickCount++;
@@ -315,11 +344,32 @@ namespace xpTURN.Klotho.Network
 
             tickInputs[playerId] = command;
             if (!overwrite)
+            {
                 _acceptedCount++;
+                MarkTaken(playerId, tick);
+            }
             else if (!ReferenceEquals(existing, command))
                 CommandPool.Return(existing);
             _logger?.KDebug($"[Server][DIAG] Accept: tick={tick}, lastExec={_lastExecutedTick}, pid={playerId}, cmd={command.GetType().Name}, overwrite={overwrite}, slotCount={tickInputs.Count}");
             return true;
+        }
+
+        private void MarkTaken(int playerId, int tick)
+        {
+            if (!_takenTicks.TryGetValue(playerId, out var ticks))
+            {
+                ticks = new int[TAKEN_TICKS];
+                Array.Fill(ticks, -1);
+                _takenTicks[playerId] = ticks;
+            }
+            ticks[tick % ticks.Length] = tick;
+        }
+
+        private bool WasTaken(int playerId, int tick)
+        {
+            return tick >= 0
+                && _takenTicks.TryGetValue(playerId, out var ticks)
+                && ticks[tick % ticks.Length] == tick;
         }
 
         /// <summary>
@@ -568,6 +618,7 @@ namespace xpTURN.Klotho.Network
             _systemCommands.Clear();
 
             _activePlayerIds.Clear();
+            _takenTicks.Clear();
             _lastExecutedTick = -1;
             _bootstrapPending = false;
 

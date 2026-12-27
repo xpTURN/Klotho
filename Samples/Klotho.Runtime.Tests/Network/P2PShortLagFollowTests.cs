@@ -392,7 +392,7 @@ namespace xpTURN.Klotho.Network.Tests
                 Set(peer);
             var random = new Random(8);
             void Shake() => guest.Transport.LinkLatencyFrames = Math.Max(link + random.Next(0, jitter + 1), guest.Transport.LinkLatencyFrames - 1);
-            bool inTheWindow = ev == "stopInWindow" || ev == "fasterInWindow";
+            bool inTheWindow = ev == "stopInWindow" || ev == "stallInWindow" || ev == "fasterInWindow";
             for (int i = 0; i < 200 + (inTheWindow ? 0 : phase); i++)
                 Frame();
             if (inTheWindow)
@@ -431,6 +431,17 @@ namespace xpTURN.Klotho.Network.Tests
             else if (ev == "hostStop" || ev == "stopInWindow")
             {
                 StandStill(ev == "hostStop" ? Host : guest, stop);
+                target = link;
+            }
+            else if (ev == "stallInWindow")
+            {
+                for (int i = 0; i < stop; i++)
+                    Frame(new[] { guest });
+                for (int i = 0; i < 300 && Host.Engine.CurrentTick - guest.Engine.CurrentTick > MostEndLag; i++)
+                {
+                    Frame();
+                    run.LastFrameBehind = i;
+                }
                 target = link;
             }
             else if (ev == "reconnect")
@@ -638,8 +649,22 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(0, run.Desyncs, $"desyncs {run}");
         }
 
+        // One whose loop stands still while it follows, and loses the time, makes it up in the window it is in: the lag it
+        // reads next goes past what is left of the first one's by more than its link.
+        [Test]
+        public void AStallWhileTheGuestFollows_IsMadeUpInTheSameWindow([Values(2, 3, 4)] int peers, [Values(2, 6)] int link,
+            [Values(30, 40)] int stall, [Values(8, 20)] int phase)
+        {
+            var run = RunAChange("stallInWindow", peers, link, link, "alt", stop: stall, phase: phase);
+            Assert.IsTrue(run.InTheWindow, $"precondition: the guest's window open when it stood still {run}");
+            Assert.LessOrEqual(run.LastFrameBehind, MostFramesToFollowLonger, $"the last frame the guest was behind the host in {run}");
+            AssertNotAhead(run);
+            Assert.AreEqual(0, run.Desyncs, $"desyncs {run}");
+        }
+
         // T16 — nor does a link that gets faster while the guest follows leave it ahead: until the next ping it reads the
-        // slower one, and a window takes no more ticks than the lag it read first.
+        // slower one, and a window takes no more ticks than the lag it read first unless a later one is longer by more than
+        // the link.
         [Test]
         public void ALinkThatGetsFasterWhileTheGuestFollows_LeavesItLevel([Values(5, 8, 12)] int link,
             [Values(0, 4, 8, 12, 16, 20, 24, 28, 32, 36)] int phase)
@@ -809,7 +834,8 @@ namespace xpTURN.Klotho.Network.Tests
                     yield return new TestCaseData(peers, link, others, inputs);
         }
 
-        // T9 — the samples of the host's lead cover the last full window, and go with the other samples.
+        // T9 — the samples of the host's lead cover the last full window, the upper median is read of them where the mean is
+        // lower, and they go with the other samples.
         [Test]
         public void TheHostsSamples_CoverAWindowAndAreClearedWithTheOthers()
         {
@@ -820,16 +846,16 @@ namespace xpTURN.Klotho.Network.Tests
                     timeSync.AdvanceHostFrame(100f);
                 for (int i = 0; i < TimeSyncService.FRAME_WINDOW_SIZE; i++)
                     timeSync.AdvanceHostFrame(i % 2 == 0 ? 2f : 4f);
-                Assert.AreEqual(TimeSyncService.FRAME_WINDOW_SIZE, timeSync.HostSampleCount, "samples in a full window");
-                Assert.AreEqual(3f, timeSync.HostLeadMean, "the mean of the last window");
+                Assert.AreEqual(2 * TimeSyncService.FRAME_WINDOW_SIZE, timeSync.HostSampleCount, "samples kept after two windows");
+                Assert.AreEqual(4f, timeSync.HostLead, "the lead read in the last window");
                 if (clear == 0)
                     timeSync.ResetAdvantageSamples();
                 else
                     timeSync.Reset();
                 Assert.AreEqual(0, timeSync.HostSampleCount, "samples after the clear");
-                Assert.AreEqual(0f, timeSync.HostLeadMean, "the mean after the clear");
+                Assert.AreEqual(0f, timeSync.HostLead, "the lead after the clear");
                 timeSync.AdvanceHostFrame(5f);
-                Assert.AreEqual(5f, timeSync.HostLeadMean, "the mean of the first sample after the clear");
+                Assert.AreEqual(5f, timeSync.HostLead, "the lead of the first sample after the clear");
             }
         }
 

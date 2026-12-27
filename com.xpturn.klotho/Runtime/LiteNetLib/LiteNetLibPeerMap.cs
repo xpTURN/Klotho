@@ -63,6 +63,18 @@ namespace xpTURN.Klotho.LiteNetLib
             return _peerToId.TryGetValue(peer, out id);
         }
 
+        internal bool TryGetPeer(System.Net.IPAddress address, int port, out LiteNetPeer peer)
+        {
+            foreach (var pair in _idToPeer)
+            {
+                peer = pair.Value;
+                if (peer.Port == port && peer.Address.Equals(address))
+                    return true;
+            }
+            peer = null;
+            return false;
+        }
+
         internal void Clear()
         {
             _idToPeer.Clear();

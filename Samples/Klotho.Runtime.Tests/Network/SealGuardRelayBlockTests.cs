@@ -240,7 +240,12 @@ namespace xpTURN.Klotho.Network.Tests
         public void HandleCommandMessage_FromGuest_OtherRealCommandForAHeldSlot_IsNotRelayed()
         {
             int guestPlayerId = _harness.Guests[0].LocalPlayerId;
-            Assert.AreEqual(0, RelaySendsFor(RealCommand(30, guestPlayerId, 1), RealCommand(30, guestPlayerId, 2)),
+            int reachedTheOtherGuest = 0;
+            _harness.Guests[1].Transport.OnDataReceived += (peerId, data, length) => reachedTheOtherGuest++;
+            Assert.AreEqual(1, RelaySendsFor(RealCommand(30, guestPlayerId, 1), RealCommand(30, guestPlayerId, 2)),
+                "the host sends the one it holds to the command's guest");
+            _harness.Guests[1].Transport.PollEvents();
+            Assert.AreEqual(0, reachedTheOtherGuest,
                 "a command the host drops keep-first must not reach a peer that missed the held one");
         }
 

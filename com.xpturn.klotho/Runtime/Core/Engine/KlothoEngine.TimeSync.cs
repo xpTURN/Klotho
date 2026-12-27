@@ -39,16 +39,27 @@ namespace xpTURN.Klotho.Core
         // How far a P2P guest may trail the others' ticks — the median of the ticks their commands were sent at, as the
         // throttle reads them, plus its own link once it has one (TryGetOwnLinkTicks) — before it opens the follow window
         // with no full state: a guest whose loop stood still comes back behind by the time it lost, and while the others
-        // press inputs the throttle never makes it up. A shorter lag opens it on the mean of a full sample window, once this
-        // guest has its link (TryReadBehindHost). The ticks the commands are for are not compared: each peer adds its own
-        // extra delay to them.
+        // press inputs the throttle never makes it up. A shorter lag opens it on a full window of samples of the host, once
+        // this guest has its link (TryReadBehindHost). The ticks the commands are for are not compared: each peer adds its
+        // own extra delay to them.
         private const int FOLLOW_WINDOW_FAR_BEHIND_TICKS = 20;
         private const int P2P_HOST_PLAYER_ID = 0;
+        // How many ticks this guest may have run, up to the start of the frame, since the host's newest tick reached it for
+        // that tick to be sampled. A lost packet holds up the commands that carry the host's ticks, and the one this guest
+        // has then reads a tick less of the host's lead with every tick it runs.
+        private const int HOST_TICK_FRESH_TICKS = 4;
+        private int _frameStartTick;     // the tick this frame's ticks start at
+        // A P2P guest that has run ahead of the host is slowed by one part in this many of its time, from a lead of
+        // MIN_FRAME_ADVANTAGE ticks until one of less than LEAD_SLOWDOWN_LEAST_LEAD (ScaleForLeadOverHost). The throttle
+        // trims whole ticks, and only while the inputs are idle.
+        private const int LEAD_SLOWDOWN_DIVISOR = 20;
+        private const float LEAD_SLOWDOWN_LEAST_LEAD = 1f;
+        private bool _slowedForLead;
         private bool _followWindowOpen;
         private bool _followWindowWarm;            // the warm-up has passed and cleared the samples
         private float _followWindowElapsedMs;      // time since the window opened
         private float _followWindowTickCreditMs;   // time toward the next extra tick, at most one interval
-        private int _followWindowLeft;             // the lag its first round read, less the ticks taken; negative before that
+        private int _followWindowLeft;             // the most ticks it may still take behind the host; negative before its first round
         private int _followWindowQuota;  // extra ticks left in this round
 
         #region TimeSync
@@ -148,13 +159,15 @@ namespace xpTURN.Klotho.Core
         // Shared advantage sampler: feeds the window with the local advantage and the true
         // (exchanged) remote advantage, falling back to the legacy mirror when no remote sample
         // has arrived yet (gradual, regression-safe transition). A P2P guest also samples how far the host's
-        // newest tick is ahead of the tick this frame ends at (TryReadBehindHost).
+        // newest tick is ahead of the tick this frame ends at (TryReadBehindHost), while that tick is new
+        // (HOST_TICK_FRESH_TICKS).
         private void SampleAdvantageFrame()
         {
             float localAdv = CalculateLocalAdvantage();
             float remoteAdv = TryCalculateRemoteAdvantage(out float r) ? -r : localAdv;
             _timeSync.AdvanceFrame(-localAdv, remoteAdv);
-            if (IsP2PGuest() && _remoteTicks.TryGetValue(P2P_HOST_PLAYER_ID, out var host))
+            if (IsP2PGuest() && _remoteTicks.TryGetValue(P2P_HOST_PLAYER_ID, out var host)
+                && _frameStartTick - host.receivedAtTick <= HOST_TICK_FRESH_TICKS)
                 _timeSync.AdvanceHostFrame(host.remoteTick - CurrentTick - (int)(_accumulator / _simConfig.TickIntervalMs));
         }
 
@@ -213,23 +226,48 @@ namespace xpTURN.Klotho.Core
             _timeSync.ResetAdvantageSamples();
         }
 
-        // How far this guest is behind the host: the mean of the host's lead, which reads this guest's link as lead of its
-        // own, plus that link. False until the guest has its link and `samples` samples of the host. A guest without its link
-        // reads its own commands held up on the way to the host as a lag, so nothing is opened for it here.
+        // How far this guest is behind the host: the host's lead its samples read, which counts this guest's link as lead
+        // of its own, plus that link. False until the guest has its link and `samples` samples of the host. A guest without
+        // its link reads its own commands held up on the way to the host as a lag, so nothing is opened for it here.
         private bool TryReadBehindHost(int samples, out float behind)
         {
             behind = 0f;
             if (_timeSync.HostSampleCount < samples || !TryGetOwnLinkTicks(out int link))
                 return false;
-            behind = _timeSync.HostLeadMean + link;
+            behind = _timeSync.HostLead + link;
             return true;
         }
 
-        // Whether the throttle may slow this peer down. A P2P guest that reads its lag from the host is slowed only for a
-        // lead over the host: the others' means read part of its link as lead, and would hold it back while it follows.
+        // Whether the throttle may slow this peer down. A P2P guest that has its link is slowed only for a lead over the host
+        // that every sample of a window reads, or while the host's loop stands still: the others' means read part of its link
+        // as lead, and would hold it back while it follows. A few samples are not enough, as the host's ticks that a
+        // held-up channel hands over at once read a lead there is not.
         private bool MayThrottle()
-            => !IsP2PGuest() || !TryReadBehindHost(xpTURN.Klotho.Network.TimeSyncService.MIN_UNIQUE_FRAMES, out float behind)
-                || behind <= -xpTURN.Klotho.Network.TimeSyncService.MIN_FRAME_ADVANTAGE;
+            => !IsP2PGuest() || !TryGetOwnLinkTicks(out _) || IsHostStandingStill()
+                || (TryReadLeadOverHost(xpTURN.Klotho.Network.TimeSyncService.FRAME_WINDOW_SIZE, out float lead)
+                    && lead >= xpTURN.Klotho.Network.TimeSyncService.MIN_FRAME_ADVANTAGE);
+
+        // Whether the host's loop stands still, as far as this guest can tell: it has run more than half the rollback window
+        // since the host's newest tick reached it, and the host is late to answer its ping as well. No lead is sampled then
+        // (HOST_TICK_FRESH_TICKS), and a guest that ran on would get the host's next commands past the window. A lost packet
+        // holds up the commands, not the answers.
+        private bool IsHostStandingStill()
+            => _remoteTicks.TryGetValue(P2P_HOST_PLAYER_ID, out var host)
+                && CurrentTick - host.receivedAtTick > _simConfig.MaxRollbackTicks / 2
+                && _networkService is KlothoNetworkService p2p && p2p.IsHostAnswerLate();
+
+        // How far this guest is ahead of the host by the least of its newest `samples` samples, with the link read from the
+        // longer round trip: a guest level with the host does not read itself ahead while its link shakes or gets slower.
+        // False until the guest has its link and that many samples.
+        private bool TryReadLeadOverHost(int samples, out float lead)
+        {
+            lead = 0f;
+            if (!_timeSync.TryGetMostHostLead(samples, out float hostLead)
+                || !(_networkService is KlothoNetworkService p2p) || !p2p.TryGetHostRoundTripMs(out _, out int rttMs))
+                return false;
+            lead = -(hostLead + LinkTicks(rttMs));
+            return true;
+        }
 
         // This guest's one-way link to the host in ticks, once it has a round trip to the host: half that round trip,
         // rounded down, and one more, as a link read short leaves this guest behind and one read long does not.
@@ -239,8 +277,28 @@ namespace xpTURN.Klotho.Core
             ticks = 0;
             if (!(_networkService is KlothoNetworkService p2p) || !p2p.TryGetHostRoundTripMs(out int rttMs))
                 return false;
-            ticks = rttMs / (2 * _simConfig.TickIntervalMs) + 1;
+            ticks = LinkTicks(rttMs);
             return true;
+        }
+
+        private int LinkTicks(int rttMs) => rttMs / (2 * _simConfig.TickIntervalMs) + 1;
+
+        // The part of a frame's time a P2P guest's ticks get: a twentieth less while it runs ahead of the host. The lead is
+        // the least any sample of a full window reads (TryReadLeadOverHost). The follow window reads the lead on its own, and
+        // a guest that hears no peer has no lead to read.
+        private float ScaleForLeadOverHost(float deltaMs)
+        {
+            if (!_timeSyncEnabled || !IsP2PGuest() || _followWindowOpen || CountLiveRemote() == 0
+                || !TryReadLeadOverHost(xpTURN.Klotho.Network.TimeSyncService.HOST_LEAD_WINDOW, out float lead))
+            {
+                _slowedForLead = false;
+                return deltaMs;
+            }
+            if (lead >= xpTURN.Klotho.Network.TimeSyncService.MIN_FRAME_ADVANTAGE)
+                _slowedForLead = true;
+            else if (lead < LEAD_SLOWDOWN_LEAST_LEAD)
+                _slowedForLead = false;
+            return _slowedForLead ? deltaMs - deltaMs / LEAD_SLOWDOWN_DIVISOR : deltaMs;
         }
 
         private void CloseFollowWindow()
@@ -253,10 +311,12 @@ namespace xpTURN.Klotho.Core
         // An extra tick needs a tick interval of time since the last one; that time banks at most one interval, so a
         // frame of several intervals still takes one. A round's quota is half the estimated lag (the estimate trails the
         // lag by a round trip, so a whole one overshoots); each round restarts from cleared samples. A round that reads this
-        // peer as ahead by the throttle's least lead closes the window and keeps the samples, for the throttle to slow it in
-        // the same frame; one that reads it as no longer behind but less ahead takes nothing and clears the samples for the
-        // next; otherwise the window closes at the cap. Behind the host, the rounds of a window together take no more ticks
-        // than the lag the first one read: a link that gets faster meanwhile reads long until the next ping.
+        // peer as ahead by the throttle's least lead closes the window and keeps the samples for the throttle; one that
+        // reads it as no longer behind but less ahead takes nothing and clears the samples for the next; otherwise the
+        // window closes at the cap. Behind the host, the rounds of a window together take no more ticks than the lag the
+        // first one read: a link that gets faster meanwhile reads long until the next ping. It reads long by no more than
+        // the link it was, so a round that reads more than that over what is left finds this peer further behind, its loop
+        // having stood still, and the window goes by its lag from there.
         private bool TakeFollowWindowTick(float deltaTime)
         {
             if (!_followWindowOpen || deltaTime <= 0f)
@@ -275,16 +335,14 @@ namespace xpTURN.Klotho.Core
                 return false;
             }
             _followWindowTickCreditMs = Math.Min(_followWindowTickCreditMs + deltaMs, interval);
-            if (_followWindowQuota == 0 && _timeSync.SampleCount >= xpTURN.Klotho.Network.TimeSyncService.MIN_UNIQUE_FRAMES)
+            if (_followWindowQuota == 0 && _timeSync.SampleCount >= xpTURN.Klotho.Network.TimeSyncService.MIN_UNIQUE_FRAMES
+                && (_timeSync.HostSampleCount >= xpTURN.Klotho.Network.TimeSyncService.MIN_UNIQUE_FRAMES || !TryGetOwnLinkTicks(out _)))
             {
-                // Positive when this peer is behind: behind the host, once this peer has its link. Without the host's samples,
-                // with three live remotes or more the exchanged channel's median hides this peer's link, so the local channel
-                // plus the link is read; with fewer, or before this peer has its link, the same means the throttle reads.
+                // Positive when this peer is behind: behind the host, once this peer has its link, and the round waits for the
+                // host's samples then. Before it has its link, the same means the throttle reads.
                 bool fromHost = TryReadBehindHost(xpTURN.Klotho.Network.TimeSyncService.MIN_UNIQUE_FRAMES, out float behind);
                 if (!fromHost)
-                    behind = CountLiveRemote() >= 3 && TryGetOwnLinkTicks(out int link)
-                        ? _timeSync.LocalAdvantageMean + link
-                        : (_timeSync.LocalAdvantageMean - _timeSync.RemoteAdvantageMean) / 2f;
+                    behind = (_timeSync.LocalAdvantageMean - _timeSync.RemoteAdvantageMean) / 2f;
                 if (behind < FOLLOW_WINDOW_MIN_BEHIND)
                 {
                     if (behind <= -xpTURN.Klotho.Network.TimeSyncService.MIN_FRAME_ADVANTAGE)
@@ -298,7 +356,8 @@ namespace xpTURN.Klotho.Core
                 _followWindowQuota = Math.Max(1, (int)(behind / 2f));
                 if (fromHost)
                 {
-                    if (_followWindowLeft < 0)
+                    TryGetOwnLinkTicks(out int ownLink);
+                    if (_followWindowLeft < 0 || (int)behind > _followWindowLeft + ownLink)
                         _followWindowLeft = (int)behind;
                     if (_followWindowLeft == 0)
                     {

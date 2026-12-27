@@ -216,8 +216,8 @@ namespace xpTURN.Klotho.ECS
                 if (cmd is Core.PlayerJoinCommand joinCmd)
                 {
                     // Order is load-bearing: the join notification seeds join-time world state from this
-                    // player's verified data, so that data has to be adopted first. On playback the command
-                    // is the only source — there is no network service to ask.
+                    // player's verified data, so that data has to be adopted first. On playback and on a
+                    // spectator the command is the only source — there is no network service to ask.
                     OnPlayerJoinedEntitlement?.Invoke(joinCmd.JoinedPlayerId, joinCmd.Entitlement);
                     OnPlayerJoined(joinCmd.JoinedPlayerId, _frame.Tick);
                 }
@@ -750,8 +750,8 @@ namespace xpTURN.Klotho.ECS
         ///
         /// <para>Separate from the notification because that one is an <c>ISimulation</c> contract every
         /// simulation double implements; this is the ECS path's extra, and only the engine listens. It
-        /// exists so a replay — which has no network service to ask — can seed join-time world state from
-        /// the same bytes the live match used.</para>
+        /// exists so a replay or a spectator — which has no network service to ask — can seed join-time world
+        /// state from the same bytes the players used.</para>
         /// </summary>
         public event Action<int, byte[]> OnPlayerJoinedEntitlement;
 

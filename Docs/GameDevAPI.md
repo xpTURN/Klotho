@@ -232,6 +232,7 @@ public class MySimulationCallbacks : ISimulationCallbacks
     // A late-joiner entered the world at its deterministic join tick — the late-join analog of
     // OnInitializeWorld. Seed that player's world state here (e.g. an entitlement-derived loadout
     // via engine.GetPlayerEntitlement). Deterministic code only; leave empty if no per-join state.
+    // Runs on every peer that runs the join tick, a spectator and a replay included.
     public void OnPlayerJoinedWorld(IKlothoEngine engine, Frame frame, int playerId)
     {
     }
@@ -769,6 +770,24 @@ public partial class AttackCommand : CommandBase
 
 Adding `[KlothoSerializable(N)]` auto-generates `CommandType`, `SerializeData`, and `DeserializeData`. Duplicate TypeIds are caught at compile time.
 
+### The largest command (`MaxPeerMessageBytes`)
+
+A peer-to-peer host and a server disconnect a peer that sends a message larger than `MaxPeerMessageBytes` — 16,384 bytes by default, room for a command of 16,362 bytes peer-to-peer and 16,371 bytes server-driven. A guest or client does not send a command past its own value: `InputCommand` returns it to the pool and logs an error, its tick runs without it on every peer, and `IssueOnce` returns a handle that is already resolved; like any issue, it ends the one before it. A command that grows past the value by the time `IssueOnce` sends it again is made again every `RetryIntervalTicks` until it fits. A player config past it is not sent either, with an error. The host's own commands are not held to it. Server-driven, a client repeats the inputs the server has not acknowledged in one unreliable message of up to 1,000 bytes. An input that no longer fits in it — a command over 983 bytes never does — goes out once over the reliable channel instead. On a long link that loses packets it can reach the server after its tick has run. Over `LiteNetLibTransport` a client that issues more than about 64 KB of them per round trip falls further and further behind.
+
+The value is not on the wire, so a game with larger commands or player configs raises it **to the same value on every peer** — where a guest's value is above the host's, the host disconnects it each time it sends a command between the two. Set it as the session is created, before the first message:
+
+```csharp
+KlothoSession.OnSessionCreated += session =>
+{
+    if (session.NetworkService is KlothoNetworkService p2p)           // host and guest
+        p2p.MaxPeerMessageBytes = 64 * 1024;
+    else if (session.NetworkService is ServerDrivenClientService sd)  // server-driven client
+        sd.MaxPeerMessageBytes = 64 * 1024;
+};
+```
+
+The observer's `OnSessionCreated` (§3.1) comes after the automatic player config was sent, too late for that one. A dedicated server sets `RoomManagerConfig.MaxPeerMessageBytes` (§12). 0 or below is no limit, and a value below 4,096, the most a first message may take, counts as 4,096. The host relays a command to every guest and a large one holds up their links, so a command is a poor carrier for bulk data at any limit.
+
 ### Reliable commands (`IReliableCommand`)
 
 A command that must land exactly once on a latency-insensitive action (spawn, purchase, surrender) can opt into the reliable channel by implementing `IReliableCommand` (a subtype of `ISystemCommand`) and being issued via `engine.IssueOnce` (§3.4):
@@ -783,7 +802,7 @@ public partial class SpawnCharacterCommand : CommandBase, IReliableCommand
 }
 ```
 
-In ServerDriven the server assigns the execution tick (confirmed-only, no client predict); in P2P it falls back to the legacy `IssueOnce` path. Reliable commands share the non-slot system channel (not counted by `HasAllCommands`) and are **not predicted** — use only for latency-insensitive actions. See §3.4. A ServerDriven server holds at most `ServerNetworkService.MaxPendingReliableCommands` (64 by default) of a player's reliable commands — those received but not yet placed on a tick, which before the match runs is all of them — and disconnects a peer that sends past it. Raise it if a game issues more between two server ticks: on a `RoomManager` server, per room from `RoomManagerConfig.OnRoomCreated`. A peer-to-peer host keeps at most `KlothoNetworkService.MaxReliableCommandsPerTick` (64 by default) of a guest's reliable commands for one tick, and disconnects a guest that sends past it. Commands from several frames can share a tick — while the recommended extra delay comes down, after a command issued with an extra delay, or before a late joiner's join tick — so a peer moves a reliable command that finds its tick holding that many of its own to the next tick, by its own value: set the same value on every peer. In peer-to-peer play a system command — a reliable command, or one of the game's own that the host sends with `InputCommand` — also goes to a tick after the last one its peer has sent input for, so that every peer holds it when it verifies that tick: issued before the frame's input it shares the input's tick, unless the extra delay has just come down; issued after it, it runs one tick later. The host drops, without relaying, a reliable command whose sequence number it has already seen, and a retry carries the sequence number of the first send. It also drops a guest's reliable command for a tick below one that guest already sent a command for; a peer's own commands never go back a tick, so an honest one is not dropped. A peer-to-peer host does not send its own retry, which every other peer already holds, and a peer that applies a full state keeps each other player's highest sequence number from before the full-state tick, so a retry of an earlier command is dropped there too. Its own reliable commands a guest holds from when it asks for a resync or loses its link until it goes on from the state it applied, and it sends again, under their first sequence numbers, those the host had not taken: one issued around a resync or a reconnect runs once on every peer, possibly at a later tick than the guest first ran it at, so confirm the handle from the state, not from a tick.
+In ServerDriven the server assigns the execution tick (confirmed-only, no client predict); in P2P it falls back to the legacy `IssueOnce` path. Reliable commands share the non-slot system channel (not counted by `HasAllCommands`) and are **not predicted** — use only for latency-insensitive actions. See §3.4. A ServerDriven server holds at most `ServerNetworkService.MaxPendingReliableCommands` (64 by default) of a player's reliable commands — those received but not yet placed on a tick, which before the match runs is all of them — and disconnects a peer that sends past it. Raise it if a game issues more between two server ticks: on a `RoomManager` server, per room from `RoomManagerConfig.OnRoomCreated`. A peer-to-peer host keeps at most `KlothoNetworkService.MaxReliableCommandsPerTick` (64 by default) of a guest's reliable commands for one tick, and disconnects a guest that sends past it. Commands from several frames can share a tick — while the recommended extra delay comes down, after a command issued with an extra delay, or before a late joiner's join tick — so a peer moves a reliable command that finds its tick holding that many of its own to the next tick, by its own value: set the same value on every peer. In peer-to-peer play a system command — a reliable command, or one of the game's own that the host sends with `InputCommand` — also goes to a tick after the last one its peer has sent input for, so that every peer holds it when it verifies that tick: issued before the frame's input it shares the input's tick, unless the extra delay has just come down; issued after it, it runs one tick later. The host drops, without relaying, a reliable command whose sequence number it has already seen, and a retry carries the sequence number of the first send. It also drops a guest's reliable command for a tick below one that guest already sent a command for; a peer's own commands never go back a tick, so an honest one is not dropped. A peer-to-peer host does not send its own retry, which every other peer already holds, and a peer that applies a full state keeps each other player's highest sequence number from before the full-state tick, so a retry of an earlier command is dropped there too. Its own reliable commands a guest holds from when it asks for a resync or loses its link until it goes on from the state it applied, and it sends again, under their first sequence numbers, those the host had not taken: one issued around a resync or a reconnect runs once on every peer, possibly at a later tick than the guest first ran it at, so confirm the handle from the state, not from a tick. The same goes for a command that reaches the host late: one for a tick the host has stood in for the guest at, or more than `MaxRollbackTicks` behind the host, runs on every peer at a later tick, about as much later as the guest was held up, and the guest that ran it at the earlier tick takes it back there. A game should not keep the tick it issued a reliable command at, or first saw it run at, as the tick it runs at.
 
 On a ServerDriven server a player's reliable commands run in the order the player issued them. Commands that share a tick run in ordering-key order — `OrderKey`, then `CommandTypeId`, then player, then `SequenceNumber` — and that is how several players' commands interleave. So the server places a command that would sort before the player's command already placed on a tick, and the player's commands after it, on the next tick: commands issued in one frame can run over more than one tick. Peer-to-peer gives no such guarantee: a player's reliable commands that share a tick run in ordering-key order. In ServerDriven, `IssueOnce` submits a reliable command through `IServerDrivenNetworkService.SendReliableCommand` (`ReliableCommandSubmit`), which carries `IReliableCommand`s only: the server disconnects a client that submits any other kind of command there.
 
@@ -1109,7 +1128,9 @@ The returned object is a regular `KlothoSession`: drive it through `KlothoSessio
 
 Notes:
 - `SpectatorSessionSetup` has no `CredentialsStore`, no `SessionConfig`, and no `MaxPlayers` field. Those values either do not apply to spectators or arrive over the wire.
-- The engine's error-correction path (`CapturePreRollback` / `ComputeErrorDeltas` / Predict-under-Predicted) is active in spectator mode so smoothing applies to spectator views as it does to regular clients.
+- The engine's error-correction path (`CapturePreRollbackTransforms` / `ComputeErrorDeltas`) does not run in spectator mode. A spectator's views interpolate between verified frames by default, so they show no predicted pose to smooth.
+- **Players that join while the match runs**: `ISimulationCallbacks.OnPlayerJoinedWorld` is called on the spectator at the player's join tick, as on the players. There is no local player and no `NetworkService` there: read the player's data with `engine.GetPlayerEntitlement(playerId)`. The other simulation callbacks except `RegisterSystems` are not called on a spectator.
+- **Rollbacks on a spectator** (peer-to-peer): when a guest the host did not hear for a while comes back, the spectator runs the ticks its commands change again, up to `MaxRollbackTicks` + 4 in one frame, as the players do. A Synced event of those ticks can then come through `OnSyncedEventDivergence` instead of `OnSyncedEvent`, so handle both ([Specification.md](Specification.md) §9.6).
 - **Spectator player list surface**: `ISpectatorService.PlayerCount` and `event OnPlayerCountChanged` mirror the network-service equivalents. The host (P2P) / server (SD) extends its `LateJoinNotificationMessage` (NetworkMessageType=75) broadcast to the `_spectators` set so spectators see existing players appear / late-joiners arrive without polling. Subscribe via `IKlothoSessionObserver.OnPlayerCountChanged` — the session forwards both network-service and spectator-service `OnPlayerCountChanged` so the same subscriber works across all modes.
 
 ---
@@ -1162,6 +1183,8 @@ The first two are the preferred entry points for single-instance assets — no m
 
 are auto-handled by the generator. There is no need to manually override `MessageTypeId` — the generator emits the override and the factory registration for both enum-named and raw-cast values. Values below 200 must match a defined `NetworkMessageType` member; unknown sub-200 values are silently skipped (the base class abstract `MessageTypeId` will then fail to compile, surfacing the mistake).
 
+A host or server disconnects a peer that sends a message larger than `MaxPeerMessageBytes` (16,384 bytes by default, §5), of these types too.
+
 ---
 
 ## 12. Dedicated Server Setup (RoomManager / RoomManagerConfigBuilder)
@@ -1183,6 +1206,7 @@ ServerLoop  ──drives──▶  RoomManager  ──per room──▶  EcsSimu
 | `SessionConfigFactory : Func<SessionConfig>` | Supplies each room's `SessionConfig` | — |
 | `AssetRegistry` + `SimulationMaxRollbackTicks` | Inputs the room manager derives each room's `EcsSimulation` from (`maxEntities` / `deltaTimeMs` are read from the simulation config) | — |
 | `MaxRooms` / `MaxPlayersPerRoom` / `MaxSpectatorsPerRoom` | Room limits (defaults `4` / `4` / `0`) | — |
+| `MaxPeerMessageBytes` | Largest message the server takes from a peer of any room (default `16384`, §5). Read as the `RoomManager` is created; set it on the config `Build()` returns. A room's `OnRoomCreated` can only lower it for that room | — |
 
 ### Recommended path — `RoomManagerConfigBuilder`
 

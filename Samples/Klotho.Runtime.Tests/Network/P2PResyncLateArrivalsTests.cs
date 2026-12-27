@@ -110,6 +110,7 @@ namespace xpTURN.Klotho.Network.Tests
                 p.Simulation.OnTickCommands = (tick, commands) => _ran[p][tick] = Describe(commands);
             }
             _log.Messages.Clear();
+            _answers = new EveryRequestAnswered(Host);
         }
 
         static string Describe(List<ICommand> commands)
@@ -145,6 +146,8 @@ namespace xpTURN.Klotho.Network.Tests
             };
         }
 
+        EveryRequestAnswered _answers;
+
         // The host's resync and corrective-reset cooldowns are wall-clock: one frame of the harness ages them 25 ms.
         private protected void AgeTheHostsWallClockCooldowns()
         {
@@ -158,6 +161,7 @@ namespace xpTURN.Klotho.Network.Tests
                 if (stamp > 0)
                     field.SetValue(Host.Engine, stamp - frameMs);
             }
+            _answers.Frame();
         }
 
         private protected void ClearTheHostsResyncCooldowns()
@@ -375,61 +379,119 @@ namespace xpTURN.Klotho.Network.Tests
             return run;
         }
 
+        // What g1 sends the host from the event frame on is held `held` frames, and the host does not stand in for g1: g1's
+        // commands reach the host late with no full state between them.
+        void RunHeldCommands(int link, int held)
+        {
+            Start(new SimulationConfig { CatchupMaxTicksPerFrame = 5, QuorumMissDropTicks = 0 }, 120);
+            SendInputs(Host);
+            SendInputs(G1);
+            G1.Transport.LinkLatencyFrames = link;
+            foreach (var peer in _h.AllPeers)
+                peer.Engine.ApplyExtraDelay(Math.Min(2 * link + 2, 25), ExtraDelaySource.DynamicPush);
+            WatchG1sCommandsAtTheHost();
+            int g1Peer = G1.Transport.LocalPeerId;
+            bool holding = false;
+            var heldMessages = new List<byte[]>();
+            Host.Transport.DropIncoming = (from, data) =>
+            {
+                if (!holding || from != g1Peer)
+                    return false;
+                heldMessages.Add((byte[])data.Clone());
+                return true;
+            };
+            for (_frame = 1; _frame <= EventFrame + held + 400; _frame++)
+            {
+                holding = _frame >= EventFrame && _frame < EventFrame + held;
+                if (_frame == EventFrame + held)
+                {
+                    foreach (var message in heldMessages)
+                        ReceiveMessageMethod.Invoke(Host.Transport, new object[] { g1Peer, message });
+                }
+                NoteWhatTheHostHoldsOfG1();
+                TickTheHarness();
+                AgeTheHostsWallClockCooldowns();
+            }
+        }
+
+        bool ACommandOfG1sReachedTheHostPastItsWindow()
+            => _g1CommandsAtTheHost.Any(c => c.Lag >= Host.Engine.SimulationConfig.MaxRollbackTicks);
+
         static IEnumerable<TestCaseData> HeldForms()
         {
             foreach (string ev in new[] { "resync", "reconnect" })
                 foreach (bool once in new[] { true, false })
                     foreach (int link in new[] { 4, 8, 20 })
-                        foreach (int held in new[] { 58, 74, 150 })
+                        foreach (int held in new[] { 58, 80, 150 })
                             yield return new TestCaseData(ev, link, held, once);
         }
 
-        // T4 — the host and g2 run the same commands, end on the same state, and the host's chain goes on.
+        // T4 — the host and g2 run the same commands, end on the same state, and the host's chain goes on. Held 58 frames, g1
+        // takes the end of the host's stand-ins and its first commands reach the host past the window; held longer, it sends
+        // empty commands up to the ticks that reach the host in time.
         [TestCaseSource(nameof(HeldForms))]
         public void AResyncHeldPastTheRollbackWindow_LeavesTheHostAndTheOtherGuestRunningTheSameCommands(string ev, int link, int held, bool once)
         {
             var run = RunAHeldFullState(ev, link, held, once);
 
             Assert.GreaterOrEqual(run.HeldStates, 1, "precondition: a full state reached g1 and was held");
-            Assert.IsTrue(_g1CommandsAtTheHost.Any(c => c.Lag >= Host.Engine.SimulationConfig.MaxRollbackTicks),
-                $"precondition: a command of g1's reached the host past its rollback window; most lag {(_g1CommandsAtTheHost.Count > 0 ? _g1CommandsAtTheHost.Max(c => c.Lag) : -1)}");
-            var differing = TicksRunDifferently(Host, G2, EventFrame);
-            Assert.IsEmpty(differing, $"the host and g2 ran other commands at {differing.Count} ticks: {Describe(Host, G2, differing)}");
-            var endDiffering = EndTicksDiffering(new[] { Host, G2 });
-            Assert.IsEmpty(endDiffering, $"the host's and g2's states differ at the end: {string.Join(",", endDiffering)} ({Ticks()})");
-            Assert.GreaterOrEqual(Host.Engine.LastVerifiedTick, Host.Engine.CurrentTick - Host.Engine.SimulationConfig.MaxRollbackTicks,
-                $"the host's chain fell behind: {Ticks()}");
+            Assert.AreEqual(held == 58, ACommandOfG1sReachedTheHostPastItsWindow(),
+                $"precondition: whether a command of g1's reached the host past its rollback window; most lag {(_g1CommandsAtTheHost.Count > 0 ? _g1CommandsAtTheHost.Max(c => c.Lag) : -1)}");
+            AssertTheHostAndG2RanTheSameCommandsAndEndOnTheSameState();
+            AssertTheHostsChainGoesOn();
         }
 
+        [Test]
+        public void CommandsHeldPastTheRollbackWindow_LeaveTheHostAndTheOtherGuestRunningTheSameCommands([Values(4, 8, 20)] int link, [Values(80, 150)] int held)
+        {
+            RunHeldCommands(link, held);
+
+            Assert.IsTrue(ACommandOfG1sReachedTheHostPastItsWindow(), "precondition: a command of g1's reached the host past its rollback window");
+            AssertTheHostAndG2RanTheSameCommandsAndEndOnTheSameState();
+            AssertTheHostsChainGoesOn();
+        }
+
+        void AssertTheHostsChainGoesOn()
+            => Assert.GreaterOrEqual(Host.Engine.LastVerifiedTick, Host.Engine.CurrentTick - Host.Engine.SimulationConfig.MaxRollbackTicks,
+                $"the host's chain fell behind: {Ticks()}");
+
+        // By the link: a full state held 56 or 57 frames, or g1's commands held until the one that reaches the host latest is at
+        // the end of its window or four ticks past it.
         static IEnumerable<TestCaseData> WindowEndForms()
         {
-            foreach (int link in new[] { 4, 8, 12 })
-                foreach (int held in new[] { 56, 59, 60, 61 })
-                    yield return new TestCaseData(link, held);
+            foreach (var (link, held) in new[] { (4, 56), (4, 57), (8, 56), (8, 57), (12, 56) })
+                yield return new TestCaseData("resync", link, held);
+            foreach (var (link, held) in new[] { (4, 61), (4, 65), (8, 65), (8, 69), (12, 68), (12, 72) })
+                yield return new TestCaseData("commands", link, held);
         }
 
         // T8 — a command that reaches the host exactly MaxRollbackTicks behind it is in the window when taken, but its
         // rollback runs on the next tick, past the window. The host and g2 still run the same command there.
         [TestCaseSource(nameof(WindowEndForms))]
-        public void ACommandThatReachesTheHostAtTheEndOfItsRollbackWindow_IsRunTheSameByTheHostAndTheOtherGuest(int link, int held)
+        public void ACommandThatReachesTheHostAtTheEndOfItsRollbackWindow_IsRunTheSameByTheHostAndTheOtherGuest(string what, int link, int held)
         {
-            RunAHeldFullState("resync", link, held, once: true);
+            RunHeld(what, link, held);
 
             int window = Host.Engine.SimulationConfig.MaxRollbackTicks;
             Assert.IsTrue(_g1CommandsAtTheHost.Any(c => c.Lag == window),
                 $"precondition: a command of g1's reached the host exactly {window} ticks behind it; lags {string.Join(",", _g1CommandsAtTheHost.Select(c => c.Lag).Where(l => l >= window - 3).Distinct().OrderBy(l => l))}");
-            var differing = TicksRunDifferently(Host, G2, EventFrame);
-            Assert.IsEmpty(differing, $"the host and g2 ran other commands at {differing.Count} ticks: {Describe(Host, G2, differing)}");
-            var endDiffering = EndTicksDiffering(new[] { Host, G2 });
-            Assert.IsEmpty(endDiffering, $"the host's and g2's states differ at the end: {string.Join(",", endDiffering)} ({Ticks()})");
+            AssertTheHostAndG2RanTheSameCommandsAndEndOnTheSameState();
+        }
+
+        void RunHeld(string what, int link, int held)
+        {
+            if (what == "commands")
+                RunHeldCommands(link, held);
+            else
+                RunAHeldFullState(what, link, held, once: true);
         }
 
         // Each link is a whole number of bursts long: g1's commands, sent in the frame its ticks run, reach the host in the
         // frame the host's ticks run.
         static readonly (int TicksPerFrame, int Link)[] BurstLinks = { (2, 4), (2, 8), (3, 6), (3, 12) };
 
-        // Held 53, 54 or 55 frames, by the link and the burst, or 74, a command of g1's reaches the host in a burst near its
-        // window's end.
+        // Held 53, 54 or 55 frames, by the link and the burst, a full state leaves g1 behind by so much that a command of its
+        // reaches the host in a burst near its window's end; held 74, none does.
         static IEnumerable<TestCaseData> BurstHeldForms()
         {
             foreach (var (ticksPerFrame, link) in BurstLinks)
@@ -442,8 +504,11 @@ namespace xpTURN.Klotho.Network.Tests
         static IEnumerable<TestCaseData> BurstWindowEndForms()
         {
             foreach (var (ticksPerFrame, link) in BurstLinks)
-                foreach (int held in new[] { 55, 74, 78, 80 })
-                    yield return new TestCaseData(link, held, ticksPerFrame);
+            {
+                yield return new TestCaseData("resync", link, 55, ticksPerFrame);
+                foreach (int held in new[] { ticksPerFrame == 2 ? link + 58 : link == 6 ? 66 : 72, 78, 150 })
+                    yield return new TestCaseData("commands", link, held, ticksPerFrame);
+            }
         }
 
         // T14 — T4 and T8 with `ticksPerFrame` ticks run in one frame and none in the frames after it up to the next. A
@@ -455,15 +520,15 @@ namespace xpTURN.Klotho.Network.Tests
             _ticksPerBurst = ticksPerFrame;
             RunAHeldFullState(ev, link, held, once);
 
-            AssertTheFramesTicksReachedTheWindowsEnd(ticksPerFrame);
+            AssertTheFramesTicksReachedTheWindowsEnd(ticksPerFrame, reached: held != 74);
             AssertTheHostAndG2RanTheSameCommandsAndEndOnTheSameState();
         }
 
         [TestCaseSource(nameof(BurstWindowEndForms))]
-        public void ACommandThatReachesTheHostNearTheEndOfItsRollbackWindow_WithSeveralTicksInAFrame_IsRunTheSameByTheHostAndTheOtherGuest(int link, int held, int ticksPerFrame)
+        public void ACommandThatReachesTheHostNearTheEndOfItsRollbackWindow_WithSeveralTicksInAFrame_IsRunTheSameByTheHostAndTheOtherGuest(string what, int link, int held, int ticksPerFrame)
         {
             _ticksPerBurst = ticksPerFrame;
-            RunAHeldFullState("resync", link, held, once: true);
+            RunHeld(what, link, held);
 
             AssertTheFramesTicksReachedTheWindowsEnd(ticksPerFrame);
             AssertTheHostAndG2RanTheSameCommandsAndEndOnTheSameState();
@@ -471,11 +536,11 @@ namespace xpTURN.Klotho.Network.Tests
 
         // A command of g1's reached the host in the first frame of a burst, inside its window but fewer than the frame's
         // ticks from the window's end: run after them, its rollback would target a tick past the window.
-        void AssertTheFramesTicksReachedTheWindowsEnd(int ticksPerFrame)
+        void AssertTheFramesTicksReachedTheWindowsEnd(int ticksPerFrame, bool reached = true)
         {
             int window = Host.Engine.SimulationConfig.MaxRollbackTicks;
-            Assert.IsTrue(_g1CommandsAtTheHost.Any(c => c.InABurst && c.Lag > window - ticksPerFrame && c.Lag < window),
-                $"precondition: a command of g1's reached the host in a burst {window - ticksPerFrame + 1} to {window - 1} ticks behind it; lags in bursts {string.Join(",", _g1CommandsAtTheHost.Where(c => c.InABurst).Select(c => c.Lag).Where(l => l >= window - 5).Distinct().OrderBy(l => l))}");
+            Assert.AreEqual(reached, _g1CommandsAtTheHost.Any(c => c.InABurst && c.Lag > window - ticksPerFrame && c.Lag < window),
+                $"precondition: whether a command of g1's reached the host in a burst {window - ticksPerFrame + 1} to {window - 1} ticks behind it; lags in bursts {string.Join(",", _g1CommandsAtTheHost.Where(c => c.InABurst).Select(c => c.Lag).Where(l => l >= window - 5).Distinct().OrderBy(l => l))}");
         }
 
         void AssertTheHostAndG2RanTheSameCommandsAndEndOnTheSameState()
@@ -664,6 +729,7 @@ namespace xpTURN.Klotho.Network.Tests
             Start(new SimulationConfig(), 10, forwardGuestBroadcasts: false);
             SendInputs(Host);
             SendInputs(G1);
+            SendInputs(G2);
             for (int i = 0; i < 40; i++)
                 _h.Tick();
             int g1Peer = G1.Transport.LocalPeerId;
@@ -948,6 +1014,7 @@ namespace xpTURN.Klotho.Network.Tests
         {
             Start(new SimulationConfig { CatchupMaxTicksPerFrame = 5, MaxRollbackTicks = maxRollbackTicks }, 120);
             SendInputs(Host);
+            SendInputs(G2);
             if (g1Inputs)
                 SendInputs(G1);
             int extraDelay = Math.Min(2 * link + 2, 25);
@@ -1098,15 +1165,14 @@ namespace xpTURN.Klotho.Network.Tests
                 foreach (int held in new[] { 205, 220, 400 })
                 {
                     yield return new TestCaseData(link, held, 60, 50);
-                    foreach (int gap in new[] { 60, 150, 300 })
-                        if (held < 400 || gap < 300)
-                            yield return new TestCaseData(link, held, gap, 300);
+                    foreach (int gap in held < 400 ? new[] { 60, 120 } : new[] { 60, 150, 300 })
+                        yield return new TestCaseData(link, held, gap, 300);
                 }
         }
 
         // The later answer reaches g1 up to 300 frames after the first, and the host's answer to g1's marker queues behind it:
-        // g1's wait does not run out while it awaits a resync answer, and no peer desyncs. Held 400 and 300 frames g1 is
-        // further behind the host than a first own tick may lie, and it does not take the host's answer.
+        // g1's wait does not run out while it awaits a resync answer, and no peer desyncs. Held 205 or 220 frames g1 has
+        // verified past the later answer 150 frames after the first, and would skip it.
         [TestCaseSource(nameof(LaterAnswersHeldLonger))]
         public void ALaterAnswerHeldBehindTheFirst_LeavesNoDesync(int link, int held, int gap, int maxRollbackTicks)
         {

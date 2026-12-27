@@ -763,7 +763,7 @@ namespace xpTURN.Klotho.Core
             _simCallbacks = callbacks.Simulation;
 
             var simulation = new EcsSimulation(
-                simCfg.MaxEntities, simCfg.GetSnapshotCapacity(), simCfg.TickIntervalMs,
+                simCfg.MaxEntities, KlothoEngine.SpectatorSnapshotCapacity(simCfg), simCfg.TickIntervalMs,
                 _logger, assetRegistry: _pendingSetup.AssetRegistry,
                 maxCountOverrides: simCfg.ComponentMaxCountOverrides,
                 prunedComponentTypeIds: simCfg.PrunedComponentTypeIds);
@@ -772,7 +772,7 @@ namespace xpTURN.Klotho.Core
 
             var engine = new KlothoEngine(simCfg, sessionCfg);
             engine.AllowLayoutMismatch = _pendingSetup.AllowLayoutMismatch;
-            engine.Initialize(simulation, _logger);
+            engine.Initialize(simulation, _logger, callbacks.Simulation);
             engine.SetCommandFactory(CommandFactory);
 
             Engine = engine;

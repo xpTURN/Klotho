@@ -107,8 +107,18 @@ namespace xpTURN.Klotho.Network
             };
         }
 
+        // The largest message a peer may send (RoomManagerConfig.MaxPeerMessageBytes); 0 is no limit.
+        internal int MaxPeerMessageBytes { get; set; }
+
         private void OnDataReceived(int peerId, byte[] data, int length)
         {
+            if (MaxPeerMessageBytes > 0 && length > MaxPeerMessageBytes)
+            {
+                _logger?.KWarning($"[RoomRouter] Peer {peerId}: oversized message {length}B > {MaxPeerMessageBytes}B (MaxPeerMessageBytes), disconnecting");
+                _transport.DisconnectPeer(peerId);
+                return;
+            }
+
             if (_unroutedPeers.ContainsKey(peerId))
             {
                 // First message: extract roomId → assign to room

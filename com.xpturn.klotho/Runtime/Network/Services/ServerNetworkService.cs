@@ -543,6 +543,35 @@ namespace xpTURN.Klotho.Network
             }
         }
 
+        /// <summary>Default for <see cref="MaxPeerMessageBytes"/>.</summary>
+        public const int DefaultMaxPeerMessageBytes = PeerMessageLimit.Default;
+
+        private int _maxPeerMessageBytes = DefaultMaxPeerMessageBytes;
+
+        /// <summary>
+        /// The largest message, in bytes, the server takes from a peer. A peer that sends a larger one is disconnected
+        /// and the message is not decoded. Set the same value on every client
+        /// (<c>ServerDrivenClientService.MaxPeerMessageBytes</c>). On a <c>RoomManager</c> server set
+        /// <c>RoomManagerConfig.MaxPeerMessageBytes</c>, which the shared transport follows too. 0 or below is no
+        /// limit; values below 4,096 count as 4,096, the most a first message may take.
+        /// </summary>
+        public int MaxPeerMessageBytes
+        {
+            get => _maxPeerMessageBytes;
+            set
+            {
+                _maxPeerMessageBytes = PeerMessageLimit.Normalize(value);
+                LimitTransport();
+            }
+        }
+
+        // A transport that can refuse a message by its size does so before it puts the message together.
+        private void LimitTransport()
+        {
+            if (_transport is IInboundSizeLimitedTransport limited)
+                limited.MaxInboundMessageBytes = _maxPeerMessageBytes;
+        }
+
         /// <summary>Default for <see cref="FutureInputSlackTicks"/>.</summary>
         public const int DefaultFutureInputSlackTicks = 256;
 
@@ -582,6 +611,7 @@ namespace xpTURN.Klotho.Network
         public void CreateRoom(string roomName, int maxPlayers)
         {
             _maxPlayersPerRoom = maxPlayers;
+            LimitTransport();
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             _sessionMagic = SessionMagicFactory.Generate();
             _reconnectTokens.Clear();
@@ -1121,6 +1151,13 @@ namespace xpTURN.Klotho.Network
                 return;
             }
 
+            if (_maxPeerMessageBytes > 0 && length > _maxPeerMessageBytes)
+            {
+                _logger?.KWarning($"[ServerNetworkService][HandleDataReceived] Oversized {(NetworkMessageType)data[0]} from peerId={peerId}: {length}B > {_maxPeerMessageBytes}B (MaxPeerMessageBytes) — disconnect");
+                _transport.DisconnectPeer(peerId);
+                return;
+            }
+
             var message = _messageSerializer.Deserialize(data, length);
             if (message == null)
             {
@@ -1512,14 +1549,18 @@ namespace xpTURN.Klotho.Network
                 return;
             }
 
+            int ackTick = msg.Tick;
             // Delegate to InputCollector (includes peerId-PlayerId validation and deadline check)
             if (_inputCollector.TryAcceptInput(peerId, msg.Tick, msg.PlayerId, command, out bool droppedFuture))
             {
-                // Update peer state LastAckedTick
+                // The client drops every queued input up to the acked tick, so the ack stops before the first tick this
+                // player's input is missing at: that one was lost and its resend can still arrive in time.
                 if (_peerStates.TryGetValue(peerId, out var peerInfo))
                 {
-                    if (msg.Tick > peerInfo.LastAckedTick)
-                        peerInfo.LastAckedTick = msg.Tick;
+                    ackTick = Math.Max(peerInfo.LastAckedTick, _inputCollector.LastExecutedTick);
+                    while (_inputCollector.HasInput(ackTick + 1, msg.PlayerId))
+                        ackTick++;
+                    peerInfo.LastAckedTick = ackTick;
                 }
             }
             else
@@ -1531,7 +1572,8 @@ namespace xpTURN.Klotho.Network
             }
 
             // Send ACK — also ACK rejected past-tick inputs to allow client unacked queue cleanup
-            SendInputAck(peerId, msg.Tick);
+            if (ackTick >= 0)
+                SendInputAck(peerId, ackTick);
         }
 
         // Reliable command submit receive → the collector's reliable inbox. Peer↔player validation and
@@ -1637,6 +1679,7 @@ namespace xpTURN.Klotho.Network
                     maxBundleTick = entry.Tick;
             }
 
+            // A bundle carries everything the client still queues, so nothing up to its last tick is missing any more.
             if (maxAckedTick >= 0)
             {
                 if (_peerStates.TryGetValue(peerId, out var peerInfo))
@@ -2008,7 +2051,8 @@ namespace xpTURN.Klotho.Network
                         int prevCount = _players.Count;
                         bool prevReady = AllPlayersReady;
                         _players.Remove(player);
-                        // The id can go to the next player, who must not inherit this one's reliable commands or sequence.
+                        // The id can go to the next player, who must not inherit this one's inputs, reliable commands or sequence.
+                        _inputCollector.ClearInputs(playerId);
                         _inputCollector.ClearReliableState(playerId);
                         OnPlayerLeft?.Invoke(player);
                         RaisePlayerCountIfChanged(prevCount);

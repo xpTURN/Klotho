@@ -733,6 +733,7 @@ namespace xpTURN.Klotho.Network.Tests
 
         static readonly FieldInfo LastPingTimeField = typeof(KlothoNetworkService).GetField("_lastPingTime", Priv);
         static readonly FieldInfo LastBroadcastTimeField = typeof(KlothoNetworkService).GetField("_lastBroadcastTimeMs", Priv);
+        static readonly FieldInfo HostRttSmootherField = typeof(KlothoNetworkService).GetField("_hostRttSmoother", Priv);
 
         // The pings of every peer and the host's push wait on the wall clock (1000 and 500 ms) that a harness frame hardly
         // moves: each frame moves their stamps back by the frame's 25 ms, so they run as in a match.
@@ -749,6 +750,16 @@ namespace xpTURN.Klotho.Network.Tests
                 LastBroadcastTimeField.SetValue(Host.NetworkService, push - 25);
         }
 
+        // The harness's pings do not carry the link latency: a guest whose link is `latency` frames each way reads the round
+        // trip of that link here.
+        static void ReadTheRoundTripOfTheLink(TestPeer guest, int latency)
+        {
+            var smoother = new PlayerRttSmoother();
+            for (int i = 0; i < PlayerRttSmoother.MIN_SAMPLES; i++)
+                smoother.OnSample(2 * latency * 25);
+            HostRttSmootherField.SetValue(guest.NetworkService, smoother);
+        }
+
         // T5 — the late joiner of RunALateJoiner loses its link at frame 90 and comes back at once, a new app or within
         // the session, g2's and its own link carrying commands 3 frames late, with the ping and push clocks aged. The
         // rollbacks that follow raise the extra delay of a peer they reach; the host pushes the raise to every peer, and
@@ -759,6 +770,7 @@ namespace xpTURN.Klotho.Network.Tests
         {
             Assert.IsNotNull(LastPingTimeField, "_lastPingTime is missing");
             Assert.IsNotNull(LastBroadcastTimeField, "_lastBroadcastTimeMs is missing");
+            Assert.IsNotNull(HostRttSmootherField, "_hostRttSmoother is missing");
             const int frames = 600, lastFrames = 200, dropFrame = 90, latency = 3;
             // The host's step down of a report waits out the match: the harness's round trip does not carry the link
             // latency, so a step down would run under what the links need.
@@ -799,6 +811,9 @@ namespace xpTURN.Klotho.Network.Tests
                 }
                 AgeTheHostsWallClockCooldowns();
                 AgeThePingAndPushClocks();
+                foreach (var guest in _h.Guests)
+                    if (guest.Transport.LinkLatencyFrames == latency)
+                        ReadTheRoundTripOfTheLink(guest, latency);
                 _h.Tick();
                 if (!cold)
                     RunWhileDisconnected(late);

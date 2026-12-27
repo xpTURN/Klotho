@@ -198,7 +198,7 @@ namespace xpTURN.Klotho.Network.Tests
         [TestCase(0)]
         [TestCase(4)]
         [TestCase(8)]
-        public void SkippedResyncState_KeepsTheWait_MarkerGoesWithTheAppliedState(int link)
+        public void SkippedResyncState_KeepsTheWait_EachStateHasItsMarker(int link)
         {
             var g1 = StartResync(link);
             int g1Peer = g1.Transport.LocalPeerId;
@@ -210,6 +210,7 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.That(EF("_resyncState").GetValue(g1.Engine).ToString(), Is.EqualTo("Requested"), "precondition: the retreat guard skipped the stale state");
             Assert.That(applied, Is.Empty, "precondition");
             Assert.That((bool)ExpectingResyncField.GetValue(g1.NetworkService), Is.True, "the guest still awaits its state");
+            int skippedAt = g1.Engine.CurrentTick;
             int desync = 0;
             foreach (var p in _h.AllPeers) p.Engine.OnDesyncDetected += (a, b) => desync++;
             for (int f = 0; f < 300; f++)
@@ -219,7 +220,7 @@ namespace xpTURN.Klotho.Network.Tests
             }
             var markers = MarkerFirstOwnTicks(g1Peer);
             Assert.That(applied.Count, Is.EqualTo(1), "precondition: the requested state was applied");
-            Assert.That(markers, Is.EqualTo(new[] { applied[0] }), "one marker, for the applied state");
+            Assert.That(markers, Is.EqualTo(new[] { skippedAt, applied[0] }), "a marker for the skipped state, and one for the applied state");
             Assert.That(desync, Is.Zero);
         }
 

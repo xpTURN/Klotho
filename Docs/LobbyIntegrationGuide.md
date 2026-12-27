@@ -500,7 +500,7 @@ With neither provider nor validator registered:
 
 LAN / prototype / samples keep working as-is; only production turns on the provider (client) + validator (server/host).
 
-> **Micro-exception**: the pre-auth message-size guard (`PlayerJoinMessage.MaxPreAuthMessageBytes`, 4096 B) applies **unconditionally** — an oversized *first* handshake message is rejected (wire 6, `IdentityInvalid`) even with no lobby. The bound is far above any legitimate join message (DeviceId + claimed name), so it is not observable in practice; it is a pre-auth memory-amplification hardening, not a behavioral change.
+> **Micro-exception**: the pre-auth message-size guard (`PlayerJoinMessage.MaxPreAuthMessageBytes`, 4096 B) applies **unconditionally** — an oversized *first* handshake message is rejected (wire 6, `IdentityInvalid`) even with no lobby. The bound is far above any legitimate join message (DeviceId + claimed name), so it is not observable in practice; it is a pre-auth memory-amplification hardening, not a behavioral change. A peer's later messages are held to `MaxPeerMessageBytes` of the network service (16,384 B by default), lobby or not: see `GameDevAPI.md` §5.
 
 ---
 

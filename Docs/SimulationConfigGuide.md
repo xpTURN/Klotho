@@ -153,7 +153,7 @@ Many entities · responsiveness matters · deterministic simulation (the Brawler
 |---|---|---|---|
 | `Mode` | `ServerDriven` | `ServerDriven` | Cheat prevention |
 | `TickIntervalMs` | **25** (25–33) | **40** (33–50) | PC=40 Hz / Mobile=25 Hz |
-| `InputDelayTicks` | **0** (0–4) | **0** (0–4) | 0 lets Lead absorb it; the Brawler sample uses 4 for extra send/receive headroom (additive with Lead) |
+| `InputDelayTicks` | **2** (1–4) | **2** (1–4) | Additive with Lead. SD takes no value below 1, and the engine warns below 2; the Brawler sample uses 4 for extra send/receive headroom |
 | `MaxRollbackTicks` | **50** (30–60) | **50** (30–60) | Rollback depth ≈ 1.25–2 s |
 | `SyncCheckInterval` | **30** | **30** | |
 | `UsePrediction` | `false` | `false` | SD is server-authoritative — prediction not needed |
@@ -164,7 +164,7 @@ Many entities · responsiveness matters · deterministic simulation (the Brawler
 | `InterpolationDelayTicks` | **3** | **3** (3–4) | Budget 25/40 ms. PC was 2 = budget 0; mobile may go to 4 for jitter |
 | `MaxEntities` | 256 | 128 | Proportional to content scale |
 
-**The Brawler sample (`Samples/Brawler/Server/simulationconfig.json`)** is a real-world PC example for this category (`InputDelayTicks=4`, `SDInputLeadTicks=4` — i.e. it opts into the non-zero `InputDelayTicks` end of the range for extra headroom).
+**The Brawler sample (`Samples/Brawler/Server/simulationconfig.json`)** is a real-world PC example for this category (`InputDelayTicks=4`, `SDInputLeadTicks=4` — i.e. it takes the high end of the `InputDelayTicks` range for extra headroom).
 
 **Tuning notes:**
 - For builds with many characters/projectiles, set `MaxEntities` to the measured peak + 25% headroom.
@@ -177,7 +177,7 @@ Many entities · responsiveness matters · deterministic simulation (the Brawler
 |---|---|---|---|
 | `Mode` | `ServerDriven` | `ServerDriven` | |
 | `TickIntervalMs` | **33** (25–50) | **50** (40–66) | PC=30 Hz / Mobile=20 Hz |
-| `InputDelayTicks` | **0** | **0** | SD absorbs via Lead |
+| `InputDelayTicks` | **2** | **2** | Additive with Lead; SD takes no value below 1, and the engine warns below 2 |
 | `MaxRollbackTicks` | **30** (20–50) | **30** (20–50) | |
 | `SyncCheckInterval` | 30 | 30 | |
 | `UsePrediction` | `false` | `false` | |
@@ -227,7 +227,7 @@ Each turn is discrete; simulation advances after input arrives. **Slow tick + no
 |---|---|---|---|
 | `Mode` | `ServerDriven` | `ServerDriven` | Matchmaking / verification |
 | `TickIntervalMs` | **100** (50–250) | **200** (100–500) | 5 Hz–2 Hz |
-| `InputDelayTicks` | **2** (0–6) | **2** (0–6) | Turn-based games tolerate large latency |
+| `InputDelayTicks` | **2** (1–6) | **2** (1–6) | Turn-based games tolerate large latency |
 | `MaxRollbackTicks` | **2** (1–4) | **2** (1–4) | No rollback |
 | `SyncCheckInterval` | 5 | 5 | |
 | `UsePrediction` | `false` | `false` | |

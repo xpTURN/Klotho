@@ -170,6 +170,8 @@ namespace xpTURN.Klotho.Network.Tests
                     _h = new KlothoTestHarness(log);
                     _h.CreateHost(4);
                     _h.AddGuest();
+                    foreach (var p in _h.AllPeers)
+                        ((KlothoNetworkService)p.NetworkService).MaxPeerMessageBytes = 0;
                     _h.StartPlaying();
                     for (int i = 0; i < 20; i++)
                         _h.Tick();

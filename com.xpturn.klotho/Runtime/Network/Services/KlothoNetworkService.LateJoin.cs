@@ -235,6 +235,7 @@ namespace xpTURN.Klotho.Network
                 _standInFillEnd = _standInFillFrom - 1;
                 _standInEndWaitMs = 0f;
                 _standInEndWaitTotalMs = 0f;
+                _standInEndFarAhead = false;
                 _awaitsStandInEnd = true;
                 engine.BeginStandInEndWait();
             }
@@ -245,8 +246,9 @@ namespace xpTURN.Klotho.Network
 
         // How long this guest waits for the end of the host's stand-ins before it goes on with its own estimate, not
         // counting the frames in which it awaits the answer to a resync request — the host's answer queues behind that
-        // full state — and at most in all: the host may leave a repeated request unanswered. A frame counts for one tick
-        // interval at most, so that a hitch does not use up the wait.
+        // full state — or follows an end far ahead (_standInEndFarAhead), and at most in all: the host may leave a
+        // repeated request unanswered. A frame counts for one tick interval at most, so that a hitch does not use up the
+        // wait.
         private const float StandInEndWaitMs = 2500f;
         private const float StandInEndWaitMaxMs = 15000f;
 
@@ -254,6 +256,10 @@ namespace xpTURN.Klotho.Network
         // _standInEndsOutstanding counts the answers to come and _standInEndsToSkip those of them to pass over: only the
         // answer to the newest one covers every tick the host filled.
         private bool _awaitsStandInEnd;
+
+        // The host's stand-ins end further ahead than this guest may lead. Until its commands reach the host in time, the
+        // guest goes on filling the slots they would come too late for, so that the host does not wait for it there.
+        private bool _standInEndFarAhead;
         private int _standInEndsOutstanding;
         private int _standInEndsToSkip;
         private float _standInEndWaitMs;
@@ -282,9 +288,10 @@ namespace xpTURN.Klotho.Network
         // Guest: the host has stopped standing in for this player, and msg names the last tick it filled. This peer's
         // slots up to it hold empty commands, and its own commands start after them and after every command it has sent.
         // An answer that comes after the wait ran out moves the start of its own commands in the same way.
-        // An end further ahead than a first own tick may lie (CompleteInSessionReconnect) is not taken, and the wait runs
-        // out: every command of this peer's would go to the tick after it until this peer's own ticks reach it, and the
-        // host's verified tick would stand there meanwhile.
+        // An end further ahead of the newest tick the host is known to have reached than a first own tick may lie ahead
+        // (CompleteInSessionReconnect) is not taken, and the wait runs out. One that far ahead of this peer's own tick is
+        // taken, and the wait goes on (_standInEndFarAhead): every command of this peer's would go to the tick after it
+        // until this peer's own ticks reach it, and the host's verified tick would stand there meanwhile.
         private void HandleStandInEnd(CatchupCompleteMessage msg)
         {
             if (msg.PlayerId != LocalPlayerId)
@@ -297,25 +304,53 @@ namespace xpTURN.Klotho.Network
                 _standInEndsToSkip--;
                 return;
             }
-            if (msg.FirstOwnTick > _engine.CurrentTick + _simConfig.MaxRollbackTicks + InSessionReconnectLeadMarginTicks)
+            if (msg.FirstOwnTick > NewestKnownHostTick() + _simConfig.MaxRollbackTicks + InSessionReconnectLeadMarginTicks)
             {
                 _logger?.KWarning($"[KlothoNetworkService][LateJoin] Dropped the host's stand-in end: tick={_engine.CurrentTick}, standInEnd={msg.FirstOwnTick}");
+                return;
+            }
+            if (_awaitsStandInEnd && msg.FirstOwnTick > _engine.CurrentTick + _simConfig.MaxRollbackTicks + InSessionReconnectLeadMarginTicks)
+            {
+                _standInEndFarAhead = true;
+                FillOwnSlotsThrough(msg.FirstOwnTick);
+                _logger?.KInformation($"[KlothoNetworkService][LateJoin] Host's stand-ins ended far ahead: tick={_engine.CurrentTick}, standInEnd={msg.FirstOwnTick}");
                 return;
             }
             EndStandInEndWait(msg.FirstOwnTick);
             _logger?.KInformation($"[KlothoNetworkService][LateJoin] Host's stand-ins ended: tick={_engine.CurrentTick}, standInEnd={msg.FirstOwnTick}, prefillEnd={_standInFillEnd}");
         }
 
+        // Guest: the newest tick the host is known to have reached — this peer's current tick, or the newest one at which
+        // it holds another player's command when it is behind the host. GC-free.
+        private int NewestKnownHostTick()
+        {
+            var engine = (KlothoEngine)_engine;
+            int newest = engine.CurrentTick;
+            for (int i = 0; i < _players.Count; i++)
+            {
+                int playerId = _players[i].PlayerId;
+                if (playerId != LocalPlayerId)
+                    newest = Math.Max(newest, engine.NewestBufferedTickOf(playerId));
+            }
+            return newest;
+        }
+
         // Guest, once per engine update while it runs: keeps its slots up to its input frontier filled with empty
-        // commands while it waits, and ends a wait the host does not answer.
+        // commands while it waits, and ends a wait the host does not answer, or one behind an end far ahead once its own
+        // commands reach the host in time.
         internal void UpdateStandInEndWait(float deltaTime)
         {
             if (!_awaitsStandInEnd)
                 return;
             float frameMs = Math.Min(deltaTime * 1000f, _simConfig.TickIntervalMs);
             _standInEndWaitTotalMs += frameMs;
-            if (!((KlothoEngine)_engine).AwaitsResyncAnswer)
+            if (!((KlothoEngine)_engine).AwaitsResyncAnswer && !_standInEndFarAhead)
                 _standInEndWaitMs += frameMs;
+            if (_standInEndFarAhead && NewestTickTooLateForTheHost() <= InputFrontier())
+            {
+                EndStandInEndWait(int.MinValue);
+                return;
+            }
             if (_standInEndWaitMs > StandInEndWaitMs || _standInEndWaitTotalMs > StandInEndWaitMaxMs)
             {
                 EndStandInEndWait(int.MinValue);
@@ -325,9 +360,14 @@ namespace xpTURN.Klotho.Network
             FillWaitingSlots();
         }
 
-        // Guest: keeps its slots filled up to its input frontier while it waits. The engine calls it for each tick it runs.
+        // Guest: keeps its slots filled up to its input frontier while it waits, and behind an end far ahead up to the
+        // newest tick its commands would come too late for. The engine calls it for each tick it runs.
         internal void FillWaitingSlots()
-            => FillOwnSlotsThrough(_engine.CurrentTick + _engine.InputDelay + _engine.RecommendedExtraDelay);
+            => FillOwnSlotsThrough(_standInEndFarAhead ? Math.Max(InputFrontier(), NewestTickTooLateForTheHost()) : InputFrontier());
+
+        private int InputFrontier() => _engine.CurrentTick + _engine.InputDelay + _engine.RecommendedExtraDelay;
+
+        private int NewestTickTooLateForTheHost() => NewestKnownHostTick() - _simConfig.MaxRollbackTicks / 2;
 
         private void EndStandInEndWait(int standInEnd)
         {

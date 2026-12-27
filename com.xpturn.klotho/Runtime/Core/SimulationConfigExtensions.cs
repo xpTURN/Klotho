@@ -30,7 +30,8 @@ namespace xpTURN.Klotho.Core
         /// <summary>
         /// Snapshot/event ring capacity: MaxRollbackTicks + 2 headroom (one-tick prediction lead
         /// and event-diff timing). Single source for the engine snapshot ring, the EventBuffer,
-        /// and the ECS frame ring.
+        /// and the ECS frame ring. A spectator's EventBuffer and frame ring hold a few ticks more
+        /// (KlothoEngine.SpectatorSnapshotCapacity).
         /// </summary>
         public static int GetSnapshotCapacity(this ISimulationConfig config)
             => config.MaxRollbackTicks + 2;

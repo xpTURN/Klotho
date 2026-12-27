@@ -163,7 +163,7 @@ namespace xpTURN.Klotho.Network
     /// <summary>
     /// Lockstep network service implementation.
     /// </summary>
-    public partial class KlothoNetworkService : IKlothoNetworkService
+    public partial class KlothoNetworkService : IKlothoNetworkService, IOwnCommandLimit
     {
         private const int NUM_SYNC_PACKETS = 5;
         private const int SYNC_TIMEOUT_MS = 5000;
@@ -185,6 +185,8 @@ namespace xpTURN.Klotho.Network
         private readonly HashSet<int> _futureCommandWarnedPeers = new HashSet<int>();
         private readonly HashSet<int> _pastReliableWarnedPeers = new HashSet<int>();
         private readonly Dictionary<int, int> _maxCommandTickByPeer = new Dictionary<int, int>();
+        // Player id -> the tick the host last moved a reliable command of that guest to (MovesReliableCommand).
+        private readonly Dictionary<int, int> _movedReliableTickByPlayer = new Dictionary<int, int>();
         private readonly HashSet<int> _inboundDropWarnedPeers = new HashSet<int>();
         private readonly HashSet<int> _guardDisconnectedPeers = new HashSet<int>();
         private readonly Dictionary<int, long> _peerConnectedAtMs = new Dictionary<int, long>();
@@ -361,6 +363,38 @@ namespace xpTURN.Klotho.Network
             set => _maxReliableCommandsPerTick = value > 0 ? value : 1;
         }
 
+        /// <summary>Default for <see cref="MaxPeerMessageBytes"/>.</summary>
+        public const int DefaultMaxPeerMessageBytes = PeerMessageLimit.Default;
+
+        private int _maxPeerMessageBytes = DefaultMaxPeerMessageBytes;
+
+        /// <summary>
+        /// The largest message, in bytes, the host takes from a peer. A peer that sends a larger one is disconnected
+        /// and the message is neither decoded nor relayed. A guest does not send a command or a player config past its
+        /// own value of this property, and logs an error instead, so set the same value on every peer. The host's own
+        /// messages are not limited. 0 or below is no limit; values below 4,096 count as 4,096, the most a first
+        /// message may take.
+        /// </summary>
+        public int MaxPeerMessageBytes
+        {
+            get => _maxPeerMessageBytes;
+            set
+            {
+                _maxPeerMessageBytes = PeerMessageLimit.Normalize(value);
+                LimitTransport();
+            }
+        }
+
+        int IOwnCommandLimit.MaxOwnCommandBytes
+            => IsHost || _maxPeerMessageBytes == 0 ? int.MaxValue : _maxPeerMessageBytes - CommandMessage.HeaderBytes;
+
+        // Host: a transport that can refuse a message by its size does so before it puts the message together.
+        private void LimitTransport()
+        {
+            if (IsHost && _transport is IInboundSizeLimitedTransport limited)
+                limited.MaxInboundMessageBytes = _maxPeerMessageBytes;
+        }
+
         private int _droppedFutureCommandCount;
 
         internal int DroppedFutureCommandCount => _droppedFutureCommandCount;
@@ -373,9 +407,9 @@ namespace xpTURN.Klotho.Network
 
         internal int DroppedPastReliableCount => _droppedPastReliableCount;
 
-        private int _droppedPastWindowReliableCount;
+        private int _movedReliableCount;
 
-        internal int DroppedPastWindowReliableCount => _droppedPastWindowReliableCount;
+        internal int MovedReliableCount => _movedReliableCount;
 
         // Past the host's current tick by more than the window of FutureInputSlackTicks.
         internal bool IsPastFutureCommandWindow(int tick)
@@ -497,6 +531,11 @@ namespace xpTURN.Klotho.Network
 
         // CommandMessage.TimingFlags bit0.
         private const byte TIMING_FLAG_PROXY = 1;
+
+        // CommandMessage.TimingFlags bit1: the host did not take a command of the player the message names as it was sent,
+        // and this is what every other peer runs instead. That player's guest runs it in place of its own; to any other peer
+        // it is a command like the rest.
+        private const byte TIMING_FLAG_HOST_DECIDED = 2;
 
         public event Action OnGameStart;
         public event Action<long> OnCountdownStarted;
@@ -927,6 +966,7 @@ namespace xpTURN.Klotho.Network
         public void CreateRoom(string roomName, int maxPlayers)
         {
             IsHost = true;
+            LimitTransport();
             RoomName = roomName;
             MaxPlayers = maxPlayers;
             LocalPlayerId = 0;
@@ -1013,6 +1053,7 @@ namespace xpTURN.Klotho.Network
             _futureCommandWarnedPeers.Clear();
             _pastReliableWarnedPeers.Clear();
             _maxCommandTickByPeer.Clear();
+            _movedReliableTickByPlayer.Clear();
             _newestFillTicks.Clear();
             _newestOwnSentTick = int.MinValue;
             EndStandInEndWaitOnLinkLoss();
@@ -1119,7 +1160,14 @@ namespace xpTURN.Klotho.Network
             {
                 // Guest: send to host — the host echo-broadcasts to every peer including the sender
                 using (var serialized = _messageSerializer.SerializePooled(msg))
+                {
+                    if (_maxPeerMessageBytes > 0 && serialized.Length > _maxPeerMessageBytes)
+                    {
+                        _logger?.KError($"[KlothoNetworkService][SendPlayerConfig] {playerConfig.GetType().Name} not sent: its message is {serialized.Length}B, past the {_maxPeerMessageBytes}B the host takes (MaxPeerMessageBytes)");
+                        return;
+                    }
                     _transport.Send(0, serialized.Data, serialized.Length, DeliveryMethod.ReliableOrdered);
+                }
             }
         }
 
@@ -1331,6 +1379,64 @@ namespace xpTURN.Klotho.Network
             StreamPool.ReturnBuffer(cmdBuf);
         }
 
+        // Host: sends one command as its decision for the player the command names (TIMING_FLAG_HOST_DECIDED), to one peer or,
+        // with peerId -1, to every guest. It carries host timing, as a proxy fill does.
+        private void SendHostDecision(ICommand command, int peerId)
+        {
+            var cmdBuf = StreamPool.GetBuffer(command.GetSerializedSize());
+            var cmdWriter = new SpanWriter(cmdBuf.AsSpan(0, cmdBuf.Length));
+            command.Serialize(ref cmdWriter);
+
+            var msg = _commandMessageCache;
+            msg.Tick = command.Tick;
+            msg.PlayerId = command.PlayerId;
+            msg.SenderTick = _localTick;
+            msg.SenderAdvantage = _localAdvantage;
+            msg.TimingFlags = TIMING_FLAG_PROXY | TIMING_FLAG_HOST_DECIDED;
+            msg.CommandData = cmdBuf;
+            msg.CommandDataLength = cmdWriter.Position;
+
+            if (peerId == -1)
+                RelayMessage(msg, -1, DeliveryMethod.ReliableOrdered);
+            else
+                using (var serialized = _messageSerializer.SerializePooled(msg))
+                    _transport.Send(peerId, serialized.Data, serialized.Length, DeliveryMethod.ReliableOrdered);
+
+            StreamPool.ReturnBuffer(cmdBuf);
+        }
+
+        // Host: it does not take a guest's command for a slot. The guest runs its own there and drops every command that
+        // names it, so it is sent the one the host holds at the slot, when that is another.
+        private void AnswerRefusedCommand(ICommand refused, int peerId)
+        {
+            var held = (_engine as KlothoEngine)?.HeldCommandOtherThan(refused);
+            if (held != null)
+                SendHostDecision(held, peerId);
+        }
+
+        // Host: whether a guest's reliable command runs at a later tick than the one it was sent for, and which. It does
+        // where the host has stood in for the guest, which it verified without the command, and more than MaxRollbackTicks
+        // behind the host's current tick, which it can no longer roll back to. It goes to the tick the host's own next
+        // system command would. A command for a tick before the last one the guest's were moved to goes to that tick, so
+        // they run in the order the guest issued them, and one that finds its tick full goes to the next with room.
+        private bool MovesReliableCommand(KlothoEngine engine, ICommand command, int playerId, int tick, out int laterTick)
+        {
+            if (!_movedReliableTickByPlayer.TryGetValue(playerId, out laterTick))
+                laterTick = int.MinValue;
+            if (tick >= engine.CurrentTick - _simConfig.MaxRollbackTicks && !engine.IsCommandSealed(tick, playerId)
+                && tick >= engine.LastCorrectiveResetTick
+                && (tick > laterTick
+                    || tick == laterTick && engine.CountSystemCommands(tick, playerId) < _maxReliableCommandsPerTick
+                        && !engine.HoldsReliableCommandAfter(command, tick)))
+                return false;
+            laterTick = Math.Max(Math.Max(tick, laterTick), engine.NextOwnSystemCommandTick);
+            int orderedUntil = engine.NextOwnSystemCommandTick + _simConfig.MaxRollbackTicks / 2;
+            while (engine.CountSystemCommands(laterTick, playerId) >= _maxReliableCommandsPerTick
+                || laterTick < orderedUntil && engine.HoldsReliableCommandAfter(command, laterTick))
+                laterTick++;
+            return true;
+        }
+
         // Reliable command submit — tick-less, reliably-ordered. Guest → host (star topology: a guest's
         // broadcast reaches peerId 0). The host would assign the execution tick and re-broadcast a
         // tick-confirmed command.
@@ -1502,6 +1608,8 @@ namespace xpTURN.Klotho.Network
             }
             info.CompletionReceived = true;
             info.FirstOwnTick = msg.FirstOwnTick;
+            // A request still held was sent before the answer this marker ends had reached the guest.
+            _deferredFullStateRequests.Remove(peerId);
             _logger?.KInformation($"[KlothoNetworkService][LateJoinCatchup] Guest catch-up ended: peerId={peerId}, playerId={msg.PlayerId}, firstOwnTick={msg.FirstOwnTick}, hostTick={_engine?.CurrentTick}, lastSentTick={info.LastSentTick}, catchupEndTick={info.CatchupEndTick}");
             SendStandInEnd(peerId, msg.PlayerId);
         }
@@ -1673,12 +1781,32 @@ namespace xpTURN.Klotho.Network
         // sample when that is shorter. The smoothed one trails a link that got faster by two samples or three, and a guest
         // that reads its link longer than it is runs ahead of the host.
         internal bool TryGetHostRoundTripMs(out int rttMs)
+            => TryGetHostRoundTripMs(out rttMs, out _);
+
+        // `longerMs` is the longer of the two: a link that got slower shows in the newest sample first, and a guest that reads
+        // its link shorter than it is reads itself ahead of the host.
+        internal bool TryGetHostRoundTripMs(out int rttMs, out int longerMs)
         {
-            rttMs = 0;
-            if (_hostRttSmoother == null || !_hostRttSmoother.TryGetSmoothedRtt(out rttMs))
+            rttMs = longerMs = 0;
+            if (_hostRttSmoother == null || !_hostRttSmoother.TryGetSmoothedRtt(out int smoothedMs))
                 return false;
-            rttMs = Math.Min(rttMs, _hostRttSmoother.LatestRtt);
+            rttMs = Math.Min(smoothedMs, _hostRttSmoother.LatestRtt);
+            longerMs = Math.Max(smoothedMs, _hostRttSmoother.LatestRtt);
             return true;
+        }
+
+        // Whether the oldest ping this guest sent after the last one the host answered has gone without an answer for longer
+        // than the longer round trip; one no longer kept has. Pings and answers go unreliable, so a lost packet that holds
+        // the commands up does not hold them up. A lost ping reads as late until the next one is answered.
+        internal bool IsHostAnswerLate()
+        {
+            _lastAnsweredPingSequences.TryGetValue(0, out int answered);
+            int oldest = answered + 1;
+            if (oldest > _pingSequence || !TryGetHostRoundTripMs(out _, out int rttMs))
+                return false;
+            int slot = oldest % SENT_PING_SLOTS;
+            return _sentPingSequences[slot] != oldest
+                || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - _sentPingTimes[slot] > rttMs;
         }
 
         public void FlushSendQueue()
@@ -1755,6 +1883,15 @@ namespace xpTURN.Klotho.Network
                     _logger?.KWarning($"[KlothoNetworkService] Malformed/unknown first message — peerId={peerId} disconnected");
                     _transport.DisconnectPeer(peerId);
                 }
+                return;
+            }
+
+            if (IsHost && _maxPeerMessageBytes > 0 && length > _maxPeerMessageBytes)
+            {
+                if (_guardDisconnectedPeers.Contains(peerId))
+                    return;
+                _logger?.KWarning($"[KlothoNetworkService][HandleDataReceived] Oversized {(NetworkMessageType)data[0]} from peerId={peerId}: {length}B > {_maxPeerMessageBytes}B (MaxPeerMessageBytes) — disconnect; further commands from this peer are ignored until it is gone");
+                GuardDisconnect(peerId);
                 return;
             }
 
@@ -2031,17 +2168,6 @@ namespace xpTURN.Klotho.Network
                     return;
                 }
 
-                // A reliable command more than MaxRollbackTicks behind the host's current tick would not run here: its
-                // rollback would run past the window. It is neither stored nor relayed, and its sequence number is not
-                // recorded, so the full state the guest takes next tells it to send the command again.
-                if (command is IReliableCommand && _engine != null
-                    && msg.Tick < _engine.CurrentTick - _simConfig.MaxRollbackTicks)
-                {
-                    _droppedPastWindowReliableCount++;
-                    CommandPool.Return(command);
-                    return;
-                }
-
                 // A reliable command at or below the sender's high-water sequence is one every buffer that has
                 // seen the original drops, so it is neither stored nor relayed: a peer that joined late has no
                 // high-water for the sender and would run it alone. An honest retry lands here, so the guest
@@ -2051,17 +2177,6 @@ namespace xpTURN.Klotho.Network
                 {
                     _droppedDuplicateReliableCount++;
                     CommandPool.Return(command);
-                    return;
-                }
-
-                // Reliable commands are kept by sequence number, not by slot, so each one a guest sends for a
-                // tick is held and relayed. An honest guest sends one per IssueOnce call.
-                if (command is IReliableCommand && _engine is KlothoEngine reliableEngine
-                    && reliableEngine.CountSystemCommands(msg.Tick, msg.PlayerId) >= _maxReliableCommandsPerTick)
-                {
-                    _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Too many reliable commands for tick={msg.Tick} from peerId={fromPeerId} (limit {_maxReliableCommandsPerTick}) — disconnect; further commands from this peer are ignored until it is gone");
-                    CommandPool.Return(command);
-                    GuardDisconnect(fromPeerId);
                     return;
                 }
 
@@ -2084,6 +2199,37 @@ namespace xpTURN.Klotho.Network
                 else
                     _maxCommandTickByPeer[fromPeerId] = msg.Tick;
 
+                // A reliable command that cannot run at its tick any more runs at a later one, on every peer, its guest
+                // included. That tick is never more than MaxRollbackTicks past the one the host's own would go to: a guest
+                // whose commands fill that many ticks sends past the cap.
+                int movedTick = 0;
+                bool moved = command is IReliableCommand && command is CommandBase && _engine is KlothoEngine movingEngine
+                    && MovesReliableCommand(movingEngine, command, msg.PlayerId, msg.Tick, out movedTick);
+
+                // Reliable commands are kept by sequence number, not by slot, so each one a guest sends for a
+                // tick is held and relayed. An honest guest sends one per IssueOnce call.
+                if (command is IReliableCommand && _engine is KlothoEngine reliableEngine
+                    && (moved ? movedTick > reliableEngine.NextOwnSystemCommandTick + _simConfig.MaxRollbackTicks
+                        : reliableEngine.CountSystemCommands(msg.Tick, msg.PlayerId) >= _maxReliableCommandsPerTick))
+                {
+                    _logger?.KWarning($"[KlothoNetworkService][HandleCommandMessage] Too many reliable commands for tick={msg.Tick} from peerId={fromPeerId} (limit {_maxReliableCommandsPerTick}) — disconnect; further commands from this peer are ignored until it is gone");
+                    CommandPool.Return(command);
+                    GuardDisconnect(fromPeerId);
+                    return;
+                }
+
+                if (moved)
+                {
+                    _movedReliableCount++;
+                    _movedReliableTickByPlayer[msg.PlayerId] = movedTick;
+                    NoteCommandHeard(command.PlayerId);
+                    OnRealCommandReceivedDuringPresumedDrop(command);
+                    ((CommandBase)command).Tick = movedTick;
+                    SendHostDecision(command, -1);
+                    OnCommandReceived?.Invoke(command);
+                    return;
+                }
+
                 // A guest the host has served a full state goes on from the served tick, and until its CatchupComplete
                 // arrives its commands for an earlier one were sent before it took that state. One that took the place
                 // of the empty command the host holds there would leave the state served behind the host's own. The host
@@ -2105,6 +2251,7 @@ namespace xpTURN.Klotho.Network
                 if (isSealedHere)
                 {
                     _relaySealDropCount++;
+                    AnswerRefusedCommand(command, fromPeerId);
                     if (command != null) CommandPool.Return(command);
                     return;
                 }
@@ -2127,6 +2274,8 @@ namespace xpTURN.Klotho.Network
                     && heldEngine.HoldsOtherCommandThan(command);
                 if (!holdsOtherCommand && !pastRollbackWindow)
                     RelayMessage(msg, fromPeerId, DeliveryMethod.ReliableOrdered);
+                else
+                    AnswerRefusedCommand(command, fromPeerId);
             }
 
             // DO NOT remove _lateJoinCatchups on first command receipt. Guest's first command
@@ -2135,10 +2284,14 @@ namespace xpTURN.Klotho.Network
             // info.LastSentTick >= info.CatchupEndTick — i.e., once host has actually delivered enough
             // input for guest to self-sustain.
 
-            // Our own command received via the network has already been processed locally — avoid duplicates
+            // Our own command received via the network has already been processed locally — avoid duplicates. One the host
+            // decided on differs from it.
             if (fromPeerId != -1 && msg.PlayerId == LocalPlayerId)
             {
-                if (command != null) CommandPool.Return(command);
+                if (!IsHost && command != null && (msg.TimingFlags & TIMING_FLAG_HOST_DECIDED) != 0 && _engine is KlothoEngine ownEngine)
+                    ownEngine.TakeHostDecision(command);
+                else if (command != null)
+                    CommandPool.Return(command);
                 return;
             }
 
@@ -2225,7 +2378,8 @@ namespace xpTURN.Klotho.Network
         /// engine promotes its last-matched sync anchor on matched comparisons (event-based promotion, no
         /// grace window) and vetoes the tick on a mismatch. A mismatch is not reported yet: it is held for
         /// <see cref="SyncHashMismatchConfirmTicks"/> ticks, then reported through OnDesyncDetected only if
-        /// the two hashes stored for its tick still differ (<see cref="ReportHeldSyncHashMismatches"/>).
+        /// the two hashes stored for its tick still differ (<see cref="ReportHeldSyncHashMismatches"/>). Each
+        /// later comparison of that tick that differs holds it for as many ticks anew.
         /// A rollback across a check tick that was already compared sends that tick's hash again, while
         /// the other side's older hash for it may still be stored or on its way; the newer hash replaces it
         /// within that time.
@@ -2256,13 +2410,19 @@ namespace xpTURN.Klotho.Network
         private void HoldSyncHashMismatch(int tick, int remotePlayerId,
             (long state, long cmd) local, (long state, long cmd) remote)
         {
+            int reportTick = (_engine?.CurrentTick ?? tick) + SyncHashMismatchConfirmTicks;
             for (int i = 0; i < _heldSyncHashMismatches.Count; i++)
             {
                 var held = _heldSyncHashMismatches[i];
                 if (held.Tick == tick && held.RemotePlayerId == remotePlayerId)
-                    return; // the first mismatch's report tick stands
+                {
+                    // A hash sent again for the tick: a rollback still runs over it, and the other side's may be a step
+                    // behind.
+                    held.ReportTick = reportTick;
+                    _heldSyncHashMismatches[i] = held;
+                    return;
+                }
             }
-            int reportTick = (_engine?.CurrentTick ?? tick) + SyncHashMismatchConfirmTicks;
             _heldSyncHashMismatches.Add(new HeldSyncHashMismatch { Tick = tick, RemotePlayerId = remotePlayerId, ReportTick = reportTick });
             _logger?.KDebug(
                 $"[Desync][Diag] tick={tick} held until tick {reportTick} remotePlayer={remotePlayerId} " +

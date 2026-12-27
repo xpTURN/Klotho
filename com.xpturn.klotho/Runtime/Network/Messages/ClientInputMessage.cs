@@ -4,7 +4,7 @@ using xpTURN.Klotho.Serialization;
 namespace xpTURN.Klotho.Network
 {
     /// <summary>
-    /// Client → server: send input (Unreliable)
+    /// Client → server: send input (Unreliable, or Reliable when the unacked inputs already fill one packet)
     /// </summary>
     [KlothoSerializable(MessageTypeId = NetworkMessageType.ClientInput)]
     public partial class ClientInputMessage : NetworkMessageBase
@@ -38,9 +38,12 @@ namespace xpTURN.Klotho.Network
             }
         }
 
+        // header(1) + Tick(4) + PlayerId(4) + length prefix(4)
+        internal const int HeaderBytes = 1 + 4 + 4 + 4;
+
         public override int GetSerializedSize()
         {
-            return 1 + 4 + 4 + 4 + CommandDataSpan.Length;
+            return HeaderBytes + CommandDataSpan.Length;
         }
 
         protected override void SerializeData(ref SpanWriter writer)

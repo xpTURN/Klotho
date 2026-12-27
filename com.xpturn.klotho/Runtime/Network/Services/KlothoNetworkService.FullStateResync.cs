@@ -10,10 +10,11 @@ namespace xpTURN.Klotho.Network
         // Full state resync rate limit (host side)
         private readonly Dictionary<int, long> _lastResyncResponseTime = new Dictionary<int, long>();
 
-        // A peer's request inside the cooldown, the newest per peer: answered in the frame the cooldown ends
-        // (ServeDeferredFullStateRequests), so the guest, which stops its ticks while it waits, is not left to its own
-        // retry timeout. Dropped with the peer, and with every peer's when a corrective reset goes out: a guest that
-        // applies it stops waiting, and an answer it no longer waits for would register a catch-up for it.
+        // A peer's request the host does not answer yet (HoldsRequest), the newest per peer: answered in the frame it no
+        // longer waits (ServeDeferredFullStateRequests), so the guest, which stops its ticks while it waits, is not left
+        // to its own retry timeout. Dropped with the peer, with the marker of the answer before it, and with every peer's
+        // when a corrective reset goes out: a guest that applies it stops waiting, and an answer it no longer waits for
+        // would register a catch-up for it.
         private readonly Dictionary<int, int> _deferredFullStateRequests = new Dictionary<int, int>();
         private readonly List<int> _deferredFullStateRequestPeers = new List<int>();
         private readonly FullStateRequestMessage _deferredFullStateRequestMessage = new FullStateRequestMessage();
@@ -107,10 +108,13 @@ namespace xpTURN.Klotho.Network
         // is filled with the prediction it ran, and each unsealed empty one is kept (ForceInsertRanPredictions); all are
         // sealed and sent to every peer, so every peer verifies what the served state was run with. A command the peer
         // sent after its request reaches a sealed tick and is dropped from the relay. A late joiner's ticks before its
-        // join tick are left alone: no peer takes its commands there.
+        // join tick are left alone: no peer takes its commands there. It has no join tick yet as the host serves it the
+        // state it joins with, and the engine does not have it in the match: then all of them are.
         internal void ConfirmUnsentTicksBelow(int peerId, int tick)
         {
             if (!(_engine is KlothoEngine engine) || _commandFactory == null || !_peerToPlayer.TryGetValue(peerId, out int playerId))
+                return;
+            if (JoinTickOf(playerId) == int.MinValue && !engine.HasPlayer(playerId))
                 return;
             _unsentTicks.Clear();
             int from = System.Math.Max(NewestHeldTickOf(engine, playerId) + 1, JoinTickOf(playerId));
@@ -215,7 +219,21 @@ namespace xpTURN.Klotho.Network
             }
         }
 
-        // Host, once per Update: answers each deferred request whose peer's cooldown has ended.
+        // The player at a peer, or -1.
+        internal int PlayerOfPeer(int peerId) => _peerToPlayer.TryGetValue(peerId, out int playerId) ? playerId : -1;
+
+        // Host: whether a peer's request waits — through the cooldown, while the answer before it is on its way to the
+        // peer (a second would only queue behind it), and while the peer may have verified the tick it would be served.
+        private bool HoldsRequest(int peerId, int requestTick, long now)
+        {
+            if (_lateJoinCatchups.TryGetValue(peerId, out var answer) && answer.IsInSessionResync && !answer.CompletionReceived)
+                return true;
+            if (_lastResyncResponseTime.TryGetValue(peerId, out long lastTime) && now - lastTime < ResyncPolicy.RESYNC_RESPONSE_COOLDOWN_MS)
+                return true;
+            return (_engine as KlothoEngine)?.GuestMayPassOverAnswer(peerId, requestTick) == true;
+        }
+
+        // Host, once per Update: answers each deferred request that no longer waits (HoldsRequest).
         private void ServeDeferredFullStateRequests()
         {
             if (_deferredFullStateRequests.Count == 0)
@@ -224,8 +242,7 @@ namespace xpTURN.Klotho.Network
             _deferredFullStateRequestPeers.Clear();
             foreach (var kvp in _deferredFullStateRequests)
             {
-                if (!_lastResyncResponseTime.TryGetValue(kvp.Key, out long lastTime)
-                    || now - lastTime >= ResyncPolicy.RESYNC_RESPONSE_COOLDOWN_MS)
+                if (!HoldsRequest(kvp.Key, kvp.Value, now))
                     _deferredFullStateRequestPeers.Add(kvp.Key);
             }
             for (int i = 0; i < _deferredFullStateRequestPeers.Count; i++)
@@ -233,7 +250,7 @@ namespace xpTURN.Klotho.Network
                 int peerId = _deferredFullStateRequestPeers[i];
                 _deferredFullStateRequestMessage.RequestTick = _deferredFullStateRequests[peerId];
                 _deferredFullStateRequests.Remove(peerId);
-                _logger?.KInformation($"[KlothoNetworkService][HandleFullStateRequest] Answering the request held through the cooldown: peerId={peerId}, requestTick={_deferredFullStateRequestMessage.RequestTick}");
+                _logger?.KInformation($"[KlothoNetworkService][HandleFullStateRequest] Answering the held request: peerId={peerId}, requestTick={_deferredFullStateRequestMessage.RequestTick}");
                 HandleFullStateRequest(peerId, _deferredFullStateRequestMessage);
             }
         }
@@ -244,16 +261,20 @@ namespace xpTURN.Klotho.Network
 
             _logger?.KInformation($"[KlothoNetworkService][HandleFullStateRequest] Full state request received: peerId={peerId}, requestTick={msg.RequestTick}");
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            if (_lastResyncResponseTime.TryGetValue(peerId, out long lastTime)
-                && now - lastTime < ResyncPolicy.RESYNC_RESPONSE_COOLDOWN_MS)
+            if (HoldsRequest(peerId, msg.RequestTick, now))
             {
-                _logger?.KWarning($"[KlothoNetworkService] FullStateRequest from peer {peerId} throttled (cooldown)");
+                _logger?.KWarning($"[KlothoNetworkService] FullStateRequest from peer {peerId} throttled (cooldown), or held for its last answer or its verified ticks: requestTick={msg.RequestTick}, hostTick={_engine?.CurrentTick}, verifiedTick={_engine?.LastVerifiedTick}");
                 _deferredFullStateRequests[peerId] = msg.RequestTick;
                 return;
             }
 
-            _lastResyncResponseTime[peerId] = now;
-            OnFullStateRequested?.Invoke(peerId, msg.RequestTick);
+            AnswerFullStateRequest(peerId, msg.RequestTick);
+        }
+
+        private void AnswerFullStateRequest(int peerId, int requestTick)
+        {
+            _lastResyncResponseTime[peerId] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            OnFullStateRequested?.Invoke(peerId, requestTick);
 
             // Register an input catchup for the resyncing peer, mirroring the reconnect
             // path (HandleReconnectRequest). desync-resync clears the guest's input buffer and seeds
@@ -374,7 +395,7 @@ namespace xpTURN.Klotho.Network
                 if (_lateJoinState != LateJoinState.CatchingUp && _lateJoinState != LateJoinState.Active)
                     _lateJoinState = LateJoinState.Active;
                 // A state the engine did not apply (the retreat guard skipped it) is not the one awaited: the wait
-                // goes on, and the marker goes with the state that is applied.
+                // goes on.
                 if (applied)
                 {
                     _expectingResyncFullState = false;
@@ -382,12 +403,32 @@ namespace xpTURN.Klotho.Network
                     if (_lateJoinState == LateJoinState.Active)
                         SendCatchupComplete(_engine.CurrentTick);
                 }
+                // The host registered a catch-up with the skipped one too, and answers no other request until it ends.
+                else if (_lateJoinState == LateJoinState.Active)
+                    EndSkippedCatchup();
             }
             // A later answer of the same resync, applied after the first one: the host registered this guest's catch-up
             // anew when it answered, and that catch-up ends with its own marker.
             else if (applied && (_engine as KlothoEngine)?.LastFullStateWasLaterResyncAnswer == true
                      && _lateJoinState == LateJoinState.Active)
                 SendCatchupComplete(_engine.CurrentTick);
+            // One this guest does not apply registers a catch-up as well, and it ends here.
+            else if (!applied && _lateJoinState == LateJoinState.Active)
+                EndSkippedCatchup();
+        }
+
+        // Ends the catch-up of a full state this guest did not apply. The guest goes on with its own commands, or waits on
+        // for the state it asked for, so it does not wait for the end of the host's stand-ins. A marker the host has not
+        // answered yet ends this catch-up too: the host had not heard it when it served the state.
+        private void EndSkippedCatchup()
+        {
+            if (_standInEndsOutstanding > 0)
+                return;
+            _standInEndsOutstanding = 1;
+            _standInEndsToSkip = 1;
+            _catchupCompleteMessageCache.PlayerId = LocalPlayerId;
+            _catchupCompleteMessageCache.FirstOwnTick = _engine.CurrentTick;
+            BroadcastMessagePooled(_catchupCompleteMessageCache, DeliveryMethod.ReliableOrdered);
         }
 
         // The CatchupComplete of a guest that reconnected in session. The catch-up batch that came with the full state

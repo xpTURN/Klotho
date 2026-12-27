@@ -27,6 +27,8 @@ namespace xpTURN.Klotho.Network
         // bit0 = IsProxyTiming: this command was sent on behalf of another player (host proxy
         // fill / catchup), so its SenderTick/SenderAdvantage carry the SENDING machine's timing,
         // not the slot owner's — receivers must skip the timing vote.
+        // bit1 = HostDecided: the host did not take the command PlayerId's guest sent, and every other peer runs this one
+        // instead — that guest runs it in place of its own.
         [KlothoOrder]
         public byte TimingFlags;
 
@@ -53,11 +55,13 @@ namespace xpTURN.Klotho.Network
             }
         }
 
+        // header(1) + Tick(4) + PlayerId(4) + SenderTick(4) + SenderAdvantage(4)
+        // + TimingFlags(1) + length prefix(4)
+        internal const int HeaderBytes = 1 + 4 + 4 + 4 + 4 + 1 + 4;
+
         public override int GetSerializedSize()
         {
-            // header(1) + Tick(4) + PlayerId(4) + SenderTick(4) + SenderAdvantage(4)
-            // + TimingFlags(1) + length prefix(4) + data
-            return 1 + 4 + 4 + 4 + 4 + 1 + 4 + CommandDataSpan.Length;
+            return HeaderBytes + CommandDataSpan.Length;
         }
 
         protected override void SerializeData(ref SpanWriter writer)

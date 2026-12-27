@@ -23,6 +23,7 @@
          Compiled against the Server~ mirror of the Runtime assembly so they run under `dotnet test`
          without the Unity editor. Runtime's AssemblyInfo.cs lists this assembly in InternalsVisibleTo. -->
     <ProjectReference Include="../../com.xpturn.klotho/Server~/xpTURN.Klotho.Runtime/xpTURN.Klotho.Runtime.csproj" />
+    <ProjectReference Include="../../com.xpturn.klotho/Server~/xpTURN.Klotho.LiteNetLib/xpTURN.Klotho.LiteNetLib.csproj" />
   </ItemGroup>
 
   <ItemGroup>

@@ -6,7 +6,7 @@ namespace xpTURN.Klotho.Network
 {
     /// <summary>
     /// Client → server: resend bundle of unacked inputs (Unreliable).
-    /// A single packet contains all unacked inputs for ticks N~M, allowing the server to recover missed inputs in one shot.
+    /// A single packet contains all queued unacked inputs for ticks N~M, allowing the server to recover missed inputs in one shot.
     /// </summary>
     [KlothoSerializable(MessageTypeId = NetworkMessageType.ClientInputBundle)]
     public partial class ClientInputBundleMessage : NetworkMessageBase
@@ -24,13 +24,18 @@ namespace xpTURN.Klotho.Network
             public int CommandDataLength;
         }
 
+        /// <summary>The bytes around the entries: type(1) + playerId(4) + count(4).</summary>
+        internal const int HeaderBytes = 1 + 4 + 4;
+
+        /// <summary>The bytes around each entry's command: tick(4) + the length of the command data(4).</summary>
+        internal const int EntryHeaderBytes = 4 + 4;
+
         public override int GetSerializedSize()
         {
-            // type(1) + playerId(4) + count(4) + entries
-            int size = 1 + 4 + 4;
+            int size = HeaderBytes;
             for (int i = 0; i < Count; i++)
             {
-                size += 4 + 4 + Entries[i].CommandDataLength; // tick + dataLen + data
+                size += EntryHeaderBytes + Entries[i].CommandDataLength;
             }
             return size;
         }

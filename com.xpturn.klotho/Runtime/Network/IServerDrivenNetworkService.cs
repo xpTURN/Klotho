@@ -24,7 +24,8 @@ namespace xpTURN.Klotho.Network
         event Action<int> OnInputAckReceived;
 
         /// <summary>
-        /// Client → server: send input (Unreliable)
+        /// Client → server: send input. Unreliable and resent until acknowledged; sent once over Reliable when the
+        /// unacknowledged inputs already fill one packet. Sends nothing while the client is reconnecting.
         /// </summary>
         void SendClientInput(int tick, ICommand command);
 

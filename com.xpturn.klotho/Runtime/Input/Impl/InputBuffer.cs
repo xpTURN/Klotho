@@ -337,6 +337,26 @@ namespace xpTURN.Klotho.Input
             return null;
         }
 
+        // Takes the one of playerId's reliable commands that has this sequence number, or returns null when the buffer
+        // holds it at no tick. The caller owns it.
+        internal ICommand TakeReliableCommand(int playerId, int sequenceNumber)
+        {
+            foreach (var kv in _systemCommands)
+            {
+                var list = kv.Value;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var command = list[i];
+                    if (command.PlayerId == playerId && command is IReliableCommand rel && rel.SequenceNumber == sequenceNumber)
+                    {
+                        list.RemoveAt(i);
+                        return command;
+                    }
+                }
+            }
+            return null;
+        }
+
         // Each player's high-water among the reliable commands before `tick`: one below the lowest sequence
         // number held at `tick` or later, which a full state applied at `tick` gets back through the catchup;
         // the current high-water when none is held.

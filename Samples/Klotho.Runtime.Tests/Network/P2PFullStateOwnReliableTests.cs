@@ -115,6 +115,7 @@ namespace xpTURN.Klotho.Network.Tests
             links ??= new[] { 1 };
             for (int i = 1; i < _all.Count; i++)
                 _all[i].Transport.LinkLatencyFrames = links[Math.Min(i - 1, links.Length - 1)];
+            _answers = new EveryRequestAnswered(Host);
             int delay = extraDelay ? Math.Min(2 * links.Max() + 2, 25) : 0;
             foreach (var peer in _all)
                 Wire(peer, delay);
@@ -218,6 +219,8 @@ namespace xpTURN.Klotho.Network.Tests
             AgeTheHostsWallClock();
         }
 
+        EveryRequestAnswered _answers;
+
         void AgeTheHostsWallClock()
         {
             var responses = (Dictionary<int, long>)LastResyncResponseTimeField.GetValue(Host.NetworkService);
@@ -229,6 +232,7 @@ namespace xpTURN.Klotho.Network.Tests
                 if (stamp > 0)
                     field.SetValue(Host.Engine, stamp - FrameMs);
             }
+            _answers.Frame();
         }
 
         // Runs the frames up to the event and FramesAfter past it. A guest dropped comes back 2 frames later, and tries again
@@ -740,15 +744,32 @@ namespace xpTURN.Klotho.Network.Tests
         // The host has reset the match a moment ago and does not again: the peers find that they disagree, and the command
         // goes out after the resync that follows.
         [Test]
-        public void ACommandHeldWhenTheResyncTimesOut_WithoutAReset_RunsOnceOnEveryPeer([Values(1, 8, 20)] int link, [Values(2, 602)] int at)
+        public void ACommandHeldWhenTheResyncTimesOut_WithoutAReset_RunsOnceOnEveryPeer([Values(2, 602)] int at)
         {
-            Start(links: new[] { link, 1 });
+            Start(links: new[] { 1, 1 });
             RunAResyncThatTimesOut(at, hostResets: false, out int back, out int released);
 
             Assert.AreEqual(0, _resets, "precondition: the host did not reset the match");
             Assert.AreEqual(1, _guestResyncs, $"precondition: one resync followed — {Outcome()}");
             Assert.AreEqual(back, released, "the frame the guest sent the command in, against the one it applied the state in");
             AssertEachRanOnceAndThePeersAgree();
+        }
+
+        // Here the guest hears where the host's stand-ins for it ended, far ahead of its own ticks, and the peers do not
+        // disagree. The command goes out once as long as a request waits, 200 frames, has passed, and the guest catches up
+        // with the host, tick by tick.
+        [Test]
+        public void ACommandHeldWhenTheResyncTimesOut_WithoutAResetOrADesync_RunsOnceOnEveryPeer([Values(8, 20)] int link, [Values(2, 602)] int at)
+        {
+            Start(links: new[] { link, 1 });
+            RunAResyncThatTimesOut(at, hostResets: false, out _, out int released);
+            for (int i = 0; i < 300; i++)
+                Frame();
+
+            Assert.AreEqual(0, _resets, "precondition: the host did not reset the match");
+            Assert.That(released, Is.InRange(799, 801), "the frame the guest sent the command in");
+            AssertEachRanOnceAndThePeersAgree();
+            Assert.AreEqual(0, _desyncs, Outcome());
         }
 
         // With no reset and no state after it, the command goes out once as long as a request waits has passed.
@@ -819,12 +840,15 @@ namespace xpTURN.Klotho.Network.Tests
             }
         }
 
-        // The host drops the requests it holds when it resets, so the second answer does not come.
+        // The host drops the requests it holds when it resets, so the second answer does not come. The guest cannot tell it
+        // from the answer to a request the host takes after the reset, and holds the command for 2,500 ms, 100 frames, after
+        // the state it applied.
         [Test]
-        public void ACorrectiveResetWhileASecondAnswerIsAwaited_EndsTheHold([Values(4, 8)] int link)
+        public void ACorrectiveResetWhileASecondAnswerIsAwaited_LeavesTheHoldToRunOut([Values(4, 8)] int link)
         {
             Start(links: new[] { link, 1 });
-            int reset = -1, released = -1;
+            int applied = -1, reset = -1, released = -1;
+            G1.Engine.OnResyncCompleted += t => applied = _frame - EventFrame;
             G1.Engine.OnMatchReset += r => reset = _frame - EventFrame;
             int resetAt = 2 * link + 6;
             Run((f, p) =>
@@ -835,7 +859,8 @@ namespace xpTURN.Klotho.Network.Tests
             }, 0, (0, G1, Do.Resync), (1, G1, Do.Retry), (resetAt, Host, Do.Reset));
 
             Assert.Greater(reset, resetAt, "precondition: the reset reached the guest");
-            Assert.AreEqual(reset, released, "the frame the guest sent the command in, against the one it was reset in");
+            Assert.Less(applied, reset, "precondition: the guest had applied the first answer");
+            Assert.That(released - applied, Is.InRange(99, 101), "the frames the guest held the command for after the state it applied");
             AssertEachRanOnceAndThePeersAgree();
         }
 
@@ -1143,49 +1168,49 @@ namespace xpTURN.Klotho.Network.Tests
             return ticks;
         }
 
-        // The host could not run a reliable command more than MaxRollbackTicks behind it any more. It takes none, and keeps no
-        // sequence number of it; it takes and runs one MaxRollbackTicks behind it.
+        // The host can no longer roll back to a reliable command more than MaxRollbackTicks behind it: it runs the command at
+        // the tick its own next one would go to, and the other guest gets it for that tick. One MaxRollbackTicks behind it
+        // runs where it was sent for.
         [Test]
-        public void AReliableCommandPastTheRollbackWindow_IsNotTaken()
+        public void AReliableCommandPastTheRollbackWindow_RunsAtALaterTick()
         {
             Start(extraDelay: false, links: new[] { 1, 0 });
             for (int i = 0; i < 80; i++)
                 Frame();
             int window = new SimulationConfig().MaxRollbackTicks;
             int g1 = G1.LocalPlayerId;
-            int relays = 0;
+            var relays = new List<int>();
             G2.Transport.OnDataReceived += (peerId, data, length) =>
             {
                 if (new MessageSerializer().Deserialize(data, length) is CommandMessage message && message.PlayerId == g1
                     && CommandType(message) == new InboundProbeReliableCommand().CommandTypeId)
-                    relays++;
+                    relays.Add(message.Tick);
             };
             ForgetTheNewestCommandTicks();
             int edge = Host.Engine.CurrentTick - window;
-            int sends = Host.Transport.SendCallCount;
-
-            FromGuest(G1, Reliable(0), edge - 1);
-            G2.Transport.PollEvents();
-
-            Assert.AreEqual(sends, Host.Transport.SendCallCount, "what the host sends for it");
-            Assert.AreEqual(1, Host.NetworkService.DroppedPastWindowReliableCount);
-            Assert.IsFalse(HoldsReliable(Host, g1), "the host holds the command");
-            Assert.AreEqual(-1, Host.Engine.NewestReliableSequenceOf(g1), "the newest sequence number the host has taken");
-            Assert.AreEqual(0, relays, "the command relayed to the other guest");
-            Assert.IsTrue(G1.Transport.IsConnected, "the guest stays connected");
 
             FromGuest(G1, Reliable(0), edge);
             G2.Transport.PollEvents();
 
-            Assert.AreEqual(1, Host.NetworkService.DroppedPastWindowReliableCount);
-            Assert.AreEqual(0, Host.Engine.NewestReliableSequenceOf(g1));
-            Assert.AreEqual(1, relays);
+            Assert.AreEqual(0, Host.NetworkService.MovedReliableCount);
+            Assert.AreEqual(new[] { edge }, relays.ToArray(), "the ticks relayed to the other guest");
             Frame();
-            Assert.AreEqual(new[] { TestSimulation.ReliableCommandParticipant(g1, 0) }, RunOn(Host.Simulation.Participants).ToArray(), "the host ran it");
+            Assert.AreEqual(new[] { TestSimulation.ReliableCommandParticipant(g1, 0) }, RunOn(Host.Simulation.Participants).ToArray(), "what the host ran");
+
+            ForgetTheNewestCommandTicks();
+            int later = Host.Engine.NextOwnSystemCommandTick;
+            FromGuest(G1, Reliable(1), Host.Engine.CurrentTick - window - 1);
+            G2.Transport.PollEvents();
+
+            Assert.AreEqual(1, Host.NetworkService.MovedReliableCount);
+            Assert.AreEqual(1, Host.Engine.NewestReliableSequenceOf(g1), "the newest sequence number the host has taken");
+            Assert.AreEqual(new[] { edge, later }, relays.ToArray(), "the ticks relayed to the other guest");
+            Assert.AreEqual(1, Buffer(Host).CountSystemCommands(later, g1), "the host holds it at the later tick");
+            Assert.IsTrue(G1.Transport.IsConnected, "the guest stays connected");
         }
 
-        // What the host does with a reliable command past its window, with a slot command below the served tick, and with a
-        // batch command its buffer holds allocates nothing.
+        // What the host does with a reliable command below the highest tick it has had from the guest, with a slot command
+        // below the served tick, and with a batch command its buffer holds allocates nothing.
         [Test]
         public void TheChecks_AllocateNothing()
         {
@@ -1204,7 +1229,7 @@ namespace xpTURN.Klotho.Network.Tests
             handle(reliable, peerId);
             handle(slot, peerId);
 
-            int dropped = Host.NetworkService.DroppedPastWindowReliableCount;
+            int dropped = Host.NetworkService.DroppedPastReliableCount;
             long bytes = AllocProbe.SmallestWindow(() =>
             {
                 for (int i = 0; i < Calls; i++)
@@ -1215,7 +1240,7 @@ namespace xpTURN.Klotho.Network.Tests
                 }
             });
 
-            Assert.GreaterOrEqual(Host.NetworkService.DroppedPastWindowReliableCount - dropped, Calls, "precondition: the host dropped the reliable command");
+            Assert.GreaterOrEqual(Host.NetworkService.DroppedPastReliableCount - dropped, Calls, "precondition: the host dropped the reliable command");
             Assert.IsTrue(Host.Engine.HoldsUnsealedEmpty(served - 1, G1.LocalPlayerId), "precondition: the host did not take the slot command");
             Assert.AreEqual(1, buffer.GetCommandList(103).Count, "precondition: the buffer dropped the second one");
             Assert.AreEqual(0, bytes, "bytes");
@@ -1224,8 +1249,8 @@ namespace xpTURN.Klotho.Network.Tests
         void ForgetTheNewestCommandTicks()
             => ((System.Collections.IDictionary)typeof(KlothoNetworkService).GetField("_maxCommandTickByPeer", Priv).GetValue(Host.NetworkService)).Clear();
 
-        // A command that reaches the host past its window is one the guest ran and the host did not. A guest that resyncs while
-        // it still holds it is told that the host has not taken it, and sends it again.
+        // The host runs a command that reaches it past its window at a later tick. A guest that asks for a full state before it
+        // hears of that tick runs it once too.
         [Test]
         public void ACommandHeldUpPastTheRollbackWindow_RunsAfterTheNextResync([Values(1, 4)] int link)
         {

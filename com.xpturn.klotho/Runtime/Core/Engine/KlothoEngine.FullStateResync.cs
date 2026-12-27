@@ -51,8 +51,8 @@ namespace xpTURN.Klotho.Core
         // The requests of this guest's resync whose answer has not arrived — a timed-out request is still answered — and
         // the tick of the last resync state applied. A later answer that arrives once the resync is applied is applied
         // too (HandleFullStateReceived): the host registered this guest's catch-up anew when it answered the later
-        // request, from the tick it served then. Cleared when no answer is awaited any more: a reconnect, a corrective
-        // reset, the end of the session.
+        // request, from the tick it served then. Cleared when no answer is awaited any more: a reconnect, a resync given
+        // up, the end of the session. A corrective reset leaves them: the host may answer a request it takes after it.
         private int _resyncAnswersAwaited;
         internal bool AwaitsResyncAnswer => _resyncAnswersAwaited > 0;
         private int _lastResyncAppliedTick = int.MinValue;
@@ -78,8 +78,8 @@ namespace xpTURN.Klotho.Core
         private float _reliableHoldMs;
 
         // The answers still awaited when the hold last ended without them: the host answers the requests that reach it
-        // within one cooldown with a single state, so as many may never come. The commands are not held for them again.
-        // One that comes is taken as any other.
+        // before the guest has its answer with a single state, so as many may never come. The commands are not held for
+        // them again. One that comes is taken as any other.
         private int _resyncAnswersOverdue;
 
         // Set when this guest gives its resync up. Its ticks stand far behind the host's then, and a command sent at one
@@ -150,6 +150,10 @@ namespace xpTURN.Klotho.Core
         // reset) and must not abort an exhausted budget — only a report at/after the reset tick
         // means the reset itself failed to converge.
         private int _lastCorrectiveResetTick = -1;
+        internal int LastCorrectiveResetTick => _lastCorrectiveResetTick;
+
+        // The newest of this peer's reliable commands the last corrective reset discarded, by sequence number, or -1.
+        private int _ownReliableSequenceAtReset = -1;
 
         // Recovery ladder rungs 3-4: host-side corrective-reset attempt budget,
         // fed by guest ResyncFailureReport messages. Attempts decay back to zero after a quiet
@@ -196,6 +200,10 @@ namespace xpTURN.Klotho.Core
             }
             _lastCorrectiveResetMs = now;
             _lastCorrectiveResetTick = CurrentTick;
+
+            // A command taken this update rolls back at its end (RequestRollback). The state sent is the one with that
+            // rollback run: the reset discards every command before its tick.
+            FlushPendingRollback();
 
             if (_cachedFullStateTick != CurrentTick)
             {
@@ -398,6 +406,20 @@ namespace xpTURN.Klotho.Core
         }
 
         internal void EndResyncWait() => _resyncState = ResyncState.None;
+
+        // Set when a corrective reset has taken this guest back to a tick it no longer holds the commands of, and when a
+        // full state it applied does not match its hash. It asks for a full state once the message that brought either is
+        // done with (AskNextUpdate): the marker of the state just applied goes first, and the host drops every request it
+        // holds of this guest when that comes.
+        private bool _asksNextUpdate;
+
+        private void AskNextUpdate()
+        {
+            if (!_asksNextUpdate)
+                return;
+            _asksNextUpdate = false;
+            RequestFullStateResync();
+        }
 
         private void CheckResyncTimeout(float deltaTime)
         {
@@ -728,6 +750,8 @@ namespace xpTURN.Klotho.Core
         {
             if (correctiveReset)
             {
+                _inputBuffer.SnapshotReliableHighWaterBefore(tick, _reliableHighWaterScratch);
+                _ownReliableSequenceAtReset = _reliableHighWaterScratch.TryGetValue(LocalPlayerId, out int sequence) ? sequence : -1;
                 _inputBuffer.ClearBefore(tick);
                 return;
             }
@@ -1088,6 +1112,7 @@ namespace xpTURN.Klotho.Core
             // ResetTransientSyncStateAfterFullState overwrites _lastVerifiedTick to tick-1 (which would
             // include unrecorded predicted ticks). Same clamp value as ComputeReplayTotalTicks.
             int preResetTotalTicks = ComputeReplayTotalTicks();
+            int verifiedBefore = _lastVerifiedTick;
             CaptureResyncTransforms();
             var applyResult = ApplyFullState(tick, stateData, stateHash, reason);
             ComputeResyncErrorDeltas(reason, tick, applyResult);
@@ -1097,9 +1122,10 @@ namespace xpTURN.Klotho.Core
                 // Retreat guard rejected the state — NOTHING was applied. Skip all post-processing
                 // (clearing input history here would stall the chain with the state unapplied,
                 // and re-arm the retry path: the host replies with its CurrentTick, or a P2P host
-                // with the end of its verified ticks, which lies past every tick this guest verified,
-                // so a timeout retry (~5s ≈ 200 ticks later) passes the guard. A later answer is not waited for: the
-                // guest returns to the state it was in before the answer arrived, so a desync after it asks again.
+                // with the end of its verified ticks, which it holds back while this guest may have verified
+                // further (GuestMayPassOverAnswer), so a timeout retry (~5s ≈ 200 ticks later) passes the guard.
+                // A later answer is not waited for: the guest returns to the state it was in before the answer
+                // arrived, so a desync after it asks again.
                 if (isResync && !LastFullStateWasLaterResyncAnswer)
                     _resyncState = ResyncState.Requested;
                 else if (isResync)
@@ -1109,7 +1135,7 @@ namespace xpTURN.Klotho.Core
             }
             _lastFullStateApplied = true;
             if (isResync)
-                _lastResyncAppliedTick = tick;
+                _lastResyncAppliedTick = isCorrectiveReset ? tick - 1 : tick;
 
             // DerivativeRebuildFailed counts as matched here because it IS matched — the restored
             // state and its hash are sound, only this peer's out-of-hash derivative rebuild failed.
@@ -1144,6 +1170,10 @@ namespace xpTURN.Klotho.Core
             if (!_networkService.IsHost && (reason == ApplyReason.ResyncRequest || reason == ApplyReason.CorrectiveReset))
                 OpenFollowWindow();
 
+            // The state brings the commands an earlier reset has left this guest without.
+            if (!isCorrectiveReset)
+                _asksNextUpdate = false;
+
             if (isResync)
             {
                 // The state replaces every tick before `tick`, and the host may still send hashes it computed for them.
@@ -1157,9 +1187,11 @@ namespace xpTURN.Klotho.Core
                 // Inputs already sent stay where they were sent. InputCommand reads this to tell the first input
                 // after the reset from those.
                 _sentTickAtCorrectiveReset = _lastSentCmdTick;
-                // The reset ends the resync awaited (the host drops the requests it holds when it resets).
-                _resyncAnswersAwaited = 0;
+                // An answer to a request the host takes after it reset comes after the reset, and is taken as a later
+                // one. The host drops the requests it holds when it resets, so one may never come.
                 _holdsUntilReset = false;
+                // This guest had verified the reset's tick and discarded the commands of it, which nobody sends again.
+                _asksNextUpdate = verifiedBefore >= tick && !HasAllJoinedCommands(tick);
             }
 
             if (hashMatched)
@@ -1208,6 +1240,88 @@ namespace xpTURN.Klotho.Core
             }
         }
 
+        // Serves a spectator the state at the first tick within the rollback window that holds an unsealed empty command, or
+        // at the end of the verified ticks when there is none. A late real command replaces such an empty one, and the
+        // spectator is sent that tick again but runs none before the state it was served. False when the simulation holds no
+        // such state.
+        private bool TryServeSpectator(int peerId)
+        {
+            if (!(_simulation is IFullStateHistory history))
+                return false;
+            int verifiedEnd = _lastVerifiedTick + 1;
+            int tick = Math.Max(Math.Min(verifiedEnd, CurrentTick - _simConfig.MaxRollbackTicks), Math.Max(_inputBuffer.OldestTick, 0));
+            while (tick < verifiedEnd && !HoldsUnsealedEmpty(tick))
+                tick++;
+            if (!history.TrySerializeFullStateAt(tick, out byte[] data, out long hash))
+                return false;
+            LastServedFullStateTick = tick;
+            _networkService.SendFullStateResponse(peerId, tick, data, hash);
+            _logger?.KWarning($"[KlothoEngine][FullStateResync] FullState sent: spectator={peerId}, servedTick={tick}, currentTick={CurrentTick}, size={data.Length}");
+            return true;
+        }
+
+        // Whether the engine has the player in the match.
+        internal bool HasPlayer(int playerId) => _activePlayerIds.Contains(playerId);
+
+        private bool HoldsUnsealedEmpty(int tick)
+        {
+            var commands = _inputBuffer.GetCommandList(tick);
+            for (int i = 0; i < commands.Count; i++)
+            {
+                if (commands[i] is EmptyCommand && !_inputBuffer.IsSealed(tick, commands[i].PlayerId))
+                    return true;
+            }
+            return false;
+        }
+
+        // The tick of the state a peer-to-peer host serves this guest (HandleFullStateRequested): the end of its verified
+        // ticks, or its current tick when that end lies more than half the rollback window back and the host holds a real
+        // command of every other player from there on. A command it does not hold yet would replace what the state at its
+        // current tick was run with.
+        private int ResyncAnswerTick(int peerId)
+        {
+            int verifiedEnd = _lastVerifiedTick + 1;
+            if (verifiedEnd >= CurrentTick)
+                return CurrentTick;
+            return CurrentTick - verifiedEnd <= _simConfig.MaxRollbackTicks / 2
+                || !HoldsOthersCommands(peerId, verifiedEnd, CurrentTick - 1, real: true)
+                ? verifiedEnd : CurrentTick;
+        }
+
+        // Whether this host holds, at each tick of the range, a command of every player but the one at peerId. An unsealed
+        // empty command counts for none when `real` is set: the player's own replaces it. A player has none before its join
+        // tick, and no peer waits for one there.
+        private bool HoldsOthersCommands(int peerId, int fromTick, int toTick, bool real)
+        {
+            int peerPlayerId = (_networkService as KlothoNetworkService)?.PlayerOfPeer(peerId) ?? -1;
+            for (int i = 0; i < _activePlayerIds.Count; i++)
+            {
+                int playerId = _activePlayerIds[i];
+                if (playerId == peerPlayerId)
+                    continue;
+                for (int t = fromTick; t <= toTick; t++)
+                {
+                    if (IsBeforeJoinTick(t, playerId))
+                        continue;
+                    if (!_inputBuffer.HasCommandForTick(t, playerId) || real && HoldsUnsealedEmpty(t, playerId))
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        // Host: whether the state it would serve a guest now lies at a tick the guest may have verified, which the guest
+        // passes over (ApplyFullState). The guest runs no tick while it waits, so it has verified none from its current
+        // tick on, and none at which the host holds no command of another player, not even an empty one it stood in with:
+        // every command comes to the guest by way of the host.
+        internal bool GuestMayPassOverAnswer(int peerId, int requestTick)
+        {
+            if (_simConfig.Mode != NetworkMode.P2P)
+                return false;
+            int answerTick = ResyncAnswerTick(peerId);
+            return answerTick < requestTick && HoldsOthersCommands(peerId, _lastVerifiedTick + 1, answerTick, real: false);
+        }
+
         private void HandleFullStateRequested(int peerId, int requestTick)
         {
             if (!_networkService.IsHost) return;
@@ -1219,18 +1333,25 @@ namespace xpTURN.Klotho.Core
             if (_hasPendingRollback && _pendingRollbackTick < _lastVerifiedTick + 1)
                 FlushPendingRollback();
 
+            if (_networkService is KlothoNetworkService hostService && hostService.IsSpectator(peerId) && TryServeSpectator(peerId))
+                return;
+
             // A P2P host's ticks past its verified tick ran on predicted inputs — of the requester above all, whose
             // commands reach it a link late. It serves the state at the end of its verified ticks when the simulation
-            // still holds it and it lies within half the rollback window: the requester's commands from that tick on
-            // then reach every peer within its rollback window.
+            // still holds it and it lies within half the rollback window — the requester's commands from that tick on
+            // then reach every peer within its rollback window — or when another player's commands are missing past it
+            // (ResyncAnswerTick).
             int verifiedEnd = _lastVerifiedTick + 1;
             if (_simConfig.Mode == NetworkMode.P2P
-                && verifiedEnd < CurrentTick
-                && CurrentTick - verifiedEnd <= _simConfig.MaxRollbackTicks / 2
+                && ResyncAnswerTick(peerId) == verifiedEnd && verifiedEnd < CurrentTick
                 && _simulation is IFullStateHistory history
                 && history.TrySerializeFullStateAt(verifiedEnd, out byte[] verifiedData, out long verifiedHash))
             {
                 LastServedFullStateTick = verifiedEnd;
+                // Further back than half the window, the requester's commands for the ticks up to this one could reach
+                // the others past their rollback window: those it has not sent are confirmed as below.
+                if (CurrentTick - verifiedEnd > _simConfig.MaxRollbackTicks / 2)
+                    (_networkService as KlothoNetworkService)?.ConfirmUnsentTicksBelow(peerId, CurrentTick);
                 _networkService.SendFullStateResponse(peerId, verifiedEnd, verifiedData, verifiedHash);
                 _logger?.KWarning($"[KlothoEngine][FullStateResync] FullState sent: peer={peerId}, servedTick={verifiedEnd}, currentTick={CurrentTick}, requestTick={requestTick}, size={verifiedData.Length}");
                 return;
@@ -1257,8 +1378,9 @@ namespace xpTURN.Klotho.Core
                 p2pService.ConfirmUnsentTicksBelow(peerId, CurrentTick);
             _networkService.SendFullStateResponse(peerId, CurrentTick, _cachedFullState, _cachedFullStateHash);
 
-            // requestTick is logged, never acted on: the state is served from the host's own ticks (provider
-            // invariant — the requester's catchup is computed from the served tick, not the asked-for one). Its
+            // requestTick does not choose the tick served: the state is served from the host's own ticks (provider
+            // invariant — the requester's catchup is computed from the served tick, not the asked-for one). A P2P host
+            // holds the request until that state lies where the requester takes it (GuestMayPassOverAnswer). Its
             // meaning varies by caller, so it is not a "divergence tick": an SD desync sends the diverged tick, a
             // retry sends the verified frontier, a P2P guest sends its own CurrentTick. servedTick - requestTick
             // shows how far behind the requester was.
@@ -1382,7 +1504,10 @@ namespace xpTURN.Klotho.Core
                 // Resync is whole-engine recovery — clear every peer so a sibling peer's residual
                 // accumulation does not re-trip the threshold immediately after the resync applies.
                 ClearPerPeerDesyncState();
-                RequestFullStateResync();
+                if (remotePlayerId == SelfDesyncPeerKey)
+                    _asksNextUpdate = true;
+                else
+                    RequestFullStateResync();
                 return DesyncRegistration.Escalated;
             }
             return DesyncRegistration.Counted;

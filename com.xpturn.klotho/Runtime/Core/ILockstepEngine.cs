@@ -320,6 +320,13 @@ namespace xpTURN.Klotho.Core
         /// tick after that input's. Each retry carries the sequence number of the first send. A guest holds one issued
         /// while it awaits a full state, of a resync or of a reconnect, and sends it once it goes on from that state.
         /// </para>
+        /// <para>
+        /// A command past what the authority takes from a peer (<c>MaxPeerMessageBytes</c> of the network service) is
+        /// not sent: an error is logged and the handle returned is already resolved, with an
+        /// <see cref="IReliableCommandHandle.IssueCount"/> of 0. Like any issue, it ends the one before it. A command that
+        /// grows past the limit by the time it is sent again is made again every
+        /// <see cref="ReliabilityPolicy.RetryIntervalTicks"/> until it fits, and is not counted while it does not.
+        /// </para>
         /// </summary>
         IReliableCommandHandle IssueOnce(Func<ICommand> commandFactory, ReliabilityPolicy policy = null);
 

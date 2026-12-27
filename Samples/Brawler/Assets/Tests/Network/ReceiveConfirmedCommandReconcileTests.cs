@@ -136,15 +136,15 @@ namespace xpTURN.Klotho.Network.Tests
             int t = engine.CurrentTick - 2;
 
             SetSpectatorMode(engine, true);
-            buffer.AddCommandOverwrite(new EmptyCommand(1, t));   // unsealed empty that WOULD overwrite in P2P
+            buffer.AddCommandOverwrite(new EmptyCommand(1, t));   // the host's stand-in, sent before the real command
             PendingCommands(engine).Add(new EmptyCommand(1, t));  // mismatching prediction
 
             engine.ReceiveConfirmedCommand(new MoveCommand(1, t, Dir(5)));
 
             Assert.IsFalse(HasPendingRollback(engine),
-                "spectator path is a bare AddCommand — no overwrite, no reconcile, no rollback");
-            Assert.AreEqual(EmptyCommand.TYPE_ID, buffer.GetCommand(t, 1)?.CommandTypeId,
-                "spectator keep-first: the empty stays (no real-over-empty overwrite)");
+                "the spectator path does not reconcile against a prediction and requests no rollback");
+            Assert.AreEqual(typeof(MoveCommand), buffer.GetCommand(t, 1).GetType(),
+                "the real command takes the place of the empty one the spectator held");
         }
 
         // ── Rollback coalesce within one frame ──
@@ -264,10 +264,8 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         [Test]
-        public void DeepRollback_NormalArrivalPath_ClampsNotResync()
+        public void DeepRollback_NormalArrivalPath_OnAGuest_FallsBackToResync()
         {
-            // Invariant: resyncOnDeepRollback=false (HandleCommandReceived) keeps the existing
-            // clamp-and-continue behavior — the deep-rollback guard must NOT leak into the normal arrival path.
             var guest = SetUpGuest(SmallRollbackConfig());
             var engine = guest.Engine;
             _harness.AdvanceAllToTick(16);
@@ -277,9 +275,27 @@ namespace xpTURN.Klotho.Network.Tests
 
             HandleReceived(engine, new MoveCommand(1, deep, Dir(5)));
 
+            Assert.AreEqual("Requested", ResyncState(engine),
+                "a guest that ran the tick wrong and can not roll back to it asks for a resync");
+            Assert.IsFalse(HasPendingRollback(engine));
+        }
+
+        [Test]
+        public void DeepRollback_NormalArrivalPath_OnTheHost_ClampsNotResync()
+        {
+            // The host has no one to ask for a state: it rolls back as far as the window reaches.
+            SetUpGuest(SmallRollbackConfig());
+            var engine = _harness.Host.Engine;
+            _harness.AdvanceAllToTick(16);
+            var buffer = Buffer(engine);
+            int deep = engine.CurrentTick - 12;
+            buffer.AddCommandOverwrite(new EmptyCommand(1, deep));
+
+            HandleReceived(engine, new MoveCommand(1, deep, Dir(5)));
+
             Assert.IsTrue(HasPendingRollback(engine),
-                "normal arrival keeps RequestRollback (ResolveRollbackTick clamps at flush) — no resync");
-            Assert.AreEqual("None", ResyncState(engine), "normal path must not request a resync");
+                "the host keeps RequestRollback (ResolveRollbackTick clamps at flush) — no resync");
+            Assert.AreEqual("None", ResyncState(engine), "the host must not request a resync");
         }
 
         // ── Sealed-drop returns the rented catchup instance to the pool (leak fix) ──

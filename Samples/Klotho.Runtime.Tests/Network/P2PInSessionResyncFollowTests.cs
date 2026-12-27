@@ -874,11 +874,11 @@ namespace xpTURN.Klotho.Network.Tests
                 $"intervals after the apply of g1's last frame {ThrottledLead} ticks or more ahead ({run.ThrottledLeadFrames} frames) {run}");
         }
 
-        // T41 — with g1's round trip to the host known (400 ms, a link of 9 ticks), a round of samples that read the
-        // exchanged means as level takes no tick with two peers or three, where the window reads the means the throttle
-        // reads, and takes ticks with four, where it reads the local channel plus the link.
+        // T41 — with g1's round trip to the host known (400 ms, a link of 9 ticks), the window reads no round until it has the
+        // host's samples, with any number of peers, and takes ticks once they read the host 6 ticks behind: 3 ticks ahead of
+        // g1 with the link.
         [Test]
-        public void TheWindowReadsTheLink_OnlyWithThreeRemotesOrMore([Values(2, 3, 4)] int peers)
+        public void TheWindowWaitsForTheHostsSamples_OnceTheGuestHasItsLink([Values(2, 3, 4)] int peers)
         {
             Assert.IsNotNull(HostRttSmootherField, "_hostRttSmoother is missing");
             Assert.IsNotNull(RemoteTicksField, "_remoteTicks is missing");
@@ -916,63 +916,14 @@ namespace xpTURN.Klotho.Network.Tests
             for (int i = 0; i < 3 * TimeSyncService.MIN_UNIQUE_FRAMES; i++)
                 if (Frame())
                     taken++;
-            if (peers < 4)
-                Assert.AreEqual(0, taken, $"ticks taken with {peers - 1} remotes on samples that read the means as level");
-            else
-                Assert.Greater(taken, 0, "ticks taken with three remotes on samples that read the local channel as level");
-        }
-
-        // T49 — the window reads the link only with three live remotes or more: four peers, one of g1's remotes disconnected
-        // or its sample stale, and the round of level samples T41 runs takes no tick, as with three peers.
-        [Test]
-        public void TheWindowReadsTheLink_OnlyWithThreeLiveRemotesOrMore([Values("disconnected", "stale")] string form)
-        {
-            Assert.IsNotNull(HostRttSmootherField, "_hostRttSmoother is missing");
-            Assert.IsNotNull(RemoteTicksField, "_remoteTicks is missing");
-            Assert.IsNotNull(FollowWindowWarmField, "_followWindowWarm is missing");
-            Start(4);
-            var engine = G1.Engine;
-            int other = _h.Guests[2].LocalPlayerId;
-            if (form == "disconnected")
-            {
-                engine.NotifyPlayerDisconnected(other);
-            }
-            else
-            {
-                var remotes = (Dictionary<int, (int RemoteTick, int RemoteAdvantage, int ReceivedAtTick)>)RemoteTicksField.GetValue(engine);
-                var sample = remotes[other];
-                remotes[other] = (sample.RemoteTick, sample.RemoteAdvantage, engine.CurrentTick - 1000);
-            }
-            Assert.AreEqual(3, ((System.Collections.ICollection)RemoteTicksField.GetValue(engine)).Count,
-                "precondition: g1's remotes, the one out of play among them");
-            var timeSync = (TimeSyncService)TimeSyncField.GetValue(engine);
-            var open = (Action)OpenFollowWindowMethod.CreateDelegate(typeof(Action), engine);
-            var take = (Func<float, bool>)TakeFollowWindowTickMethod.CreateDelegate(typeof(Func<float, bool>), engine);
-            var end = (Action<bool>)EndFollowWindowTickMethod.CreateDelegate(typeof(Action<bool>), engine);
-            var smoother = new PlayerRttSmoother();
-            for (int i = 0; i < PlayerRttSmoother.MIN_SAMPLES; i++)
-                smoother.OnSample(400);
-            HostRttSmootherField.SetValue(G1.NetworkService, smoother);
-            int frames = 0;
-            bool Frame()
-            {
-                frames++;
-                timeSync.AdvanceFrame(0f, 0f);
-                if (!take(TickSeconds))
-                    return false;
-                end(true);
-                return true;
-            }
-
-            open();
-            while (!(bool)FollowWindowWarmField.GetValue(engine) && frames < WindowFrames)
-                Frame();
-            Assert.IsTrue((bool)FollowWindowWarmField.GetValue(engine), "precondition: the warm-up ended");
-            int taken = 0;
+            Assert.AreEqual(0, taken, "ticks taken before the window has the host's samples");
             for (int i = 0; i < 3 * TimeSyncService.MIN_UNIQUE_FRAMES; i++)
+            {
+                timeSync.AdvanceHostFrame(-6f);
                 if (Frame())
                     taken++;
-            Assert.AreEqual(0, taken, $"ticks taken with two live remotes and one {form} on samples that read the means as level");
+            }
+            Assert.Greater(taken, 0, "ticks taken on samples that read the host 3 ticks ahead");
         }
 
         // T50 — with no live remote sample a guest's link alone opens no window: four peers, every guest on a link of 22

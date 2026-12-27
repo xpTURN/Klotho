@@ -97,6 +97,16 @@ namespace xpTURN.Klotho.Network
             }
         }
 
+        internal bool IsSpectator(int peerId)
+        {
+            for (int i = 0; i < _spectators.Count; i++)
+            {
+                if (_spectators[i].PeerId == peerId)
+                    return true;
+            }
+            return false;
+        }
+
         private void HandleSpectatorLeave(int peerId)
         {
             for (int i = _spectators.Count - 1; i >= 0; i--)
@@ -301,8 +311,9 @@ namespace xpTURN.Klotho.Network
             }
         }
 
-        // A rollback re-ran ticks a spectator was already sent, and a system command stored late is in them only
-        // now: the next batch resends the range from the rolled-back tick. -1 marks a spectator not yet started.
+        // A rollback re-ran ticks a spectator was already sent, and a command stored late is in them only now: the range
+        // from the rolled-back tick is resent at once, while the input buffer still holds it. -1 marks a spectator not yet
+        // started.
         private void HandleRollbackExecuted(int fromTick, int resolvedTick)
         {
             if (resolvedTick <= 0)
@@ -310,7 +321,10 @@ namespace xpTURN.Klotho.Network
             for (int i = 0; i < _spectators.Count; i++)
             {
                 if (_spectators[i].LastSentTick >= resolvedTick)
+                {
                     _spectators[i].LastSentTick = resolvedTick - 1;
+                    SendSpectatorCatchupInputs(_spectators[i]);
+                }
             }
         }
 

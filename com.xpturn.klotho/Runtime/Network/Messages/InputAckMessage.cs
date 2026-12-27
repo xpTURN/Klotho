@@ -4,7 +4,8 @@ namespace xpTURN.Klotho.Network
 {
     /// <summary>
     /// Server → client: input receipt acknowledgement (Unreliable).
-    /// Auxiliary channel that lets the client prune its resend queue early.
+    /// Auxiliary channel that lets the client prune its resend queue early: the server needs no input at or before
+    /// <see cref="AckedTick"/> any more, as it has them or has run those ticks.
     /// </summary>
     [KlothoSerializable(MessageTypeId = NetworkMessageType.InputAck)]
     public partial class InputAckMessage : NetworkMessageBase

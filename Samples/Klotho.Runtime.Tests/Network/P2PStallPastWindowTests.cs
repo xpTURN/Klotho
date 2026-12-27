@@ -449,11 +449,12 @@ namespace xpTURN.Klotho.Network.Tests
         const int LinkDownFrames = 30;
 
         // A guest whose link fails while another guest stands still is stood in for by the host with empty commands it
-        // does not seal. Served the host's current tick when it is back, the guest takes those ticks sealed with the rest
-        // past its last command below that tick, and the full state carries that tick - 1 at least.
+        // does not seal. Served the end of the host's verified ticks when it is back, more than half the window behind the
+        // host, the guest takes those ticks sealed with the rest past its last command below the host's current tick, and the
+        // full state carries that tick - 1 at least.
         [TestCase(3, 45, 1)] [TestCase(3, 45, 4)] [TestCase(3, 60, 1)] [TestCase(3, 60, 4)]
         [TestCase(4, 45, 1)] [TestCase(4, 45, 4)] [TestCase(4, 60, 1)] [TestCase(4, 60, 4)]
-        public void AGuestBackFromALinkFailure_ServedTheHostsCurrentTick_TakesTheTicksStoodInForSealed(int peers, int stall, int link)
+        public void AGuestBackFromALinkFailure_ServedAStateFarBehindTheHost_TakesTheTicksStoodInForSealed(int peers, int stall, int link)
         {
             var log = new InfoLog();
             _h = Start(log, peers);
@@ -483,17 +484,17 @@ namespace xpTURN.Klotho.Network.Tests
             var hostBuffer = (InputBuffer)InputBufferField.GetValue(host.Engine);
             int pressedAtFrameStart = -1;
             bool standInsAtFrameStart = false;
-            var servedAtTheCurrentTick = new List<int>();
+            var servedFarBehind = new List<(int Tick, int HostTick)>();
             int servedOverStandIns = 0, ticksLeftOpen = 0;
             host.NetworkService.OnFullStateRequested += (peerId, tick) =>
             {
-                if (peerId != g1.Transport.LocalPeerId || host.Engine.LastServedFullStateTick != host.Engine.CurrentTick)
+                int hostTick = host.Engine.CurrentTick;
+                if (peerId != g1.Transport.LocalPeerId || hostTick - host.Engine.LastServedFullStateTick <= 25)
                     return;
-                int served = host.Engine.CurrentTick;
-                servedAtTheCurrentTick.Add(served);
+                servedFarBehind.Add((host.Engine.LastServedFullStateTick, hostTick));
                 if (standInsAtFrameStart)
                     servedOverStandIns++;
-                for (int t = pressedAtFrameStart + 1; t < served; t++)
+                for (int t = pressedAtFrameStart + 1; t < hostTick; t++)
                 {
                     if (!host.Engine.HasCommand(t, g1Id) || host.Engine.HoldsUnsealedEmpty(t, g1Id))
                         ticksLeftOpen++;
@@ -534,13 +535,13 @@ namespace xpTURN.Klotho.Network.Tests
                 AgeTheHostsWallClock(host);
             }
 
-            Assert.Greater(servedOverStandIns, 0, "precondition: the host served the guest its current tick over the empty commands it stood in with");
-            Assert.AreEqual(0, ticksLeftOpen, "the guest's ticks past its last command below a full state served at the host's current tick the host held unsealed or not at all");
-            foreach (int served in servedAtTheCurrentTick)
+            Assert.Greater(servedOverStandIns, 0, "precondition: the host served the guest a state far behind its current tick while it held empty commands it stood in with");
+            Assert.AreEqual(0, ticksLeftOpen, "the guest's ticks past its last command below the host's current tick, when it served that state, the host held unsealed or not at all");
+            foreach (var (served, hostTick) in servedFarBehind)
             {
                 var atTick = received.Where(r => r.Tick == served).ToList();
                 Assert.AreEqual(1, atTick.Count, $"precondition: one full state at tick {served} reached the guest");
-                Assert.GreaterOrEqual(atTick[0].NewestHeldTick, served - 1, $"the newest held tick of the full state at {served}");
+                Assert.GreaterOrEqual(atTick[0].NewestHeldTick, hostTick - 1, $"the newest held tick of the full state at {served}");
             }
         }
 
@@ -626,7 +627,7 @@ namespace xpTURN.Klotho.Network.Tests
 
             Assert.IsTrue(left, "precondition: the host held the second request through the cooldown");
             Assert.AreEqual(0, held.Count, "requests the host still holds");
-            Assert.AreEqual(0, log.Count("Answering the request held through the cooldown"), "answers to the guest that left");
+            Assert.AreEqual(0, log.Count("Answering the held request"), "answers to the guest that left");
         }
 
         static IEnumerable<TestCaseData> HeldThroughACorrectiveReset()
@@ -705,7 +706,7 @@ namespace xpTURN.Klotho.Network.Tests
             }
 
             Assert.IsTrue(reset && heldAtTheReset, "precondition: the host sent a corrective reset while it held the guest's request");
-            Assert.AreEqual(0, log.Count("Answering the request held through the cooldown"), "answers to the request held before the reset");
+            Assert.AreEqual(0, log.Count("Answering the held request"), "answers to the request held before the reset");
             Assert.AreEqual(0, g1.Engine.UnexpectedFullStateDropCount, "full states the guest dropped");
             Assert.AreEqual(0, catchupsAfterTheReset, "catch-ups the host registered for the guest after the reset");
             int bothVerified = Math.Min(host.Engine.LastVerifiedTick, g1.Engine.LastVerifiedTick);

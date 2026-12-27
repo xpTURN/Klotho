@@ -773,12 +773,13 @@ namespace xpTURN.Klotho.Core
         }
 
         /// <summary>
-        /// Per-player verified data recovered from a replay, used only when no network service can answer.
+        /// Per-player verified data recovered from a replay or, on a spectator, from the join commands. Used only when no
+        /// network service can answer.
         ///
         /// <para><b>The order above is the contract.</b> Network first, this last. Reversed, a LIVE match
         /// would read an empty table and seed tick 0 as though nothing had been issued — the game breaks,
-        /// not the verifier, and it does so quietly. This table is populated only on the replay path, so in
-        /// a live session it is null and the null-coalescing chain never reaches it.</para>
+        /// not the verifier, and it does so quietly. A session with a network service never reads this table:
+        /// only a replay and a spectator, which have none, get this far down the null-coalescing chain.</para>
         ///
         /// <para>Filled from the file's roster-parallel record at StartReplay, and extended at each join
         /// tick from the join command that carries the joiner's bytes.</para>
@@ -1005,11 +1006,11 @@ namespace xpTURN.Klotho.Core
 
             _simulation.OnPlayerJoinedNotification += HandlePlayerJoinedNotification;
             // Adopts the joiner's verified data from the join command, before the notification above seeds
-            // the world from it. Subscribed here AND on the callbacks overload that replay takes — the two
-            // shapes a session's engine comes in. NOT in the bare overload: the spectator takes that one
-            // and builds its world from full states, never from a command stream. On this path the network
-            // service answers first (see GetPlayerEntitlement's order contract), so the table it fills is
-            // one nobody reads — deliberately, so both paths can wire the same way.
+            // the world from it. Subscribed here AND on the callbacks overload that replay and the spectator
+            // take — the two shapes a session's engine comes in. NOT in the bare overload, which no session
+            // takes. On this path the network service answers first (see GetPlayerEntitlement's order
+            // contract), so the table it fills is one nobody reads — deliberately, so both paths can wire the
+            // same way.
             if (_simulation is xpTURN.Klotho.ECS.EcsSimulation ecsForJoinData)
                 ecsForJoinData.OnPlayerJoinedEntitlement += SetReplayEntitlement;
             _simulation.Initialize();
@@ -1065,7 +1066,7 @@ namespace xpTURN.Klotho.Core
         }
 
         /// <summary>
-        /// Network-less initialization with callbacks — replay-playback sessions.
+        /// Network-less initialization with callbacks — replay-playback and spectator sessions.
         /// Mirrors the network overload's callback wiring without creating any network
         /// subscription; chains to the 2-arg body, which owns the re-init guard.
         /// </summary>
@@ -1077,12 +1078,13 @@ namespace xpTURN.Klotho.Core
             _commandSender = new CommandSender(this);
             Initialize(simulation, logger);
 
-            // The join tick, for a session that has no network service to ask — replay. Mirrors the pair
-            // the network overload sets: a recorded PlayerJoinCommand re-executes on playback, its carried
-            // entitlement is adopted first, then the notification creates the participant slot and hands
-            // the joiner to the game (OnPlayerJoinedWorld). Without these a replayed late-joiner gets no
-            // slot and no join-time seed: the recording is correct and nobody reads it, which diverges the
-            // whole playback from the join tick on and is invisible to a result comparison.
+            // The join tick, for a session that has no network service to ask — replay and the spectator.
+            // Mirrors the pair the network overload sets: a PlayerJoinCommand, recorded or confirmed by the
+            // host, executes here too, its carried entitlement is adopted first, then the notification
+            // creates the participant slot and hands the joiner to the game (OnPlayerJoinedWorld). Without
+            // these the late-joiner gets no slot and no join-time seed: the commands are correct and nobody
+            // reads them, which diverges the session from the join tick on and is invisible to a result
+            // comparison.
             //
             // AFTER the delegating call on purpose: _simulation is assigned in THAT body, so subscribing
             // beside _simulationCallbacks above would dereference null. Ordering against
@@ -1511,6 +1513,8 @@ namespace xpTURN.Klotho.Core
             // exact symptom the parking exists to remove. The pair is not fused.
             PublishPendingResyncDeltas();
 
+            AskNextUpdate();
+
             (_networkService as KlothoNetworkService)?.UpdateStandInEndWait(deltaTime);
 
             // During Resync, halt tick progression and only check the timeout.
@@ -1528,10 +1532,11 @@ namespace xpTURN.Klotho.Core
                 _viewCallbacks?.OnLateJoinActivated(this);
             }
 
+            _frameStartTick = CurrentTick;
             bool followTick = TakeFollowWindowTick(deltaTime);
             OpenFollowWindowWhenFarBehind();
 
-            _accumulator += deltaTime * 1000f; // accumulate in ms
+            _accumulator += ScaleForLeadOverHost(deltaTime * 1000f); // accumulate in ms
 
 #if DEBUG || UNITY_EDITOR
             if (_simConfig.TickDriftWarnMultiplier > 0)
@@ -1582,8 +1587,9 @@ namespace xpTURN.Klotho.Core
                     {
                         _throttleNeedsTick = true;
                         // The next engagement reads only samples taken after this wait. The means lag the true
-                        // advantage, so re-arming on them overshoots past zero — between two peers, without end.
-                        _timeSync.ResetAdvantageSamples();
+                        // advantage, so re-arming on them overshoots past zero — between two peers, without end. The
+                        // host's samples stay: the least lead they read shrinks as this peer waits.
+                        _timeSync.ResetExchangedSamples();
                     }
                 }
                 else if (waitFrames == 0)
@@ -1812,6 +1818,18 @@ namespace xpTURN.Klotho.Core
 
         internal int CountSystemCommands(int tick, int playerId) => _inputBuffer.CountSystemCommands(tick, playerId);
 
+        // Whether a system command of the player held at tick runs after `command` would there (CommandOrdering).
+        internal bool HoldsReliableCommandAfter(ICommand command, int tick)
+        {
+            var held = _inputBuffer.SystemCommandsAt(tick);
+            for (int i = 0; held != null && i < held.Count; i++)
+            {
+                if (held[i].PlayerId == command.PlayerId && CommandOrdering.Compare(command, held[i]) < 0)
+                    return true;
+            }
+            return false;
+        }
+
         // The system commands the input buffer holds for tick — its own list, not a copy — or null when there are none.
         // They come by player and sequence number, the order in which a peer takes them.
         internal List<ICommand> SystemCommandsAt(int tick)
@@ -1850,6 +1868,17 @@ namespace xpTURN.Klotho.Core
                 return false;
             return !CommandDataEquals(held, arrival);
         }
+
+        // The command this buffer holds at another command's (tick, playerId) when it differs from it in content, or null.
+        internal ICommand HeldCommandOtherThan(ICommand command)
+        {
+            var held = _inputBuffer.GetCommand(command.Tick, command.PlayerId);
+            return held != null && !CommandDataEquals(held, command) ? held : null;
+        }
+
+        // The tick a system command this peer issued now would go to.
+        internal int NextOwnSystemCommandTick
+            => Math.Max(CurrentTick + _simConfig.InputDelayTicks + RecommendedExtraDelay, _lastOwnSlotTick + 1);
 
         private int SentReliableAt(int tick) => _sentReliablePerTick.TryGetValue(tick, out int n) ? n : 0;
 
@@ -1914,6 +1943,8 @@ namespace xpTURN.Klotho.Core
         // path) or a server-side issue — so ReliableCommandTracker falls back to the legacy slot path.
         internal bool SubmitReliable(ICommand command)
         {
+            if (RefusesOwnCommand(command))
+                return false;
             if (_simConfig.Mode == NetworkMode.ServerDriven
                 && _serverDrivenNetwork != null
                 && !_serverDrivenNetwork.IsServer)
@@ -1924,8 +1955,32 @@ namespace xpTURN.Klotho.Core
             return false;
         }
 
+        private int _refusedOwnCommandTypeId = -1;
+
+        // Whether a command of this peer is past what the authority takes from it. The authority would disconnect this
+        // peer for it, so it is not sent: its tick goes without it on every peer, this one too. Commands of one type in
+        // a row are logged once.
+        internal bool RefusesOwnCommand(ICommand command)
+        {
+            if (!(_networkService is IOwnCommandLimit limit))
+                return false;
+            int max = limit.MaxOwnCommandBytes;
+            if (max == int.MaxValue)
+                return false;
+            int size = command.GetSerializedSize();
+            if (size <= max)
+                return false;
+            if (_refusedOwnCommandTypeId != command.CommandTypeId)
+            {
+                _refusedOwnCommandTypeId = command.CommandTypeId;
+                _logger?.KError($"[KlothoEngine] {command.GetType().Name} not sent: it is {size}B, past the {max}B the authority takes in a command (MaxPeerMessageBytes); further commands of this type are dropped without a log");
+            }
+            return true;
+        }
+
         /// <summary>
-        /// Submit a command for the local player.
+        /// Submit a command for the local player. A command past what the authority takes from a peer
+        /// (<c>MaxPeerMessageBytes</c> of the network service) is not sent; an error is logged.
         ///
         /// <para><b>Ownership contract</b>: the caller transfers sole ownership of <paramref name="command"/>
         /// to the engine on entry. The caller MUST NOT retain or reuse the instance after this call returns —
@@ -1941,6 +1996,12 @@ namespace xpTURN.Klotho.Core
         {
             if (_simConfig.Mode != NetworkMode.ServerDriven)
                 extraDelay = 0;
+
+            if (RefusesOwnCommand(command))
+            {
+                CommandPool.Return(command);
+                return;
+            }
 
             if (command is IReliableCommand ownReliable)
             {
@@ -2333,10 +2394,13 @@ namespace xpTURN.Klotho.Core
             // A resync in flight and the late system command floor: the next session's bootstrap state is not a
             // resync or a late join, and its system commands roll back from its own floor.
             _resyncState = ResyncState.None;
+            _asksNextUpdate = false;
             _resyncElapsedMs = 0f;
             _resyncRetryCount = 0;
             _resyncAnswersAwaited = 0;
             _lastResyncAppliedTick = int.MinValue;
+            _lastCorrectiveResetTick = -1;
+            _ownReliableSequenceAtReset = -1;
             for (int i = 0; i < _heldReliableCommands.Count; i++)
                 CommandPool.Return(_heldReliableCommands[i]);
             _heldReliableCommands.Clear();
@@ -2719,18 +2783,79 @@ namespace xpTURN.Klotho.Core
             // Return removed from the buffer's seal guard — placing it after the last field read
             // there also closes the old pattern of reading a pool-returned instance).
             var storeResult = _inputBuffer.AddCommandChecked(command);
-            RollBackForLateSystemCommand(command, systemCommandsBefore, resyncOnDeepRollback: false);
-            ReconcileConfirmedAgainstPrediction(command, storeResult, resyncOnDeepRollback: false, advanceChain: true);
+            // A guest that ran the command's tick on another command and can no longer roll back to it stays wrong there. The
+            // host has no one to ask for a state.
+            bool resyncOnDeepRollback = !_networkService.IsHost;
+            RollBackForLateSystemCommand(command, systemCommandsBefore, resyncOnDeepRollback);
+            ReconcileConfirmedAgainstPrediction(command, storeResult, resyncOnDeepRollback, advanceChain: true);
+        }
+
+        // Peer-to-peer guest: the host did not take a command of this guest's as it was sent, and `command` is what every
+        // other peer runs instead (KlothoNetworkService.SendHostDecision).
+        internal void TakeHostDecision(ICommand command)
+        {
+            if (command is IReliableCommand reliable)
+                TakeOwnReliableFromHost(command, reliable.SequenceNumber);
+            else
+                TakeOwnSlotFromHost(command);
+        }
+
+        // The command the host holds at one of this guest's slots, in place of the one this guest runs there. This guest has
+        // nothing to compare it with at a verified tick it holds no command at: it has discarded it, or took a full state
+        // past it.
+        private void TakeOwnSlotFromHost(ICommand command)
+        {
+            var own = _inputBuffer.GetCommand(command.Tick, command.PlayerId);
+            if (own == null && command.Tick > _lastVerifiedTick)
+            {
+                HandleCommandReceived(command);
+                return;
+            }
+            if (own == null || CommandDataEquals(own, command))
+            {
+                CommandPool.Return(command);
+                return;
+            }
+            _inputBuffer.AddCommandChecked(command, overwriteExisting: true);
+            CommandPool.Return(own);
+            RequestRollbackOrResync(command.Tick, allowResync: true);
+        }
+
+        // One of this guest's reliable commands, at the later tick the host gave it.
+        private void TakeOwnReliableFromHost(ICommand command, int sequence)
+        {
+            var own = _inputBuffer.TakeReliableCommand(LocalPlayerId, sequence);
+            // A corrective reset has discarded this guest's own: the state it brought holds no effect of it. A guest the
+            // reset left more than a rollback window behind the host takes a full state instead: the host may no longer
+            // hold what it ran in place of the guest's other commands, and then does not send it.
+            if (own == null && sequence <= _ownReliableSequenceAtReset
+                && command.Tick <= CurrentTick + _simConfig.MaxRollbackTicks)
+            {
+                int tick = command.Tick;
+                _inputBuffer.AddCommandChecked(command, confirmed: true);
+                RequestRollbackOrResync(tick, allowResync: true);
+                return;
+            }
+            if (own == null)
+            {
+                // This guest ran its own at a tick it has discarded the commands of, or holds it back around a full state.
+                CommandPool.Return(command);
+                RequestFullStateResync();
+                return;
+            }
+            int from = Math.Min(own.Tick, command.Tick);
+            CommandPool.Return(own);
+            _inputBuffer.AddCommandChecked(command, confirmed: true);
+            RequestRollbackOrResync(from, allowResync: true);
         }
 
         // Shared reconcile of a confirmed command (network arrival via HandleCommandReceived,
         // OR catchup confirmed input via ReceiveConfirmedCommand) against the local speculative
         // prediction. Extracted so the catchup path reconciles identically and a late mispredicted
         // remote input rolls back + re-simulates instead of being promoted frozen. resyncOnDeepRollback:
-        // catchup callers pass true so a rollback target below the snapshot-ring window (CurrentTick -
+        // a guest passes true so a rollback target below the snapshot-ring window (CurrentTick -
         // MaxRollbackTicks) falls back to FullStateResync instead of a partial clamp re-sim that cannot
-        // correct the mispredicted gap tick; the normal arrival path passes false to keep the
-        // existing clamp-and-continue behavior. advanceChain: catchup callers pass false — a batch
+        // correct the mispredicted gap tick; the host passes false and clamps. advanceChain: catchup callers pass false — a batch
         // writes a tick's slots before its system commands, so the chain would verify the tick
         // without them; ConfirmCatchupTick advances it once the whole tick is seated.
         // storeResult is by-value — the overwrite branch's

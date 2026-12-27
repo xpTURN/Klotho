@@ -1,5 +1,191 @@
 # Changelog
 
+## [0.21.0] - 2026-12-27
+
+### Fixed
+
+- **A guest runs what the host has where the host did not take its command (peer-to-peer).** A guest held up for a
+  second or so sent commands for ticks the host had already filled in for it, or could no longer roll back to. The host
+  dropped them and told no one, so the guest alone ran its own there and desynced until a resync. A guest that took a
+  second full state could end on commands the host held others for, in the same way. The host now sends that guest the
+  command it holds, and the guest rolls back to it, or asks for a full state at once when it no longer can. The message
+  layout is unchanged; a guest on an earlier version ignores the answer and resyncs as before.
+- **A reliable command that reaches the host late runs at a later tick on every peer (peer-to-peer).** One for a tick
+  the host had filled in for its guest, or more than `MaxRollbackTicks` behind the host, was dropped: the guest ran it
+  and no one else did, and after the resync it was lost or sent again. The host now moves it to the tick its own next
+  one would go to and sends it to every guest, and the guest that issued it takes it back from the earlier tick. No tick
+  already verified changes. A command can therefore run later than the tick it was issued for, by about as long as the
+  guest was held up: a game should not rely on that tick. Late commands of different types run in the order the
+  guest issued them: one that would run ahead of an earlier one at the same tick goes to the next tick, for up to half
+  of `MaxRollbackTicks` ticks. A guest that sends more late commands than fit in `MaxRollbackTicks` ticks at the cap of
+  a tick (`MaxReliableCommandsPerTick`) is disconnected.
+- **A reliable command around a corrective reset runs once on every peer (peer-to-peer).** One that reached the host
+  after the reset, for a tick before it, was stored at a tick no peer runs again and was lost on every peer, and so was
+  one that came right before the failure report the host reset on. The host now moves the first to a later tick, and
+  runs the second before it takes the state it sends. A guest on an earlier version does not take the moved command, and
+  asks for a full state where before every peer had lost the command.
+- **A guest that has run a tick wrong and can no longer correct it asks for a full state at once (peer-to-peer).** A
+  guest that heard nothing for longer than the rollback window ran on its predictions, rolled back only as far as the
+  window reaches when the commands came, and ran on wrong until three hash checks had failed. No desync is reported for
+  it now.
+- **The host no longer keeps a guest's catch-up open for an answer the guest skipped (peer-to-peer).** A guest whose
+  resync request timed out can get two answers and skip the later one. The host went on sending it catch-up batches
+  until it left or resynced again. The guest now ends that catch-up as it skips the answer, and goes on with its own
+  commands.
+- **A guest whose loop stops while it catches up makes the whole stop up (peer-to-peer).** It made up the lag it had
+  read before the stop and stayed behind by the rest until it next measured its lag.
+- **A spectator runs the commands that take the place of the host's empty ones (peer-to-peer).** The host fills in empty
+  commands for a guest it does not hear, and the guest's real ones replace them when they arrive within the rollback
+  window. A spectator kept the empty ones and ended in another state with nothing reported: over a real transport it
+  did each time a guest's link was lost for 1.2 to 2 s. It now takes the real commands and runs again from the first
+  tick they change, up to `MaxRollbackTicks` + 4 ticks in one frame, as the players do. A Synced event of those
+  ticks that was already dispatched is reported through `OnSyncedEventDivergence`. A spectator session keeps the
+  snapshots and events of four more ticks for this. The message layout is unchanged, and a host on an earlier version
+  works with it.
+- **A spectator that joins while the host fills in for a guest ends in the host's state (peer-to-peer).** The state it
+  started from already held the empty commands, and it cannot go back before that state. The host now serves it the
+  state at the first tick a late command can still change, or the state at the end of its verified ticks when there is
+  none. A match with an idle player, or one that a player left, has such ticks all the time: a spectator that joins it
+  runs up to about `MaxRollbackTicks` more ticks as it starts.
+- **A spectator no longer stops for good after a rollback of the host's (peer-to-peer).** The host resent the ticks a
+  rollback had changed only once its verified tick rose. When that took long it had dropped their inputs, and the
+  spectator got no more ticks. The host now resends them as it rolls back.
+- **A spectator of a match a player joins while it runs ends in the match's state.** A spectator session did not act on
+  the join: the player got no participant slot and the game's `OnPlayerJoinedWorld` was not called, so the spectator
+  ended in another state from the join on with nothing reported. It did, peer-to-peer and server-driven, whenever it was
+  watching as the player joined or came right after. It now runs the join as the players do. `OnPlayerJoinedWorld` is
+  therefore called on spectators too, where there is no local player: read the player's data with
+  `GetPlayerEntitlement`, which answers there from what the join carries. Upgrade the spectators together with a
+  peer-to-peer host: one on an earlier version that joins this host up to about `MaxRollbackTicks` ticks after a player
+  did now starts from a state before that join, and ends in another state.
+- **A spectator is not told old events again when several ticks reach it at once.** After its link had been held up for
+  three ticks or so, a spectator ran the new ticks together with the predicted ones it ran again. Events a little more
+  than `MaxRollbackTicks` ticks old were then dispatched again, a Synced one as a false `OnSyncedEventDivergence`; after
+  a hold-up longer than that, a new tick's events could come twice; and `OnTickExecuted` was not raised for the new
+  ticks, so views were not updated for them. The spectator's state was right throughout. It now runs the new ticks as it
+  runs any verified tick, peer-to-peer and server-driven.
+- **A corrective reset that reaches a guest late no longer leaves it standing still (peer-to-peer).** When the link of a
+  guest was lost as the host reset the match, the guest could have verified ticks past the reset before it reached it.
+  It then dropped the full state it had asked for, or no longer held the commands of the ticks after the reset: it ran
+  on, but its verified ticks stopped there for good, and some guests desynced. It now takes the state it asked for, and
+  asks for one when it lacks those commands. This takes a guest on this version, whatever the host's.
+- **A guest far behind the host settles after one resync (peer-to-peer).** With a full state that took longer than about
+  the rollback window to arrive, the guest ran its own commands at ticks the host had filled in for it, desynced and
+  resynced again, over and over on a slow link. It now sends empty commands until its own reach the host in time. After
+  such a state its inputs stay empty for about as long again as the state took to arrive, while the host's verified
+  ticks go on.
+- **A guest that runs ahead of the host no longer stands still for 5 s in a resync (peer-to-peer).** The host answered
+  at once with a state the guest had already verified past. The guest skipped it, and ran no tick until it asked again.
+  The host now answers when its verified ticks are past the guest's.
+- **A full state that takes longer than 5 s to arrive is sent once (peer-to-peer).** The guest asked again after 5 s and
+  the host sent another state behind the first, which a slow link then had to carry too. The host now waits for the
+  first to arrive. A state that takes longer than 15 s is still given up.
+- **The full state of a resync stays the host's when another guest's commands are late (peer-to-peer).** A host that
+  waited for the asking guest and for another one served the state at its current tick. The other guest's commands then
+  changed that state on the host alone, and the guest that had asked desynced again. The host now serves the state at
+  the end of its verified ticks there.
+- **Late inputs that come one by one are not reported as a desync (peer-to-peer).** Each changes a tick's state hash,
+  and the two hashes were compared 16 ticks after they first differed, before the last input had come. They are now
+  compared 16 ticks after the last hash that differs. A peer that did diverge can be reported up to about the rollback
+  window later than before.
+- **A player that joins while another guest's commands are late runs the commands the others run (peer-to-peer).** As
+  the host sent the new player its state, it filled in empty commands of that player for ticks before its join and sent
+  them to every other peer. The new player alone did not run them, and it could desync and resync right after it joined.
+  A replay and a spectator held those commands as well. The host no longer fills in ticks before a player's join.
+- **A guest that has run ahead of the host comes back while its player presses inputs (peer-to-peer).** After the host's
+  loop stood still, or with a host whose clock is a little slow, the guest was ahead of it and stayed there for as long
+  as the inputs went on, as the throttle waits for idle ones: the host's commands reached it late, and it rolled back
+  every tick. The guest now runs its ticks 5 % slower while it reads itself 3 ticks or more ahead, until it is level
+  with the host: about 7 s for a lead of 10 ticks at the defaults.
+- **A guest on a link that loses packets stays closer to the host (peer-to-peer).** A lost packet holds up the commands
+  that tell the guest the host's tick. The guest read the old tick as a lead of its own and did not catch up: over a
+  real transport, 100 ms one way with 3 % loss, it was 3 ticks or more behind about 75 % of the time while its player
+  pressed inputs, and nearly all of it while they were idle. It is now 15 to 20 % and about 40 % there, as the guest
+  takes no reading from a tick it heard more than 4 ticks ago, reads past the commands held up, and is held back only
+  for a lead all of its last 40 readings show. With another 0 to 40 ms of jitter it goes from about 90 % to 50 %, and
+  from all of it to about 40 %. A guest that runs closer to the host has less to spare: commands held up for longer
+  than the rollback window can cost it a resync where it was far enough behind before.
+- **A peer can no longer hold up a match with one large message.** A host and a server took a message of any size and
+  passed the command in it on to every other player: over a real transport one of 1 MB stopped the others for about a
+  second peer-to-peer and for half a second server-driven. And a few hundred bytes from a peer that had not joined yet
+  could make them hold tens of megabytes. They now disconnect a peer that sends a message past a limit (below), and
+  `LiteNetLibTransport` makes no room for such a message.
+- **A client whose inputs no longer fit in one packet goes on with the match (server-driven).** A client repeats all the
+  inputs the server has not acknowledged in one unreliable message, and `LiteNetLibTransport` throws on one past about
+  1 KB. Each exception took the rest of the frame with it: the client fell behind, and ticks ran without its input. At
+  the defaults it happened with commands of 120 bytes at a round trip of 200 ms, and with ones of 49 bytes when the
+  link was lost for half a second. A command over about 1 KB threw each time and never arrived. The client now repeats
+  only what fits in 1,000 bytes, and sends an input past that once over the reliable channel, where it can still come
+  too late on a long link that loses packets. It also stops repeating the inputs of ticks the server has already run.
+  The message layout is unchanged, and a server on an earlier version works with it.
+- **A server-driven client that comes back to a match is not turned away for its own inputs.** It went on repeating its
+  inputs while it reconnected. When they reached the server before the reconnect request — the request's packet was
+  lost, for one — the server took them for a stranger's and closed the connection, and the client had to connect again.
+  It now sends no input until the reconnect is complete.
+- **An input lost on its way to the server is sent again in time (server-driven).** The server answered each input with
+  that input's tick, and the client stopped repeating every input up to it, one lost before it as well. Unless a repeat
+  went out before that answer came, the tick ran without the player's input: over a real transport, with a round trip
+  of 60 ms and `InputResendIntervalMs` at 150, about 4 ticks of 240 at 3 % loss, and 12 when the link was lost for
+  0.3 s. The server now answers with the last tick it has every input up to, and no input is lost there. Only the
+  server changes, and the message layout does not: a client on 0.20.0 gains as well, but one that sends commands over
+  about 80 bytes on a long round trip runs into that version's 1 KB limit a little more often.
+- **The server no longer refuses an input it has already run (server-driven).** A client that did not hear the server's
+  answers repeated inputs the server had taken and run. The server refused them as late, with a warning for each, and
+  the client added delay it did not need, which cost it 4 ticks of its input: over a real transport, when only the way
+  from the server was lost for 0.6 s. The server now drops such a repeat without a word. `OnCommandRejected` is still
+  raised for an input that comes late.
+- **A player who leaves before the match does not act in it (server-driven).** The server kept the inputs of a player
+  who left the lobby, and gave its id to the next one to join, whose character then ran them. One command a game issued
+  while it waited in the lobby was enough, and a modified client could steer the next player for the first 8 seconds or
+  so. The server now drops what it holds of a player who leaves before the match runs.
+
+### Added
+
+- **`MaxPeerMessageBytes`, the largest message a host or a server takes from a peer.** 16,384 bytes by default, on
+  `KlothoNetworkService`, `ServerNetworkService`, `ServerDrivenClientService` and, for every room of a dedicated server,
+  `RoomManagerConfig`. 0 or below is no limit.
+- **`IInboundSizeLimitedTransport`, for a transport that can refuse a message by its size before it arrives whole.** It
+  is optional, and `LiteNetLibTransport` implements it. With a transport that does not, the message is refused once it
+  has arrived.
+
+### Changed
+
+- **A game whose players send commands or player configs larger than 16 KB has to raise `MaxPeerMessageBytes`.** Set the
+  same value on every peer, in `KlothoSession.OnSessionCreated`, and in `RoomManagerConfig` on a dedicated server. A
+  guest or client does not send a command or a player config past its own value: it logs an error, the command's tick
+  runs without it on every peer, and `IssueOnce` returns a handle that is already resolved. One on an earlier version,
+  or with a higher value than the host's, is disconnected for it. What the host or the server sends is not limited, and
+  the message layout is unchanged.
+
+### Tests
+
+- **The commands the host does not take as they were sent.** 135 more dotnet test cases, 111 in
+  `P2PRefusedGuestCommandTests` and 24 in `P2PShortLagFollowTests`: 118 fail on the code before, and the other 17 check
+  that what already works stays the same. One more Unity test case checks that only the host rolls back as far as it can
+  where a guest now asks for a full state.
+- **Spectators of a match whose host fills in for a guest.** 91 more dotnet test cases, `P2PSpectatorStandInTests`: 57
+  fail on the code before, and the other 34 check that what already works stays the same. One Unity test case that
+  expected a spectator to keep the empty command now expects the real one.
+- **Spectators of a match a player joins, and the events a spectator is told.** 68 more dotnet test cases, 19 in
+  `SpectatorLateJoinTests` and 49 in `P2PSpectatorStandInTests`: 46 fail on the code before, and the other 22 check that
+  what already works stays the same.
+- **Resyncs that take more than one full state.** 442 more dotnet test cases, `P2PResyncRecoveryTests`: 246 fail on the
+  code before, and the other 196 check that what already works stays the same. The cases that needed a guest to drop the
+  host's answer, or a second state behind the first, now get there another way.
+- **A guest's lead over the host, and its lag on a link that loses packets.** 460 more dotnet test cases,
+  `P2PLeadOverHostTests`: 173 fail on the code before, and the other 287 check that what already works stays the same.
+  Two cases that checked an estimate no guest uses any more are gone.
+- **The largest message of a peer.** 77 more dotnet test cases, 52 in `PeerMessageLimitTests` and 25 in
+  `LiteNetLibMessageLimitTests`: 32 fail with the limits taken out, and the others check the limits' edges and that
+  what already works stays the same.
+- **The inputs of a server-driven client that do not fit in one packet.** 29 more dotnet test cases,
+  `ClientInputPacketSizeTests`: 24 fail on the code before, and the other 5 check that what already works stays the
+  same.
+- **What the server answers a client's input with, and what a player who leaves the lobby leaves behind.** 29 more
+  dotnet test cases, `InputAckTests`: 24 fail on the code before. The other five check that taking an input allocates
+  nothing, that a wide future window costs no memory, that a late input of the next player is refused, and that a
+  command issued in the lobby runs when its player stays.
+
 ## [0.20.0] - 2026-12-26
 
 ### Fixed

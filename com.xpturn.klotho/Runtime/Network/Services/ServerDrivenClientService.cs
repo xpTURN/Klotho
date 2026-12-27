@@ -12,7 +12,7 @@ namespace xpTURN.Klotho.Network
     /// Handles server connection, handshake, GameStart, and receiving/firing server messages.
     /// SubscribeEngine(): subscribes to engine.OnCatchupComplete.
     /// </summary>
-    public class ServerDrivenClientService : IServerDrivenNetworkService, IDesyncProbeNetwork
+    public class ServerDrivenClientService : IServerDrivenNetworkService, IDesyncProbeNetwork, IOwnCommandLimit
     {
         private IKLogger _logger;
         private INetworkTransport _transport;
@@ -51,6 +51,9 @@ namespace xpTURN.Klotho.Network
         // Input resend queue
         private readonly Queue<UnackedInput> _unackedInputs = new Queue<UnackedInput>();
         private long _lastResendTime;
+        // The largest message sent over DeliveryMethod.Unreliable: a transport sends one in a single packet.
+        // The resend queue holds no more than one bundle of this size.
+        private const int MaxUnreliableBytes = 1000;
 
         // Reconnect state
         private enum ReconnectState { None, WaitingForTransport, SendingRequest, WaitingForFullState, Failed }
@@ -536,13 +539,44 @@ namespace xpTURN.Klotho.Network
                 ConfigData = configData,
             };
             using (var serialized = _messageSerializer.SerializePooled(msg))
+            {
+                if (_maxPeerMessageBytes > 0 && serialized.Length > _maxPeerMessageBytes)
+                {
+                    _logger?.KError($"[ServerDrivenClientService][SendPlayerConfig] {playerConfig.GetType().Name} not sent: its message is {serialized.Length}B, past the {_maxPeerMessageBytes}B the server takes (MaxPeerMessageBytes)");
+                    return;
+                }
                 _transport.Send(0, serialized.Data, serialized.Length, DeliveryMethod.ReliableOrdered);
+            }
         }
+
+        /// <summary>Default for <see cref="MaxPeerMessageBytes"/>.</summary>
+        public const int DefaultMaxPeerMessageBytes = PeerMessageLimit.Default;
+
+        private int _maxPeerMessageBytes = DefaultMaxPeerMessageBytes;
+
+        /// <summary>
+        /// The largest message, in bytes, the server takes from this client. The client does not send a command or a
+        /// player config past it, and logs an error instead. Set it to the server's value
+        /// (<c>ServerNetworkService.MaxPeerMessageBytes</c>): the server disconnects a client that sends a larger
+        /// message. 0 or below is no limit; values below 4,096 count as 4,096.
+        /// </summary>
+        public int MaxPeerMessageBytes
+        {
+            get => _maxPeerMessageBytes;
+            set => _maxPeerMessageBytes = PeerMessageLimit.Normalize(value);
+        }
+
+        int IOwnCommandLimit.MaxOwnCommandBytes
+            => _maxPeerMessageBytes == 0 ? int.MaxValue : _maxPeerMessageBytes - ClientInputMessage.HeaderBytes;
 
         // ── SD-only methods ──────────────────────────────────
 
         public void SendClientInput(int tick, ICommand command)
         {
+            // Not while reconnecting: the server takes only a reconnect request as the reconnected link's first message.
+            if (_reconnectState != ReconnectState.None)
+                return;
+
             // Serialize command
             int cmdSize = command.GetSerializedSize();
             byte[] cmdBuf = StreamPool.GetBuffer(cmdSize);
@@ -556,6 +590,15 @@ namespace xpTURN.Klotho.Network
             msg.CommandDataLength = cmdWriter.Position;
             msg._sourceBuffer = null;
 
+            // An input the resend bundle has no room for goes once over the reliable channel instead.
+            int len = cmdWriter.Position;
+            if (!FitsResendBundle(len))
+            {
+                SendToServer(msg, DeliveryMethod.Reliable);
+                StreamPool.ReturnBuffer(cmdBuf);
+                return;
+            }
+
             // Unreliable send
             using (var serialized = _messageSerializer.SerializePooled(msg))
             {
@@ -563,7 +606,6 @@ namespace xpTURN.Klotho.Network
             }
 
             // Store in resend queue (returned to StreamPool when server ACK is received)
-            int len = cmdWriter.Position;
             byte[] cmdCopy = StreamPool.GetBuffer(len);
             Buffer.BlockCopy(cmdBuf, 0, cmdCopy, 0, len);
             if (_unackedInputs.Count == 0)
@@ -603,7 +645,7 @@ namespace xpTURN.Klotho.Network
             var msg = new FullStateRequestMessage { RequestTick = currentTick };
             using (var serialized = _messageSerializer.SerializePooled(msg))
             {
-                _transport.Send(0, serialized.Data, serialized.Length, DeliveryMethod.Reliable);
+                _transport.Send(0, serialized.Data, serialized.Length, DeliveryMethod.ReliableOrdered);
             }
         }
 
@@ -988,6 +1030,9 @@ namespace xpTURN.Klotho.Network
         {
             // Deserialize confirmed inputs
             var commands = _commandFactory.DeserializeCommands(msg.ConfirmedInputsSpan);
+
+            // msg.Tick is the next tick the server runs: it takes no input below that.
+            DropUnackedInputsBelow(msg.Tick);
 
             // Fire event to engine
             OnVerifiedStateReceived?.Invoke(msg.Tick, commands, msg.StateHash);
@@ -1462,7 +1507,7 @@ namespace xpTURN.Klotho.Network
 
         private void ResendUnackedInputs()
         {
-            if (_unackedInputs.Count == 0 || _simConfig == null)
+            if (_unackedInputs.Count == 0 || _simConfig == null || _reconnectState != ReconnectState.None)
                 return;
 
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -1500,6 +1545,21 @@ namespace xpTURN.Klotho.Network
         }
 
         // ── Helpers ───────────────────────────────────────────
+
+        // Whether a bundle of the queued inputs and one more command of this size stays within one packet.
+        private bool FitsResendBundle(int commandBytes)
+        {
+            int size = ClientInputBundleMessage.HeaderBytes + ClientInputBundleMessage.EntryHeaderBytes + commandBytes;
+            foreach (var input in _unackedInputs)
+                size += ClientInputBundleMessage.EntryHeaderBytes + input.Length;
+            return size <= MaxUnreliableBytes;
+        }
+
+        private void DropUnackedInputsBelow(int tick)
+        {
+            while (_unackedInputs.Count > 0 && _unackedInputs.Peek().Tick < tick)
+                StreamPool.ReturnBuffer(_unackedInputs.Dequeue().CommandData);
+        }
 
         // Drain the unacked-input queue, returning each pooled command buffer to StreamPool.
         // Equivalent to _unackedInputs.Clear() plus buffer reclamation.

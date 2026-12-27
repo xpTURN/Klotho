@@ -17,6 +17,14 @@ namespace xpTURN.Klotho.Network
         public int MaxSpectatorsPerRoom { get; set; } = 0;
 
         /// <summary>
+        /// The largest message, in bytes, the server takes from a peer of any room; it disconnects a peer that sends a
+        /// larger one. Read when the <see cref="RoomManager"/> is created: the shared transport, the router and every
+        /// room's <c>ServerNetworkService.MaxPeerMessageBytes</c> follow it, so a room can only lower it. 0 or below is
+        /// no limit; values below 4,096 count as 4,096.
+        /// </summary>
+        public int MaxPeerMessageBytes { get; set; } = ServerNetworkService.DefaultMaxPeerMessageBytes;
+
+        /// <summary>
         /// Asset registry shared across all rooms; used to build each room's EcsSimulation.
         /// </summary>
         public IDataAssetRegistry AssetRegistry { get; set; }
@@ -115,6 +123,7 @@ namespace xpTURN.Klotho.Network
         private readonly IKLogger _logger;
         private readonly RoomRouter _router;
 
+        private readonly int _maxPeerMessageBytes;
         private readonly Room[] _rooms;
         private int _activeRoomCount;
 
@@ -164,6 +173,10 @@ namespace xpTURN.Klotho.Network
 
             _rooms = new Room[config.MaxRooms];
             _router.SetRoomManager(this);
+            _maxPeerMessageBytes = PeerMessageLimit.Normalize(config.MaxPeerMessageBytes);
+            _router.MaxPeerMessageBytes = _maxPeerMessageBytes;
+            if (_sharedTransport is IInboundSizeLimitedTransport limited)
+                limited.MaxInboundMessageBytes = _maxPeerMessageBytes;
         }
 
         /// <summary>
@@ -302,6 +315,7 @@ namespace xpTURN.Klotho.Network
             networkService.CreateRoom($"room-{roomId}", _config.MaxPlayersPerRoom);
             networkService.SetRoomId(roomId);
             networkService.MaxSpectatorsPerRoom = _config.MaxSpectatorsPerRoom;
+            networkService.MaxPeerMessageBytes = _maxPeerMessageBytes;
             networkService.SetIdentityValidator(_config.IdentityValidator); // server-global, injected before the room goes Active
             networkService.SetPlayerConfigEntitlementGuard(_config.PlayerConfigEntitlementGuard); // entitlement guard, same lifetime as the validator
             networkService.SetReliableCommandEntitlementGate(_config.ReliableCommandEntitlementGate); // in-match reliable-command gate, same lifetime

@@ -13,7 +13,7 @@ namespace xpTURN.Klotho.LiteNetLib
     /// <summary>
     /// INetworkTransport implementation. Handles UDP-based network transport.
     /// </summary>
-    public class LiteNetLibTransport : INetworkTransport, ILiteNetEventListener
+    public class LiteNetLibTransport : INetworkTransport, IInboundSizeLimitedTransport, ILiteNetEventListener
     {
         IKLogger _logger;
         LiteNetManager _netManager;
@@ -53,6 +53,21 @@ namespace xpTURN.Klotho.LiteNetLib
             }
             NetDebug.Logger ??= new LiteNetLibNetLogger(logger, levels);
             _peerMap = new LiteNetLibPeerMap(logger);
+        }
+
+        // The listening manager's, new with each Listen. None on a connecting one: what the host sends is not limited.
+        InboundFragmentFilter _inboundFilter;
+        int _maxInboundMessageBytes;
+
+        /// <inheritdoc />
+        public int MaxInboundMessageBytes
+        {
+            get => _maxInboundMessageBytes;
+            set
+            {
+                _maxInboundMessageBytes = value > 0 ? value : 0;
+                _inboundFilter?.SetMaxMessageBytes(_maxInboundMessageBytes);
+            }
         }
 
         public bool IsServer => _isServer;
@@ -110,7 +125,9 @@ namespace xpTURN.Klotho.LiteNetLib
 
                 // Publish only after a successful Start: the field must never hold a manager that is
                 // not running, or Broadcast/PollEvents would silently drive a dead one.
-                manager = new LiteNetManager(this);
+                _inboundFilter = new InboundFragmentFilter();
+                _inboundFilter.SetMaxMessageBytes(_maxInboundMessageBytes);
+                manager = new LiteNetManager(this, _inboundFilter);
                 manager.IPv6Enabled = _useIPv6;
                 _netManager = manager.Start(port) ? manager : null;
             }
@@ -248,6 +265,7 @@ namespace xpTURN.Klotho.LiteNetLib
         public void PollEvents()
         {
             _netManager?.PollEvents();
+            DisconnectRefusedSenders();
 
 #if KLOTHO_FAULT_INJECTION
             if (_delayedRecvMessages.Count > 0)
@@ -266,6 +284,20 @@ namespace xpTURN.Klotho.LiteNetLib
                     _delayedRecvMessages.RemoveRange(write, _delayedRecvMessages.Count - write);
             }
 #endif
+        }
+
+        // A sender this transport does not hold, or one already on its way out, needs nothing: its fragments are dropped.
+        // Takes the senders queued by now, no more: the receive thread can queue them as fast as they are taken.
+        void DisconnectRefusedSenders()
+        {
+            int left = _inboundFilter?.RefusedCount ?? 0;
+            while (left-- > 0 && _inboundFilter.TryTakeRefused(out var address, out int port))
+            {
+                if (!_peerMap.TryGetPeer(address, port, out var peer) || peer.ConnectionState != ConnectionState.Connected)
+                    continue;
+                _logger?.KWarning($"[LiteNetLibTransport] Peer {peer.Id} sent a message past {_maxInboundMessageBytes}B (MaxInboundMessageBytes) — disconnect");
+                peer.Disconnect();
+            }
         }
 
         public void FlushSendQueue()

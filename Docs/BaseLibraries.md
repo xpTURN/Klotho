@@ -107,9 +107,10 @@ Third-party libraries shipped as source under [`com.xpturn.klotho/Runtime/ThirdP
 
 | Message | Channel | Reason |
 | ---- | ---- | ---- |
-| Input (per-tick input) | Sequenced | Only the latest input matters; ordering required; no resend needed |
+| Input, server-driven | Unreliable (Reliable once the unacknowledged inputs fill one 1,000-byte packet) | Minimal latency; the client repeats what the server has not acknowledged |
+| Input, peer-to-peer | ReliableOrdered | Every peer has to run the same commands; no loss tolerated |
 | InputAck | Unreliable | Loss covered by next ack; minimal latency |
-| SyncCheck (hash verification) | ReliableOrdered | Integrity is mandatory; no loss tolerated |
+| SyncCheck (hash verification) | Unreliable | Loss covered by the next check; minimal latency |
 | Handshake (connection setup) | ReliableOrdered | Both reliability and ordering required |
 
 ---

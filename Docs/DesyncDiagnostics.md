@@ -59,6 +59,7 @@ Diagnostic history is gated by a **single** knob, `ISimulationConfig.DiagnosticH
 - **Default 60** (`SimulationConfig`, `USimulationConfig`, `GodotSimulationConfig` alike). Capacity floor ≈ `MaxRollbackTicks` + RTT headroom.
 - **Not wire-propagated**: absent from `SimulationConfigMessage` — peers may run different values (each logs its own).
 - **Cost**: **SD** already hashes every tick on the server / verified-resim paths, so accumulation is **free** there. **P2P** pays a **new** per-tick hash when `>0` (~0.1% of the tick budget for a typical world; measure for large worlds). If that P2P cost matters in production, set only that config to `0`.
+- **A long history in P2P**: a guest answers the host's probe with 12 bytes for each tick since their hashes last matched. With more than 1,363 ticks here, raise `MaxPeerMessageBytes` on every peer too ([GameDevAPI.md](./GameDevAPI.md) §5): at its default the host disconnects a guest whose answer is longer.
 
 ---
 
@@ -75,8 +76,8 @@ When a desync is caught, the **detecting peer** logs a classification line.
 ```
 
 In P2P the line is logged when the mismatch is confirmed: the hashes stored for the tick still differ
-`SyncHashMismatchConfirmTicks` (16) ticks after the mismatch was first seen — a hash a rollback sent again may put it
-right meanwhile. The first sight logs only a Debug-build line, with no class:
+`SyncHashMismatchConfirmTicks` (16) ticks after the last hash that differs came for it — a hash a rollback sent again
+may put it right meanwhile. The first sight logs only a Debug-build line, with no class:
 ```
 [Desync][Diag] tick=1234 held until tick 1250 remotePlayer=2 local.state=0x… remote.state=0x…
 ```

@@ -4,6 +4,20 @@ using System.Collections.Generic;
 namespace xpTURN.Klotho.Network
 {
     /// <summary>
+    /// A transport that can refuse a peer's message by its size before it puts the message together. Optional: a
+    /// service that listens on a transport without it still refuses the message once it has arrived.
+    /// </summary>
+    public interface IInboundSizeLimitedTransport
+    {
+        /// <summary>
+        /// The largest message, in bytes, this transport takes from a peer connected to it while it listens; it
+        /// disconnects a peer that sends a larger one. A message a little past the limit may still be delivered.
+        /// 0, the default, is no limit. Messages of the host this transport connects to are never limited.
+        /// </summary>
+        int MaxInboundMessageBytes { get; set; }
+    }
+
+    /// <summary>
     /// Network transport layer abstraction interface.
     /// </summary>
     public interface INetworkTransport
@@ -145,7 +159,7 @@ namespace xpTURN.Klotho.Network
     public enum DeliveryMethod
     {
         /// <summary>
-        /// Unreliable transport (UDP)
+        /// Unreliable transport (UDP). Klotho sends no message larger than 1,000 bytes this way.
         /// </summary>
         Unreliable,
 

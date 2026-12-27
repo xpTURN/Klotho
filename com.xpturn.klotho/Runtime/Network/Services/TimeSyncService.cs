@@ -1,3 +1,5 @@
+using System;
+
 namespace xpTURN.Klotho.Network
 {
     /// <summary>
@@ -11,6 +13,7 @@ namespace xpTURN.Klotho.Network
         public const int MIN_FRAME_ADVANTAGE = 3;
         public const int MAX_FRAME_ADVANTAGE = 9;
         private const int IDLE_INPUT_WINDOW = 10;
+        internal const int HOST_LEAD_WINDOW = 2 * FRAME_WINDOW_SIZE;
 
         // ── Frame advantage history (ring buffer) ──
         private readonly float[] _localAdvantage = new float[FRAME_WINDOW_SIZE];
@@ -19,7 +22,7 @@ namespace xpTURN.Klotho.Network
         private int _count;
 
         // ── The host's lead over this peer (ring buffer; a P2P guest's) ──
-        private readonly float[] _hostLead = new float[FRAME_WINDOW_SIZE];
+        private readonly float[] _hostLead = new float[HOST_LEAD_WINDOW];
         private int _hostHead;
         private int _hostCount;
 
@@ -85,31 +88,74 @@ namespace xpTURN.Klotho.Network
         // Advantage samples in the window (input samples not counted).
         internal int SampleCount => _count;
 
-        // The host's lead over this peer: its samples in the window and their mean, positive when this peer is behind.
+        // The host's lead over this peer: its samples in the window and the lead the newest FRAME_WINDOW_SIZE of them read,
+        // positive when this peer is behind.
         internal int HostSampleCount => _hostCount;
-        internal float HostLeadMean { get; private set; }
+        internal float HostLead { get; private set; }
 
         internal void AdvanceHostFrame(float hostLead)
         {
             _hostLead[_hostHead] = hostLead;
-            _hostHead = (_hostHead + 1) % FRAME_WINDOW_SIZE;
-            if (_hostCount < FRAME_WINDOW_SIZE)
+            _hostHead = (_hostHead + 1) % HOST_LEAD_WINDOW;
+            if (_hostCount < HOST_LEAD_WINDOW)
                 _hostCount++;
 
-            HostLeadMean = CalculateMean(_hostLead, _hostCount);
+            HostLead = ReadHostLead();
+        }
+
+        // A sample of a host's tick held up on its way reads less than the host's lead, never more. So the larger of the
+        // mean and the upper median is read: the median passes over up to half of the samples held up, and the mean answers
+        // a lead that jumps before half of the samples have it.
+        private float ReadHostLead()
+        {
+            int count = Math.Min(_hostCount, FRAME_WINDOW_SIZE);
+            Span<float> sorted = stackalloc float[FRAME_WINDOW_SIZE];
+            float sum = 0;
+            for (int i = 0; i < count; i++)
+            {
+                float lead = _hostLead[(_hostHead - 1 - i + HOST_LEAD_WINDOW) % HOST_LEAD_WINDOW];
+                sum += lead;
+                // Insertion sort (one window of samples).
+                int j = i;
+                while (j > 0 && sorted[j - 1] > lead)
+                {
+                    sorted[j] = sorted[j - 1];
+                    j--;
+                }
+                sorted[j] = lead;
+            }
+            return Math.Max(sum / count, sorted[count / 2]);
+        }
+
+        // The most the host leads by in any of the newest `samples` samples: when that says this peer is ahead, every one of
+        // them does. False until there are that many.
+        internal bool TryGetMostHostLead(int samples, out float lead)
+        {
+            lead = float.MinValue;
+            if (_hostCount < samples)
+                return false;
+            for (int i = 0; i < samples; i++)
+                lead = Math.Max(lead, _hostLead[(_hostHead - 1 - i + HOST_LEAD_WINDOW) % HOST_LEAD_WINDOW]);
+            return true;
         }
 
         private void ResetHostSamples()
         {
             _hostHead = 0;
             _hostCount = 0;
-            HostLeadMean = 0;
+            HostLead = 0;
         }
 
         // Clears the advantage samples, the host's among them; the input-idle window is kept.
         internal void ResetAdvantageSamples()
         {
             ResetHostSamples();
+            ResetExchangedSamples();
+        }
+
+        // Clears the samples of the advantages the peers exchange; the host's and the input-idle window are kept.
+        internal void ResetExchangedSamples()
+        {
             _head = 0;
             _count = 0;
             LocalAdvantageMean = 0;

@@ -271,6 +271,9 @@ namespace xpTURN.Klotho.Core.Tests
 
             Assert.AreEqual(0, ReadConsecutiveDesyncCount(guest.Engine),
                 "Escalation resets the consecutive counter");
+            Assert.AreEqual(1, ReadResyncRetryCount(guest.Engine),
+                "No request goes out while the full state is still being handled");
+            guest.Engine.Update(0f);
             Assert.AreEqual(2, ReadResyncRetryCount(guest.Engine),
                 "Escalation issues a new resync request — retry count increments");
             Assert.AreEqual(1, ReadResyncState(guest.Engine),

@@ -66,6 +66,12 @@ namespace xpTURN.Klotho.Core
             // Initial send. factory() must return a fresh CommandPool instance — framework takes ownership.
             var cmd = factory();
             handle.CommandTypeId = cmd.CommandTypeId;
+            if (_engine.RefusesOwnCommand(cmd))
+            {
+                CommandPool.Return(cmd);
+                handle.Cancel();
+                return handle;
+            }
             handle.IssueCount = 1;
 
             // Reliable-channel path: assign a per-player monotonic sequence number, then submit to the
@@ -130,7 +136,8 @@ namespace xpTURN.Klotho.Core
 
                 // Reliable-channel handles are placed by the authority and delivered reliably-ordered,
                 // so they take no per-tick retry/escalation (they resolve via Confirm or wire dedup-ack).
-                if (handle.ReliableChannel) continue;
+                // One refused for its size as it was sent again after a full state has not gone out: it is due until it does.
+                if (handle.ReliableChannel && !handle.ResubmitDue) continue;
 
                 bool forced = FaultInjection.ForceSpawnRetryPlayerIds.Contains(playerId);
                 if (handle.IsResolved && !forced) continue;
@@ -151,8 +158,18 @@ namespace xpTURN.Klotho.Core
                 // the original drop. A pooled instance would otherwise carry a sequence number left on it.
                 if (cmd is IReliableCommand retried)
                     retried.SequenceNumber = handle.AssignedSeq;
-                _engine.InputCommand(cmd, extraDelay: handle.CurrentExtraDelay);
                 handle.LastAttemptTick = currentTick;
+                if (handle.ReliableChannel)
+                {
+                    Resubmit(handle, cmd);
+                    continue;
+                }
+                if (_engine.RefusesOwnCommand(cmd))
+                {
+                    CommandPool.Return(cmd);
+                    continue;
+                }
+                _engine.InputCommand(cmd, extraDelay: handle.CurrentExtraDelay);
                 handle.OutstandingTargetTick = currentTick + inputDelay + handle.CurrentExtraDelay;
                 handle.IssueCount++;
 
@@ -224,14 +241,22 @@ namespace xpTURN.Klotho.Core
                     var cmd = handle.Factory();
                     if (cmd is IReliableCommand rc)
                         rc.SequenceNumber = handle.AssignedSeq;
-                    if (!_engine.SubmitReliable(cmd))
-                        CommandPool.Return(cmd);   // channel unavailable (mode flip) — drop, no leak
+                    handle.LastAttemptTick = _engine.CurrentTick;
+                    Resubmit(handle, cmd);
                     continue;
                 }
 
                 // Legacy slot path: clear cooldown so the next due check re-emits immediately.
                 handle.LastAttemptTick = -1;
             }
+        }
+
+        // Sends a reliable-channel command again. One that is refused stays due.
+        private void Resubmit(ReliableCommandHandle handle, ICommand cmd)
+        {
+            handle.ResubmitDue = !_engine.SubmitReliable(cmd);
+            if (handle.ResubmitDue)
+                CommandPool.Return(cmd);
         }
 
         private void ResolveAndRemove(int playerId, ReliableCommandHandle handle)
@@ -264,6 +289,9 @@ namespace xpTURN.Klotho.Core
         // execution tick). Such handles do NOT retry/escalate — they resolve via Confirm (state-driven
         // ack) or wire dedup-ack. Legacy slot handles (ReliableChannel == false) keep the retry loop.
         internal bool ReliableChannel = false;
+
+        // True while the last re-submit of a reliable-channel command was refused, so it is tried again on the retry interval.
+        internal bool ResubmitDue = false;
 
         // The per-player sequence number assigned at issue. Reused on a slot-path retry and on resync re-submit
         // so receivers dedup (playerId, sequence) against a still-live original. -1 for a command that is not
