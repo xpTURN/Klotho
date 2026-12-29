@@ -343,6 +343,17 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         [Test]
+        public void PeerDisconnect_GuestIsDisconnected()
+        {
+            CompleteHandshake();
+            Assert.AreEqual(SessionPhase.Synchronized, _clientService.Phase, "precondition");
+
+            _hostTransport.Disconnect();
+
+            Assert.AreEqual(SessionPhase.Disconnected, _clientService.Phase);
+        }
+
+        [Test]
         public void PeerDisconnect_OnPlayerLeft_Fires()
         {
             CompleteHandshake();

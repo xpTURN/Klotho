@@ -113,13 +113,6 @@ namespace xpTURN.Klotho.Core
         }
 
         /// <summary>
-        /// Flushes a pending rollback outside the frame, before the network service serves a full state. At the frame end
-        /// the rollback is already flushed and this does nothing; a caller that runs the service without the engine
-        /// (a test harness pump) gets the state the rollback gives.
-        /// </summary>
-        internal void FlushPendingRollbackBeforeFullState() => FlushPendingRollback();
-
-        /// <summary>
         /// Flushes pending rollback requests (called at frame end).
         /// </summary>
         private void FlushPendingRollback()

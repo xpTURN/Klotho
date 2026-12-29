@@ -3,6 +3,7 @@ namespace xpTURN.Klotho.Core
     /// <summary>
     /// View-side callbacks — client-only.
     /// Non-deterministic code is allowed (UI, animation, spawn commands, etc.).
+    /// Not called on a spectator: use the engine's events and the session observer there.
     /// </summary>
     public interface IViewCallbacks
     {

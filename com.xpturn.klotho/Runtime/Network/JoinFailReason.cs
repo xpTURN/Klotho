@@ -2,7 +2,7 @@ namespace xpTURN.Klotho.Network
 {
     /// <summary>
     /// Reason for <see cref="xpTURN.Klotho.Core.JoinFailedException"/>,
-    /// raised on the guest Connect path (normal / late join). Game catch handlers should branch on
+    /// raised on the guest Connect path (normal / late join) and for a spectator that is not let in. Game catch handlers should branch on
     /// Reason instead of parsing Message. Cancellation surfaces as OperationCanceledException, not a Reason.
     /// The underlying type is byte so the value can ride the wire via a cast; this enum itself is client-local.
     /// </summary>
@@ -24,7 +24,7 @@ namespace xpTURN.Klotho.Network
         // Server application-level join rejections, delivered via the disconnect packet payload.
         /// <summary>Server rejected: the requested room does not exist.</summary>
         RoomNotFound         = 7,
-        /// <summary>Server rejected: the room is at player capacity.</summary>
+        /// <summary>Server or host rejected: the room is at player capacity, or at spectator capacity for a spectator.</summary>
         RoomFull             = 8,
         /// <summary>Server rejected: the server is at capacity.</summary>
         ServerFull           = 9,

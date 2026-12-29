@@ -243,8 +243,9 @@ namespace xpTURN.Klotho.Core
 
             // Notify game for terminal teardown (session reference null-out, UI reset). Transport
             // disconnect is not game-side here — the driver owns the main transport and disconnects it
-            // on process exit, keeping it across sessions for reuse. Game-side re-entry into Stop() is
-            // guarded by the _stopped flag above — idempotent.
+            // on process exit, keeping it across sessions for reuse (LeaveRoom closes the link of a session
+            // that is still reconnecting). Game-side re-entry into Stop() is guarded by the _stopped flag
+            // above — idempotent.
             obs?.OnSessionStopped();
         }
 
@@ -697,7 +698,8 @@ namespace xpTURN.Klotho.Core
         /// Create a spectator session. Spectator setup is deferred — completes once both
         /// SimulationConfig and SessionConfig arrive from SpectatorAcceptMessage. Engine,
         /// Simulation, and SpectatorService wiring all performed internally. Reports completion
-        /// via <paramref name="onReady"/> / <paramref name="onFailed"/>.
+        /// via <paramref name="onReady"/> / <paramref name="onFailed"/>, which gets a
+        /// <see cref="JoinFailedException"/> once the session has stopped itself.
         ///
         /// Caller must invoke <see cref="Update"/> every frame on the returned session — it polls
         /// the spectator transport while configs are pending and drives Engine.Update after bootstrap.
@@ -783,11 +785,7 @@ namespace xpTURN.Klotho.Core
             _spectatorService.OnSpectatorStarted     += info => engine.StartSpectator(info);
             _spectatorService.OnConfirmedInputReceived += (tick, cmd) => engine.ReceiveConfirmedCommand(cmd);
             _spectatorService.OnTickConfirmed        += tick => engine.ConfirmSpectatorTick(tick);
-            _spectatorService.OnFullStateReceived    += (tick, stateData, _, _) =>
-            {
-                simulation.RestoreFromFullState(stateData);
-                engine.ResetToTick(tick);
-            };
+            _spectatorService.OnFullStateReceived    += (tick, stateData, stateHash, _) => engine.ApplySpectatorFullState(tick, stateData, stateHash);
 
             // Lifecycle observer subset — SubscribeLifecycleObserver guards on NetworkService != null,
             // so spectator path naturally subscribes only Engine-side events.
@@ -818,10 +816,12 @@ namespace xpTURN.Klotho.Core
             if (Engine == null)
             {
                 // Pre-bootstrap failure — surface to the CreateSpectator caller.
+                // The session has nothing left to wait for, and its transport is closed with it.
                 var failedCallback = _spectatorFailedCallback;
-                _spectatorFailedCallback = null;
-                _spectatorReadyCallback = null;
-                failedCallback?.Invoke(new Exception($"Spectator stopped before bootstrap: {reason}"));
+                var failure = new JoinFailedException(_spectatorService.StopReason);
+                _logger?.KWarning($"[KlothoSession] Spectator stopped before bootstrap: {reason} ({failure.Reason})");
+                Stop();
+                failedCallback?.Invoke(failure);
             }
             else if (!_stopped)
             {

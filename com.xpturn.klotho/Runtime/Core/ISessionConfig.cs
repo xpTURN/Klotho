@@ -39,7 +39,9 @@ namespace xpTURN.Klotho.Core
         int MinPlayers { get; }
 
         /// <summary>
-        /// Maximum number of spectators allowed in the session.
+        /// Maximum number of spectators allowed in the session. 0 admits none, and one past it is refused with
+        /// <c>JoinFailReason.RoomFull</c>. A peer-to-peer host counts against this value; a dedicated server counts
+        /// against <c>MaxSpectatorsPerRoom</c>, which the game sets from it.
         /// </summary>
         int MaxSpectators { get; }
 

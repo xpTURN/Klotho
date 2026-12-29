@@ -211,7 +211,7 @@ Start → load DataAsset.bytes → registry build
 
 OnBtnHost  → flow.StartHost(simCfg, sessionCfg)
              session.HostGame("Game", MaxPlayers)         ← required to activate host role
-             transport.Listen(host, port, MaxPlayers)
+             transport.Listen(host, port, MaxPlayers + MaxSpectators)
 OnBtnJoin  → guarded by _joining flag → flow.JoinP2PAsync(...)
 OnBtnReady → _hud.SetLocalReady(true); _session.SetReady(true)
 OnBtnStop  → _sessionDriver.DetachAndStop()
@@ -248,7 +248,7 @@ These are framework-level behaviors that the initial design pass missed; they ar
 | G3 | `USimulationConfig.MaxRollbackTicks < SyncCheckInterval` | `Config validation failed` on Initialize | Keep defaults (50 / 30) or lower both together |
 | G4 | `[KlothoDataAsset]` fields without `[KlothoOrder(N)]` | Baked `.bytes` is only header + AssetId (e.g. 24 bytes); other fields read as zero (e.g. `mass=0` → DivideByZeroException) | Add `[KlothoOrder(N)]` to every field, re-run `Tools > Klotho > Convert > DataAsset JsonToBytes` |
 | G5 | `OnPhaseChanged` fires only on transition (not on entry) | HUD shows blank until the next phase change | Push `session.NetworkService?.Phase` once inside `OnSessionCreated` |
-| G6 | `flow.JoinP2PAsync` cancellation doesn't unregister the LiteNetLib peer | Second click → `Peer already registered id=0` | Block re-entry with a `_joining` flag; only one join in flight at a time |
+| G6 | A second `flow.JoinP2PAsync` cancels the one in flight and closes its link | Second click → the first join ends with `OperationCanceledException` and the handshake starts over | Block re-entry with a `_joining` flag; only one join in flight at a time |
 | G7 | `AllPlayersReadyChanged(true)` fires synchronously on host but not on guest | UI flag asymmetric between peers | Don't depend on it for shared UI; derive from `SessionPhase` (Countdown/Playing implies all ready) |
 
 ---

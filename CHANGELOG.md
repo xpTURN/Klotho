@@ -1,5 +1,83 @@
 # Changelog
 
+## [0.22.0] - 2026-12-29
+
+### Changed
+
+- **A peer-to-peer host takes as many spectators as `SessionConfig.MaxSpectators` says, and none at its default of 0.**
+  Only a server counted its spectators. A peer-to-peer host took any spectator its transport had a connection left for,
+  and each one used up a player's: two spectators kept the guest of a two-player room out, and a guest that had lost
+  its link could not come back once a spectator had its place. The host now refuses a spectator past the value, and
+  `StartHostAndListen` opens the transport for `MaxPlayers + MaxSpectators` connections. **A game with peer-to-peer
+  spectators has to set `MaxSpectators`**, and one that calls `Listen` itself has to pass the sum. The message layout is
+  unchanged. The Brawler sample's Unity config now allows 4, as its server's does.
+
+### Fixed
+
+- **A spectator no longer holds every input of the match.** It kept the commands of every tick since it joined, where a
+  player drops the ones it can no longer roll back to. With small commands, that was 13 to 27 MB more after 10 minutes
+  with two to four players, and up to 600 bytes allocated a frame, as no command went back to its pool. It now drops
+  them as a player does, peer-to-peer and server-driven.
+- **A spectator finishes the full state it starts from as a player does.** One that joined a match already over was
+  never told: `OnMatchEnded` was not raised, `IsMatchEnded` stayed false and the session stayed open. One that joined a
+  match with buildings logged a static environment mismatch that was not there, and as that is logged once, a real one
+  after it was not seen. And the game's `OnFullStateApplied` was not called. A spectator now gets `OnMatchEnded` once,
+  and closes `ClientShutdownGraceMs` later as one that watched the end does; its navmesh is matched to the state's
+  buildings before the check; and a state whose hash is not the host's is logged as an error. `OnFullStateApplied` is
+  therefore called on spectators too, where there is no local player. A peer-to-peer spectator that joins right after a
+  building was placed can still log the mismatch once.
+- **`OnFrameVerified` is raised on a spectator.** It never was, and `ComponentMemoryPeakSampling` recorded nothing
+  there. It is now raised once for each tick the spectator verifies, and again for a verified tick it runs again, as on
+  a player.
+- **A host alone in its lobby can get ready after a spectator has left (peer-to-peer).** Its phase fell to `Lobby`, and
+  `SetReady` did nothing until another peer came. The same went for a connection that never joined. The host now goes
+  back to `Synchronized`, where it was before.
+- **A spectator session that fails before it starts closes its connection.** It told its caller and left the transport
+  open, with its two threads. It now stops itself first, and the game can try again from the failure callback.
+- **A spectator session that has ended lets go of its transport.** It stayed subscribed, so on a transport the game used
+  again the old session answered first: asking for another room of a server went to the first room again, and one that
+  had watched and then joined to play was taken for a spectator or refused with `RoomFull`, and never got in. The same
+  went for one whose transport did not start. A transport made for each call, as `SpectateAsync(host, …)` does, was not
+  affected.
+- **A guest that asks to reconnect before the host has noticed its link is gone gets back in (peer-to-peer).** The host
+  answered `InvalidPlayer`, and the guest gave up. The host now waits until it counts the old link as lost, in a second
+  or two as a rule, and takes the request then. Guests that lose their links together are all taken, where the transport
+  has a connection left for each. The host still refuses a request for a player whose commands go on arriving, as a
+  second instance of the game with the same credentials makes, about a second later.
+- **A Godot host fills the ticks a player left before it takes the player back (peer-to-peer).** The Godot driver runs
+  the transport ahead of the session, and a request to reconnect that came with the news of the drop was then served
+  before the host had filled the ticks lost with the link. The host's verified tick could then fall several ticks behind
+  for a couple of seconds. The host now waits for the fill in either order.
+- **Cancelling a join or a reconnect closes its connection.** The link stayed open, so a host or a server that had just
+  let the player in kept it: one that never got ready in the lobby, or one that never moved in the match and was never
+  timed out. A connection that times out, and leaving a session that is reconnecting, close theirs too. On Unity,
+  `StartHostAndListen` now cancels a join or a reconnect that is still in flight before it takes the transport. On Godot
+  it goes on until it times out, and the room stays open. A Godot game that disposes the `KlothoConnection` of a join
+  itself no longer gets `TimedOut` for it later: the `Task` of that join does not end.
+- **An app that joins a running match starts from the state meant for it.** A corrective reset the host sent out while
+  the app was still joining, or reconnecting after a restart, was taken for that state, and the app ran on an older one
+  until a resync.
+
+### Added
+
+- **A spectator is told why it was not let in.** `SpectateAsync`, and the failure callback of
+  `KlothoSession.CreateSpectator`, now give a `JoinFailedException` as a join does, with `RoomFull` when the session has
+  no spectator place left. It was a plain `Exception` that said only that the host had disconnected.
+
+### Tests
+
+- **Spectators' inputs, places and start.** 75 more dotnet test cases, 54 in `SpectatorSessionTests`, 20 in
+  `SpectatorSeatTests` and one in `HandshakeTests`: 59 fail on the code before, and the other 16 check that what already
+  works stays the same. The tests that use a peer-to-peer spectator now set `MaxSpectators`, the one that expected no
+  limit expects it, and one that expected `OnFullStateApplied` not to be called on a spectator expects one call.
+- **A transport used again after watching, and a link loss the host has not noticed.** 40 more dotnet test cases, 8 in
+  `SpectatorTransportReuseTests` and 32 in `P2PUnnoticedLinkLossTests`: 30 fail on the code before, and the other 10
+  check that what already works stays the same.
+- **Requests to reconnect in both of the orders a host runs its transport in, and connections that end early.** 104 more
+  dotnet test cases, 78 in `P2PUnnoticedLinkLossTests`, 9 in `P2PColdReconnectOwnSlotTests`, 3 in
+  `SpectatorTransportReuseTests` and 14 in the new `CancelledConnectionTests`: 61 fail on the code before, and the other
+  43 check that what already works stays the same.
+
 ## [0.21.0] - 2026-12-27
 
 ### Fixed

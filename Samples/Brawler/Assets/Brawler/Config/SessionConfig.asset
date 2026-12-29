@@ -15,7 +15,7 @@ MonoBehaviour:
   <RandomSeed>k__BackingField: 0
   <MaxPlayers>k__BackingField: 4
   <MinPlayers>k__BackingField: 2
-  <MaxSpectators>k__BackingField: 0
+  <MaxSpectators>k__BackingField: 4
   <AllowLateJoin>k__BackingField: 1
   <LateJoinDelayTicks>k__BackingField: 10
   <ReconnectTimeoutMs>k__BackingField: 60000

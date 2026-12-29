@@ -138,8 +138,8 @@ namespace xpTURN.Klotho.Unity
 
         // Unity teardown — preserve cold-start Reconnect credentials so a relaunch can attempt Reconnect.
         // saveReplay: false — process-exit must not write a replay (matches the prior teardown behavior).
-        // The driver owns the main transport's lifetime: it is kept connected across sessions and
-        // disconnected only here, on process exit.
+        // The driver owns the main transport's lifetime: it is kept connected across sessions, and the
+        // driver disconnects it only here, on process exit.
         void OnDestroy()
         {
             DetachAndStop(keepReconnectCredentials: true, saveReplay: false);

@@ -169,7 +169,8 @@ namespace xpTURN.Klotho.Core
                 long elapsed = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - _connectStartMs;
                 if (elapsed >= _connectTimeoutMs)
                 {
-                    _completed = true;
+                    // Only a link that is up is closed: the game may host a room on the transport by now.
+                    _completed = !_transport.IsConnected;
                     Dispose();
                     _logger?.KWarning($"[KlothoConnection] Connect timeout after {elapsed}ms (result={(_result != null ? "partial" : "null")}, pendingLateJoin={_pendingLateJoin != null}, pendingReconnect={_pendingReconnect != null}, pendingFullState={_pendingFullState != null})");
                     _onFailed?.Invoke(_reconnectCreds != null
@@ -180,13 +181,18 @@ namespace xpTURN.Klotho.Core
         }
 
         /// <summary>
-        /// Cancels the connection and cleans up resources.
+        /// Cancels the connection and cleans up resources. Before the connection is complete this closes the link: the host
+        /// would otherwise take the player in, and keep it. Neither callback is called.
         /// </summary>
         public void Dispose()
         {
             _transport.OnConnected -= HandleConnected;
             _transport.OnDataReceived -= HandleDataReceived;
             _transport.OnDisconnected -= HandleDisconnected;
+            if (_completed)
+                return;
+            _transport.Disconnect();
+            _completed = true;
         }
 
         private void HandleConnected()
@@ -422,6 +428,9 @@ namespace xpTURN.Klotho.Core
 
         private void HandleFullStateResponse(FullStateResponseMessage msg)
         {
+            // The state for this player comes behind the accept. One before it went out to every peer.
+            if (_pendingLateJoin == null && _pendingReconnect == null)
+                return;
             // FullStateResponseMessage.StateData is allocated as a fresh copy by the generator via ToArray(),
             // so MessageSerializer._messageCache singleton reuse has no impact (primitives + byte[] reference copy).
             _pendingFullState = (msg.Tick, msg.StateData, msg.StateHash, msg.NewestHeldTick, msg.NewestReliableSequence);

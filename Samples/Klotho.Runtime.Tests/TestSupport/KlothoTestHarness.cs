@@ -37,7 +37,7 @@ namespace xpTURN.Klotho.Helper.Tests
         // (SimulationConfig does), so a single instance would be shared across peers — a guest's
         // GameStart write-back would then land on the host's config. Default stays authored-0 so
         // existing tests see the same behaviour as before.
-        private Func<SessionConfig> _sessionConfigFactory = () => new SessionConfig();
+        private Func<SessionConfig> _sessionConfigFactory = () => new SessionConfig { MaxSpectators = 4 };
 
         private static readonly FieldInfo _gameStartTimeField = typeof(KlothoNetworkService)
             .GetField("_gameStartTime", BindingFlags.NonPublic | BindingFlags.Instance);
@@ -70,6 +70,9 @@ namespace xpTURN.Klotho.Helper.Tests
         /// and the answer.
         /// </summary>
         public bool AgeGuestPingClocks { get; set; }
+
+        // Whether the host's messages are polled ahead of its Update, as Godot does. Unity polls them inside it.
+        public bool PollsHostFirst { get; set; }
 
         public TestPeer Host => _host;
         public IReadOnlyList<TestPeer> Guests => _guests;
@@ -208,6 +211,13 @@ namespace xpTURN.Klotho.Helper.Tests
             }
         }
 
+        public void UpdateHost()
+        {
+            if (PollsHostFirst)
+                _host.Transport.PollEvents();
+            _host.NetworkService.Update();
+        }
+
         public void Tick(float deltaTime = 0.025f)
         {
             AgeGuestPings(deltaTime);
@@ -215,7 +225,7 @@ namespace xpTURN.Klotho.Helper.Tests
             // CatchingUp peers: Engine.Update internally calls NetworkService.Update — skip
             // Disconnected peers: auto-reconnect triggers on Update — skip
             if (!IsCatchingUp(_host))
-                _host.NetworkService.Update();
+                UpdateHost();
             foreach (var guest in _guests)
             {
                 if (!guest.Transport.IsConnected) continue;
@@ -240,7 +250,7 @@ namespace xpTURN.Klotho.Helper.Tests
             AgeGuestPings(deltaTime);
             TestTransport.AdvanceFrame();
             if (_host != paused && !IsCatchingUp(_host))
-                _host.NetworkService.Update();
+                UpdateHost();
             foreach (var guest in _guests)
             {
                 if (guest == paused || !guest.Transport.IsConnected) continue;
@@ -270,7 +280,7 @@ namespace xpTURN.Klotho.Helper.Tests
         {
             for (int i = 0; i < rounds; i++)
             {
-                _host.NetworkService.Update();
+                UpdateHost();
                 foreach (var guest in _guests)
                 {
                     if (!guest.Transport.IsConnected) continue;
@@ -346,7 +356,7 @@ namespace xpTURN.Klotho.Helper.Tests
         private void TickWithStalledPeer(int stallPlayerId, float deltaTime = 0.025f)
         {
             if (!IsCatchingUp(_host))
-                _host.NetworkService.Update();
+                UpdateHost();
             foreach (var guest in _guests)
             {
                 if (!guest.Transport.IsConnected) continue;
@@ -504,7 +514,7 @@ namespace xpTURN.Klotho.Helper.Tests
                 logger: _logger);
             for (int i = 0; i < 60 && peer == null && completed == null && failure == null; i++)
             {
-                _host.NetworkService.Update();
+                UpdateHost();
                 foreach (var guest in _guests)
                 {
                     if (guest.Transport.IsConnected)
@@ -580,7 +590,7 @@ namespace xpTURN.Klotho.Helper.Tests
                 logger: _logger);
             for (int i = 0; i < 60 && peer == null && completed == null && failure == null; i++)
             {
-                _host.NetworkService.Update();
+                UpdateHost();
                 foreach (var guest in _guests)
                 {
                     if (guest.Transport.IsConnected)

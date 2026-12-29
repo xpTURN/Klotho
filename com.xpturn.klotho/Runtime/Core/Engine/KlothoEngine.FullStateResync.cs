@@ -577,6 +577,22 @@ namespace xpTURN.Klotho.Core
             if (reason == ApplyReason.CorrectiveReset)
                 _lastBatchedTick = Math.Min(_lastBatchedTick, tick - 1);
 
+            bool derivativeRebuildFailed = FinishFullStateApply(tick, hashMatched, reason);
+
+            if (!hashMatched)
+                return FullStateApplyResult.HashMismatch;   // the worse signal wins and stays honest
+            return derivativeRebuildFailed
+                ? FullStateApplyResult.DerivativeRebuildFailed
+                : FullStateApplyResult.Applied;
+        }
+
+        /// <summary>
+        /// What follows a full state on every peer that has taken one, a spectator included: the match end the state
+        /// holds, the navmesh and the game's <see cref="ISimulationCallbacks.OnFullStateApplied"/>. Runs once the
+        /// engine is at the state's tick. Returns whether a peer-local derivative could not be rebuilt.
+        /// </summary>
+        private bool FinishFullStateApply(int tick, bool hashMatched, ApplyReason reason)
+        {
             // fire-forward backstop: if the restored timeline is a match-ended state
             // but OnMatchEnded never fired, fire it once. Covers a match-end Synced event lost from the
             // event ring (ring-wipe) or skipped by a forward-jump ClearAll — both recover via
@@ -671,11 +687,7 @@ namespace xpTURN.Klotho.Core
                 }
             }
 
-            if (!hashMatched)
-                return FullStateApplyResult.HashMismatch;   // the worse signal wins and stays honest
-            return derivativeRebuildFailed
-                ? FullStateApplyResult.DerivativeRebuildFailed
-                : FullStateApplyResult.Applied;
+            return derivativeRebuildFailed;
         }
 
         private readonly List<int> _participantScratch = new List<int>();
@@ -1358,8 +1370,7 @@ namespace xpTURN.Klotho.Core
             }
 
             // A command taken this tick rolls back at the end of the frame (RequestRollback), after this response. The
-            // state at the current tick is served with that rollback run first, as for a reconnect
-            // (FlushPendingRollbackBeforeFullState); the rollback drops the cached state.
+            // state at the current tick is served with that rollback run first; the rollback drops the cached state.
             FlushPendingRollback();
 
             // Reuse the serialized result for the same tick (caching)

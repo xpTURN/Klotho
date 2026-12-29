@@ -113,7 +113,7 @@ namespace xpTURN.Klotho.Network.Tests
         private class MockKlothoEngine : IKlothoEngine
         {
             public ISimulationConfig SimulationConfig { get; set; } = new SimulationConfig();
-            public ISessionConfig SessionConfig { get; set; } = new SessionConfig();
+            public ISessionConfig SessionConfig { get; set; } = new SessionConfig { MaxSpectators = 4 };
             public event Action<int, bool> OnPlayerConfigReceived;
             public T GetPlayerConfig<T>(int playerId) where T : PlayerConfigBase => null;
             public byte[] GetPlayerEntitlement(int playerId) => null;
@@ -431,6 +431,12 @@ namespace xpTURN.Klotho.Network.Tests
             return msg;
         }
 
+        // A host service without an engine keeps the default SessionConfig, which admits no spectator.
+        private static void AdmitSpectators(KlothoNetworkService hostService, int max)
+            => typeof(KlothoNetworkService)
+                .GetField("_sessionConfig", BindingFlags.NonPublic | BindingFlags.Instance)
+                .SetValue(hostService, new SessionConfig { MaxSpectators = max });
+
         private GameStartMessage MakeGameStartMessage()
         {
             var msg = new GameStartMessage
@@ -722,7 +728,7 @@ namespace xpTURN.Klotho.Network.Tests
         #region Tests 12–16: KlothoNetworkService
 
         /// <summary>
-        /// #12: MaxSpectators — no limit in current implementation, connection is accepted normally
+        /// #12: The host takes SessionConfig.MaxSpectators spectators and refuses the next one
         /// </summary>
         [Test]
         public void MaxSpectators_RejectsExcess()
@@ -732,18 +738,19 @@ namespace xpTURN.Klotho.Network.Tests
             hostService.Initialize(hostTransport, _commandFactory, _logger);
             hostTransport.Listen("localhost", 7777, 4);
             hostService.CreateRoom("test", 4);
+            AdmitSpectators(hostService, 1);
 
-            // Spectator connection
-            var spectatorTransport = new TestTransport();
-            var spectatorService = new SpectatorService();
-            spectatorService.Initialize(spectatorTransport, _commandFactory, new MockKlothoEngine(), _logger);
-            spectatorService.Connect("localhost", 7777);
+            var services = new[] { new SpectatorService(), new SpectatorService() };
+            foreach (var service in services)
+            {
+                service.Initialize(new TestTransport(), _commandFactory, new MockKlothoEngine(), _logger);
+                service.Connect("localhost", 7777);
+                hostService.Update();   // Process SpectatorJoinMessage → HandleSpectatorJoin
+                service.Update();       // Process SpectatorAcceptMessage
+            }
 
-            hostService.Update();   // Process SpectatorJoinMessage → HandleSpectatorJoin
-            spectatorService.Update(); // Process SpectatorAcceptMessage
-
-            Assert.AreEqual(SpectatorState.Synchronizing, spectatorService.State,
-                "Spectator should be accepted (no MaxSpectators limit currently enforced)");
+            Assert.AreEqual(SpectatorState.Synchronizing, services[0].State, "the first spectator is accepted");
+            Assert.AreEqual(SpectatorState.Disconnected, services[1].State, "the second is refused");
             Assert.AreEqual(1, hostService.SpectatorCount);
         }
 
@@ -759,6 +766,7 @@ namespace xpTURN.Klotho.Network.Tests
             hostService.Initialize(hostTransport, _commandFactory, _logger);
             hostTransport.Listen("localhost", 7777, 4);
             hostService.CreateRoom("test", 4);
+            AdmitSpectators(hostService, 4);
 
             // Force host to Playing phase so a spectator joining receives GameStartMessage
             typeof(KlothoNetworkService)
@@ -826,6 +834,7 @@ namespace xpTURN.Klotho.Network.Tests
             hostService.Initialize(hostTransport, _commandFactory, _logger);
             hostTransport.Listen("localhost", 7777, 4);
             hostService.CreateRoom("test", 4);
+            AdmitSpectators(hostService, 4);
 
             // Force Playing phase
             typeof(KlothoNetworkService)
@@ -840,6 +849,7 @@ namespace xpTURN.Klotho.Network.Tests
             spectatorService.Connect("localhost", 7777);
             hostService.Update();
 
+            Assert.AreEqual(1, hostService.SpectatorCount);
             Assert.AreEqual(SessionPhase.Playing, hostService.Phase,
                 "Phase must stay Playing when spectator joins during game [F-1]");
         }
@@ -855,6 +865,7 @@ namespace xpTURN.Klotho.Network.Tests
             hostService.Initialize(hostTransport, _commandFactory, _logger);
             hostTransport.Listen("localhost", 7777, 4);
             hostService.CreateRoom("test", 4);
+            AdmitSpectators(hostService, 4);
 
             var nsType = typeof(KlothoNetworkService);
             nsType.GetField("_phase", BindingFlags.NonPublic | BindingFlags.Instance)
@@ -869,6 +880,7 @@ namespace xpTURN.Klotho.Network.Tests
             spectatorService.Connect("localhost", 7777);
             hostService.Update();
 
+            Assert.AreEqual(1, hostService.SpectatorCount);
             Assert.AreEqual(SessionPhase.Countdown, hostService.Phase,
                 "Phase must stay Countdown when spectator joins during countdown [F-1]");
         }

@@ -45,6 +45,9 @@ namespace xpTURN.Klotho.Network
         // The pending start roster is reconciled from this list just before delivery — see ReconcileStartInfoRoster.
         private readonly List<SpectatorPlayerInfo> _players = new List<SpectatorPlayerInfo>();
 
+        /// <summary>Why the connection ended. Set before <see cref="OnSpectatorStopped"/>.</summary>
+        internal JoinFailReason StopReason { get; private set; } = JoinFailReason.Unknown;
+
         public SpectatorState State => _state;
         public int LatestReceivedTick => _latestReceivedTick;
         public int DelayFrames => (_latestReceivedTick >= 0 && _engine != null) ? _latestReceivedTick - _engine.CurrentTick : 0;
@@ -88,28 +91,54 @@ namespace xpTURN.Klotho.Network
             _transport = transport;
             _commandFactory = commandFactory;
             _engine = engine;
+            Attach();
+        }
+
+        // True from the start of Disconnect until Connect subscribes again.
+        private bool _lettingGo;
+
+        private void Attach()
+        {
+            Detach();
+            _lettingGo = false;
             _transport.OnConnected += HandleConnected;
             _transport.OnDataReceived += HandleDataReceived;
             _transport.OnDisconnected += HandleDisconnected;
+        }
+
+        private void Detach()
+        {
+            _transport.OnConnected -= HandleConnected;
+            _transport.OnDataReceived -= HandleDataReceived;
+            _transport.OnDisconnected -= HandleDisconnected;
         }
 
         public void SetLogger(IKLogger logger) => _logger = logger;
 
         public void Connect(string hostAddress, int port, int roomId = -1)
         {
+            Attach();
             _roomId = roomId;
             _state = SpectatorState.Connecting;
             if (!_transport.Connect(hostAddress, port))
             {
                 _logger?.KError($"[SpectatorService] Failed to start client transport for {hostAddress}:{port}");
                 _state = SpectatorState.Disconnected;
+                StopReason = JoinFailReason.TransportStartFailed;
+                Detach();
                 OnSpectatorStopped?.Invoke("Failed to start client transport");
             }
         }
 
         public void Disconnect()
         {
+            // The transport tells of the disconnect before this service lets go of it. The game may use it again: this
+            // service would then answer its connection and its messages too. Connect subscribes again, and the game may
+            // call it as it hears of the disconnect.
+            _lettingGo = true;
             _transport.Disconnect();
+            if (_lettingGo)
+                Detach();
         }
 
         public void Update()
@@ -317,9 +346,14 @@ namespace xpTURN.Klotho.Network
             }
         }
 
-        private void HandleDisconnected(DisconnectReason _)
+        private void HandleDisconnected(DisconnectReason reason)
         {
             _state = SpectatorState.Disconnected;
+            // The reason of a host that refuses the spectator rides on the disconnect packet (>= 0 = present).
+            int payload = _transport.LastDisconnectPayload;
+            StopReason = payload >= 0
+                ? JoinFailReasonExtensions.FromJoinReject((byte)payload)
+                : JoinFailReasonExtensions.FromDisconnect(reason);
             OnSpectatorStopped?.Invoke("Host disconnected");
         }
 

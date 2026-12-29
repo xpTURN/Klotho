@@ -113,6 +113,8 @@ namespace xpTURN.Klotho.Core
             }
 
             _prevSpectatorLastConfirmedTick = _spectatorLastConfirmedTick;
+
+            CleanupOldData();
         }
 
         private void FireVerifiedInputBatch()
@@ -403,6 +405,18 @@ namespace xpTURN.Klotho.Core
             DispatchTickEvents(tick, FrameState.Verified);
         }
 
+        // The state a spectator starts from, and each one the host sends it later.
+        internal void ApplySpectatorFullState(int tick, byte[] stateData, long stateHash)
+        {
+            _simulation.RestoreFromFullState(stateData);
+            long localHash = _simulation.GetStateHash();
+            bool hashMatched = localHash == stateHash;
+            if (!hashMatched)
+                _logger?.KError($"[KlothoEngine][Spectator] full state hash mismatch: tick={tick}, local=0x{localHash:X16}, remote=0x{stateHash:X16}");
+            ResetToTick(tick);
+            FinishFullStateApply(tick, hashMatched, ApplyReason.LateJoin);
+        }
+
         private void ExecuteSpectatorVerifiedTick()
         {
             var commands = _inputBuffer.GetCommandList(CurrentTick);
@@ -424,6 +438,7 @@ namespace xpTURN.Klotho.Core
             OnTickExecuted?.Invoke(executedTick);
             _viewCallbacks?.OnTickExecuted(executedTick);
             OnTickExecutedWithState?.Invoke(executedTick, FrameState.Verified);
+            OnFrameVerified?.Invoke(executedTick);
             DispatchTickEvents(executedTick, FrameState.Verified);
             _logger?.KDebug($"[Spectator] VerifiedTick: executedTick={executedTick}, frame.Tick after={_simulation.CurrentTick}");
         }
@@ -519,6 +534,7 @@ namespace xpTURN.Klotho.Core
                     DispatchSyncedEventsForTick(CurrentTick, _eventBuffer.GetEvents(CurrentTick));
 
                     _lastVerifiedTick = CurrentTick;
+                    OnFrameVerified?.Invoke(CurrentTick);
                     CurrentTick++;
                 }
 
@@ -576,6 +592,7 @@ namespace xpTURN.Klotho.Core
                     DispatchSyncedEventsForTick(CurrentTick, _eventBuffer.GetEvents(CurrentTick));
 
                     _lastVerifiedTick = CurrentTick;
+                    OnFrameVerified?.Invoke(CurrentTick);
                     CurrentTick++;
                 }
 

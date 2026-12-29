@@ -122,6 +122,7 @@ namespace xpTURN.Klotho.LiteNetLib
             {
                 _netManager?.Stop();
                 _peerMap.Clear();
+                _isConnected = false;
 
                 // Publish only after a successful Start: the field must never hold a manager that is
                 // not running, or Broadcast/PollEvents would silently drive a dead one.

@@ -290,6 +290,16 @@ namespace xpTURN.Klotho.Helper.Tests
         }
 
         /// <summary>
+        /// The link of this guest is lost and only the guest hears of it. The host goes on counting the peer, and what it
+        /// sends there reaches nobody. What this guest sent before still arrives.
+        /// </summary>
+        public void LoseLinkUnnoticed()
+        {
+            _peers[_peerId] = new TestTransport();
+            SimulateDisconnect(DisconnectReason.NetworkFailure);
+        }
+
+        /// <summary>
         /// Packet drop probability (0.0 ~ 1.0). 0 means no drops.
         /// Simulates unreliable transport: messages destined for this transport are randomly discarded.
         /// </summary>

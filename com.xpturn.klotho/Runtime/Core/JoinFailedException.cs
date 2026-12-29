@@ -5,7 +5,8 @@ namespace xpTURN.Klotho.Core
 {
     /// <summary>
     /// Thrown by KlothoConnection / KlothoConnectionAsync on the guest Connect path (normal / late join)
-    /// when the join fails. The Reason is one of <see cref="xpTURN.Klotho.Network.JoinFailReason"/>
+    /// when the join fails, and given to the failure callback of KlothoSession.CreateSpectator when a
+    /// spectator fails before its session starts. The Reason is one of <see cref="xpTURN.Klotho.Network.JoinFailReason"/>
     /// values. Game catch handlers should branch on Reason instead of parsing Message.
     /// Cancellation surfaces as OperationCanceledException, not this type.
     /// </summary>

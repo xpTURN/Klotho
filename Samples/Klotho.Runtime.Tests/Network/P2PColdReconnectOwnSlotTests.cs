@@ -74,6 +74,7 @@ namespace xpTURN.Klotho.Network.Tests
         TestPeer G2 => _h.Guests[1];
         Record _rec;
         int _seqBase;
+        bool _pollsHostFirst;
 
         [SetUp]
         public void RequireReflectedMembers()
@@ -82,6 +83,7 @@ namespace xpTURN.Klotho.Network.Tests
                          LastTransportReconnectField, LastResyncResponseTimeField, LastCorrectiveResetMsField, LastResyncFailureReportMsField,
                          SessionMagicField, ReconnectTokenField, DisconnectedPoolField })
                 Assert.IsNotNull(field, "a reflected field is missing");
+            _pollsHostFirst = false;
         }
 
         [TearDown]
@@ -229,7 +231,7 @@ namespace xpTURN.Klotho.Network.Tests
             TestTransport.Reset();
             StreamPool.Clear();
             _log = new LogCapture();
-            _h = new KlothoTestHarness(_log);
+            _h = new KlothoTestHarness(_log) { PollsHostFirst = _pollsHostFirst };
             var config = new SimulationConfig();
             config.CatchupMaxTicksPerFrame = CatchupMaxTicksPerFrame;
             if (reactiveDeEscalateStableTicks > 0)
@@ -838,40 +840,38 @@ namespace xpTURN.Klotho.Network.Tests
 
         // The late joiner, past its join tick, loses its link at frame 90 with commands in flight for ticks the host has
         // passed (link latency 3), and its new app asks in the same frame, before the host has run.
-        Outcome RunTheRequestBeforeTheFill(int g2Latency, string lateInputs, int frames)
+        Outcome RunTheRequestBeforeTheFill(int g2Latency, string lateInputs, int frames, bool pollsHostFirst)
         {
+            _pollsHostFirst = pollsHostFirst;
             var o = RunALateJoiner(dropFrame: 90, hold: 0, g2Latency, lateLatency: 3, lateInputs, cold: true, frames);
             Assert.IsNotEmpty(o.HolesBeforeTheRequest, "precondition: the host lacks the late joiner's commands below its current tick when the new app asks");
             Assert.Less(o.JoinTick, o.HolesBeforeTheRequest[0], "precondition: the slots lost lie past the join tick");
             return o;
         }
 
-        [TestCase(0)]
-        [TestCase(3)]
-        public void ARequestBeforeTheFill_LeavesNoHole(int g2Latency)
+        [Test]
+        public void ARequestBeforeTheFill_LeavesNoHole([Values(0, 3)] int g2Latency, [Values] bool pollsHostFirst)
         {
-            var o = RunTheRequestBeforeTheFill(g2Latency, "alt", frames: 600);
+            var o = RunTheRequestBeforeTheFill(g2Latency, "alt", frames: 600, pollsHostFirst);
 
             Assert.IsTrue(o.Follows, o.ToString());
             Assert.GreaterOrEqual(o.CarriedHeldTick, o.FullStateTick - 1, $"the full state's newest held tick: {o}");
         }
 
-        [TestCase(0)]
-        [TestCase(3)]
-        public void ARequestBeforeTheFill_DoesNotEndTheMatch(int g2Latency)
+        [Test]
+        public void ARequestBeforeTheFill_DoesNotEndTheMatch([Values(0, 3)] int g2Latency, [Values] bool pollsHostFirst)
         {
-            RunTheRequestBeforeTheFill(g2Latency, "alt", frames: 2700);
+            RunTheRequestBeforeTheFill(g2Latency, "alt", frames: 2700, pollsHostFirst);
 
             foreach (var peer in _h.AllPeers)
                 Assert.AreEqual(KlothoState.Running, peer.Engine.State, Describe(peer));
         }
 
         // The host ran the lost slots on a prediction of the late joiner's continuous input.
-        [TestCase(0)]
-        [TestCase(3)]
-        public void ARequestBeforeTheFill_WithContinuousInput_DoesNotResync(int g2Latency)
+        [Test]
+        public void ARequestBeforeTheFill_WithContinuousInput_DoesNotResync([Values(0, 3)] int g2Latency, [Values] bool pollsHostFirst)
         {
-            var o = RunTheRequestBeforeTheFill(g2Latency, "continuous", frames: 600);
+            var o = RunTheRequestBeforeTheFill(g2Latency, "continuous", frames: 600, pollsHostFirst);
 
             Assert.IsTrue(o.ContinuousBeforeTheHoles, "precondition: the host holds the late joiner's continuous input before the slots lost");
             Assert.AreEqual(0, o.ResyncRequests, o.ToString());
@@ -880,9 +880,9 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         [Test]
-        public void ARequestBeforeTheFill_IsHeldForAFrame_AndServedAfterTheFill()
+        public void ARequestBeforeTheFill_IsHeld_AndServedAfterTheFill([Values] bool pollsHostFirst)
         {
-            var o = RunTheRequestBeforeTheFill(g2Latency: 0, "alt", frames: 130);
+            var o = RunTheRequestBeforeTheFill(g2Latency: 0, "alt", frames: 130, pollsHostFirst);
 
             Assert.IsTrue(o.Served, "precondition: the host served the full state");
             Assert.IsFalse(o.ServedWhenTheRequestWasHandled, "the host served the full state as it took the request");
@@ -932,22 +932,23 @@ namespace xpTURN.Klotho.Network.Tests
             var transport = new TestTransport();
             transport.Connect("localhost", 7777);
             transport.Send(0, new MessageSerializer().Serialize(RequestFor(old)), DeliveryMethod.ReliableOrdered);
-            Host.NetworkService.Update();
+            _h.UpdateHost();
             Assert.IsFalse(Drain(transport).Any(m => m is ReconnectAcceptMessage || m is ReconnectRejectMessage || m is FullStateResponseMessage),
                 "precondition: the host held the request");
             return transport;
         }
 
         [Test]
-        public void AHeldRequestWhosePeerDisconnects_IsNotAccepted()
+        public void AHeldRequestWhosePeerDisconnects_IsNotAccepted([Values] bool pollsHostFirst)
         {
+            _pollsHostFirst = pollsHostFirst;
             Start();
             var old = G1;
             var transport = SendTheRequestBeforeTheFill(old);
 
             transport.Disconnect();
-            Host.NetworkService.Update();
-            Host.NetworkService.Update();
+            _h.UpdateHost();
+            _h.UpdateHost();
 
             Assert.AreEqual(1, _h.GetDisconnectedPlayerCount(), "the host gave g1's slot to the request");
             var peer = _h.ColdReconnectGuest(old, new TestTransport(), insideConnectionCallback: false, deterministicHash: true);
@@ -955,8 +956,9 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         [Test]
-        public void AHeldRequestPastTheReconnectWindow_IsRefused()
+        public void AHeldRequestPastTheReconnectWindow_IsRefused([Values] bool pollsHostFirst)
         {
+            _pollsHostFirst = pollsHostFirst;
             Start();
             var old = G1;
             var transport = SendTheRequestBeforeTheFill(old);
@@ -964,7 +966,7 @@ namespace xpTURN.Klotho.Network.Tests
             var info = pool.Single(i => i.IsActive && i.PlayerId == old.LocalPlayerId);
             info.DisconnectTimeMs -= new SessionConfig().ReconnectTimeoutMs + 1000;
 
-            Host.NetworkService.Update();
+            _h.UpdateHost();
 
             var replies = Drain(transport);
             Assert.IsFalse(replies.Any(m => m is ReconnectAcceptMessage), "the held request was accepted");

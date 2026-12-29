@@ -442,6 +442,9 @@ namespace xpTURN.Klotho.Network
             _transport.OnDataReceived -= HandleDataReceived;
             _transport.OnConnected -= HandleConnected;
             _transport.OnDisconnected -= HandleDisconnected;
+            // The server would take a request to reconnect that is on its way for a client that is gone.
+            if (_reconnectState != ReconnectState.None && _reconnectState != ReconnectState.Failed)
+                _transport.Disconnect();
 
             // Discard cold-start Reconnect credentials on graceful session end.
             // Process-shutdown paths pass keepReconnectCredentials=true so a relaunch can Reconnect.

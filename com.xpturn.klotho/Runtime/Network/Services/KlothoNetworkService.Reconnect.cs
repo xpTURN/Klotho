@@ -12,12 +12,15 @@ namespace xpTURN.Klotho.Network
         private const int DISCONNECT_INPUT_PREDICTION_LIMIT = 0; // 0 = unlimited until timeout
         private const int TRANSPORT_RECONNECT_INTERVAL_MS = 1000;
         private const int RECONNECT_REQUEST_TIMEOUT_MS = 5000;
+        // Commands a player sent before its link failed can reach the host this long after its reconnect request.
+        private const int RECONNECT_LATE_COMMAND_MS = 1000;
         private DisconnectedPlayerInfo[] _disconnectedPlayerInfoPool;
         private int _disconnectedPlayerCount;
         private ICommand _emptyCommandCache;
 
-        // Reconnect: requests the host holds for a frame (HoldReconnectRequest), one slot per player, allocated with the pool
+        // Reconnect: requests the host holds (HoldReconnectRequest), one slot per player, allocated with the pool
         private int[] _heldReconnectPeerIds;
+        private int[] _heldReconnectSinceTicks;
         private ReconnectRequestMessage[] _heldReconnectRequests;
         private int _heldReconnectCount;
 
@@ -50,6 +53,7 @@ namespace xpTURN.Klotho.Network
             _heldReconnectRequests = new ReconnectRequestMessage[maxPlayers];
             for (int i = 0; i < maxPlayers; i++)
                 _heldReconnectRequests[i] = new ReconnectRequestMessage();
+            _heldReconnectSinceTicks = new int[maxPlayers];
             _heldReconnectCount = 0;
 
             // Player ids run up to maxPlayers (TryReservePlayerSlot).
@@ -984,23 +988,28 @@ namespace xpTURN.Klotho.Network
                 _transport.Send(peerId, serialized.Data, serialized.Length, DeliveryMethod.ReliableOrdered);
         }
 
-        // A request that arrives before the host has run its disconnect fill for the player waits for the next frame. The
+        // A request that arrives before the host has run its disconnect fill for the player waits until it has. The
         // player's link may have failed while the host ran on a prediction of it, with its commands for ticks the host had
-        // passed lost on the way. In the frame between, the fill seals those slots (FillBelowTheCurrentTick) and the
-        // rollback it starts runs at the frame end, so the full state then carries the state the slots give, and its
+        // passed lost on the way. The fill seals those slots (FillBelowTheCurrentTick) and the rollback it starts runs at
+        // the frame end, so the full state then carries the state the slots give, and its
         // newest held tick is past them. Served now, the slots stay empty — an app restarted to reconnect never sends them
         // — or the peer sends commands for them other than those the host predicted, whose state it was served. The
         // request is copied: the deserialized message is a reused instance. Returns false when every slot is taken.
-        private bool HoldReconnectRequest(int peerId, ReconnectRequestMessage msg)
+        // A request of a player the host still counts as connected waits the same way, for as long as the player may have
+        // lost its link (MayHaveLostItsLink).
+        // One request waits for a player. A later one takes its place, and the peer of the earlier one is refused: an app
+        // that started again asks on a new link, and the host may not know yet that the one before is gone.
+        private bool HoldReconnectRequest(int peerId, ReconnectRequestMessage msg, int sinceTick)
         {
             if (_heldReconnectRequests == null)
                 return false;
             int slot = -1;
             for (int i = 0; i < _heldReconnectCount; i++)
             {
-                if (_heldReconnectPeerIds[i] == peerId)
+                if (_heldReconnectRequests[i].PlayerId == msg.PlayerId)
                 {
                     slot = i;
+                    SendReconnectReject(_heldReconnectPeerIds[i], 2); // Invalid player
                     break;
                 }
             }
@@ -1012,26 +1021,59 @@ namespace xpTURN.Klotho.Network
             }
             var held = _heldReconnectRequests[slot];
             _heldReconnectPeerIds[slot] = peerId;
+            _heldReconnectSinceTicks[slot] = sinceTick;
             held.SessionMagic = msg.SessionMagic;
             held.PlayerId = msg.PlayerId;
             held.DeviceId = msg.DeviceId;
             held.ReconnectToken = msg.ReconnectToken;
-            _logger?.KInformation($"[KlothoNetworkService] Reconnect request held for a frame, before the disconnect fill: peerId={peerId}, playerId={msg.PlayerId}");
             return true;
         }
 
         // At the head of Update: each held request is handled again from the start, so a request whose player timed out or
-        // left in the meantime is refused. The rollback the fill started is flushed first, for a caller that runs this
-        // service without the engine; at the frame end it already ran.
+        // left in the meantime is refused.
         private void HandleHeldReconnectRequests()
         {
-            int count = _heldReconnectCount;
-            if (count == 0)
+            if (_heldReconnectCount == 0)
                 return;
-            _heldReconnectCount = 0;
-            (_engine as KlothoEngine)?.FlushPendingRollbackBeforeFullState();
-            for (int i = 0; i < count; i++)
-                HandleReconnectRequest(_heldReconnectPeerIds[i], _heldReconnectRequests[i], holdBeforeTheFill: false);
+            // Each is taken out as it is handled, and one that has to wait longer goes behind the others.
+            for (int left = _heldReconnectCount; left > 0 && _heldReconnectCount > 0; left--)
+            {
+                int peerId = _heldReconnectPeerIds[0];
+                var request = _heldReconnectRequests[0];
+                int sinceTick = _heldReconnectSinceTicks[0];
+                DropHeldReconnectRequest(peerId);
+                HandleReconnectRequest(peerId, request, sinceTick);
+            }
+        }
+
+        private bool IsReconnectRequestHeld(int peerId)
+        {
+            for (int i = 0; i < _heldReconnectCount; i++)
+            {
+                if (_heldReconnectPeerIds[i] == peerId)
+                    return true;
+            }
+            return false;
+        }
+
+        // Whether the link of a player the host counts as connected on another peer may be gone without the host having
+        // noticed: no command of the player has arrived since its request but those that can have been on their way. The
+        // quorum-miss watchdog or the transport then counts it as disconnected, and the request is accepted. A player whose
+        // commands go on arriving has its link, and the request is another instance's, with the same credentials.
+        private bool MayHaveLostItsLink(int playerId, int requestTick)
+        {
+            if (Phase != SessionPhase.Playing || _engine == null || _simConfig == null || _engine.State.IsEnded())
+                return false;
+            int currentTick = _engine.CurrentTick;
+            int heardAfterRequest = currentTick - requestTick - TicksSinceCommandHeard(playerId, currentTick);
+            if (heardAfterRequest > RECONNECT_LATE_COMMAND_MS / System.Math.Max(1, _simConfig.TickIntervalMs))
+                return false;
+            foreach (var kvp in _peerToPlayer)
+            {
+                if (kvp.Value == playerId)
+                    return true;
+            }
+            return false;
         }
 
         // A peer whose link fails while its request is held is not accepted.
@@ -1046,6 +1088,7 @@ namespace xpTURN.Klotho.Network
                 {
                     _heldReconnectPeerIds[j - 1] = _heldReconnectPeerIds[j];
                     _heldReconnectRequests[j - 1] = _heldReconnectRequests[j];
+                    _heldReconnectSinceTicks[j - 1] = _heldReconnectSinceTicks[j];
                 }
                 _heldReconnectCount--;
                 _heldReconnectRequests[_heldReconnectCount] = dropped;
@@ -1053,8 +1096,11 @@ namespace xpTURN.Klotho.Network
             }
         }
 
-        private void HandleReconnectRequest(int peerId, ReconnectRequestMessage msg, bool holdBeforeTheFill = true)
+        // `heldSinceTick` is the host tick a held request arrived at, -1 for one that arrives now.
+        private void HandleReconnectRequest(int peerId, ReconnectRequestMessage msg, int heldSinceTick = -1)
         {
+            int requestTick = heldSinceTick >= 0 ? heldSinceTick : _engine?.CurrentTick ?? 0;
+
             // 1. Validate magic
             if (msg.SessionMagic != _sessionMagic)
             {
@@ -1075,6 +1121,12 @@ namespace xpTURN.Klotho.Network
             var info = FindDisconnectedInfo(msg.PlayerId);
             if (info == null)
             {
+                if (MayHaveLostItsLink(msg.PlayerId, requestTick) && HoldReconnectRequest(peerId, msg, requestTick))
+                {
+                    if (heldSinceTick < 0)
+                        _logger?.KInformation($"[KlothoNetworkService] Reconnect request held, the player still counts as connected: peerId={peerId}, playerId={msg.PlayerId}");
+                    return;
+                }
                 SendReconnectReject(peerId, 2); // Invalid player
                 return;
             }
@@ -1094,9 +1146,14 @@ namespace xpTURN.Klotho.Network
                 return;
             }
 
-            // 3.7. Before the disconnect fill has run for the player, wait for the next frame (HoldReconnectRequest)
-            if (holdBeforeTheFill && info.PredictedTickCount == 0 && HoldReconnectRequest(peerId, msg))
+            // 3.7. Before the disconnect fill has run for the player, wait (HoldReconnectRequest). The transport may tell of
+            // the drop ahead of Update, and a held request is then handled before the fill of that frame.
+            if (info.PredictedTickCount == 0 && HoldReconnectRequest(peerId, msg, requestTick))
+            {
+                if (heldSinceTick < 0)
+                    _logger?.KInformation($"[KlothoNetworkService] Reconnect request held until the disconnect fill: peerId={peerId}, playerId={msg.PlayerId}");
                 return;
+            }
 
             // 4. Clean up stale peerId
             int stalePeerId = -1;
@@ -1218,6 +1275,7 @@ namespace xpTURN.Klotho.Network
             //   - _peerToPlayer: registered players (incl. just-reconnected one above)
             //   - _peerSyncStates: mid-handshake peers (cold-start sync / LateJoin sync)
             //   - _spectators: registered spectators (no _peerToPlayer entry by design)
+            //   - held reconnect requests: another player's, waiting for its answer
             //
             // NOTE: _pendingPeers is intentionally NOT a keep collection. Zombie port-retry
             // peers also occupy _pendingPeers (they never deliver app data, so the Remove
@@ -1245,6 +1303,7 @@ namespace xpTURN.Klotho.Network
                 if (connectedPeerId == peerId) continue;
                 if (_peerToPlayer.ContainsKey(connectedPeerId)) continue;
                 if (_peerSyncStates.ContainsKey(connectedPeerId)) continue;
+                if (IsReconnectRequestHeld(connectedPeerId)) continue;
                 bool isSpectator = false;
                 for (int i = 0; i < _spectators.Count; i++)
                 {

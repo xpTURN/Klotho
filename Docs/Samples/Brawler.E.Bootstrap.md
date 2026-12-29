@@ -434,7 +434,7 @@ private void StartHost()
     // 3) Transport listen — host-specific. Early-return on bind failure.
     if (!_transport.Listen(_brawlerSettings._hostAddress,
                            _brawlerSettings._port,
-                           _sessionConfig.MaxPlayers))
+                           _sessionConfig.MaxPlayers + _sessionConfig.MaxSpectators))
     {
         _logger?.ZLogError($"[Brawler] Failed to host on port {_brawlerSettings._port}");
         StopGame();

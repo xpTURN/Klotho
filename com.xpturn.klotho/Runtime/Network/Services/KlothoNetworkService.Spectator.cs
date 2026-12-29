@@ -15,6 +15,13 @@ namespace xpTURN.Klotho.Network
         {
             if (!IsHost) return;
 
+            if (_spectators.Count >= _sessionConfig.MaxSpectators)
+            {
+                _logger?.KWarning($"[KlothoNetworkService][HandleSpectatorJoin] Spectator rejected: peerId={peerId}, count={_spectators.Count}, SessionConfig.MaxSpectators={_sessionConfig.MaxSpectators}");
+                DisconnectWithReason(peerId, JoinFailReason.RoomFull.ToWireCode());
+                return;
+            }
+
             var spectator = new SpectatorInfo { SpectatorId = _nextSpectatorId--, PeerId = peerId };
 
             int snapshotTick = _engine?.LastVerifiedTick ?? -1;

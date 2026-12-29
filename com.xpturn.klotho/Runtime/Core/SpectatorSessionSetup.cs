@@ -12,6 +12,7 @@ namespace xpTURN.Klotho.Core
     public readonly struct SpectatorCallbacks
     {
         public readonly ISimulationCallbacks Simulation;
+        /// <summary>Can be null: no view callback is called on a spectator.</summary>
         public readonly IViewCallbacks View;
 
         public SpectatorCallbacks(ISimulationCallbacks simulation, IViewCallbacks view)

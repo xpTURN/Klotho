@@ -136,7 +136,7 @@ namespace xpTURN.Klotho.Network.Tests
             var config = new SimulationConfig();
             config.CatchupMaxTicksPerFrame = CatchupMaxTicksPerFrame;
             _h.WithSimulationConfig(config);
-            _h.WithSessionConfig(() => new SessionConfig { LateJoinDelayTicks = LongJoinDelayTicks });
+            _h.WithSessionConfig(() => new SessionConfig { LateJoinDelayTicks = LongJoinDelayTicks, MaxSpectators = 4 });
             _h.CreateHost(4);
             _h.AddGuest();
             _h.AddGuest();

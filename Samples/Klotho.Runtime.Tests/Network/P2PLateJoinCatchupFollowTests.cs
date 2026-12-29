@@ -143,7 +143,7 @@ namespace xpTURN.Klotho.Network.Tests
             _log = new LogCapture();
             _h = new KlothoTestHarness(_log);
             _h.WithSimulationConfig(new SimulationConfig { CatchupMaxTicksPerFrame = catchupMaxTicksPerFrame, QuorumMissDropTicks = quorumMissDropTicks });
-            _h.WithSessionConfig(() => new SessionConfig { LateJoinDelayTicks = joinDelayTicks });
+            _h.WithSessionConfig(() => new SessionConfig { LateJoinDelayTicks = joinDelayTicks, MaxSpectators = 4 });
             if (tracking)
                 _h.WithParticipantTracking();
             _h.CreateHost(4);

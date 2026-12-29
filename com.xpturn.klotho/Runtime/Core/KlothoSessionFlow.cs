@@ -75,7 +75,8 @@ namespace xpTURN.Klotho.Core
         /// Creates a host session, activates the host role, and starts listening — in the correct order,
         /// with automatic teardown on any failure after the session is created. Folds the StartHost +
         /// HostGame + Transport.Listen sequence into a single entry point so callers never orphan a
-        /// half-started session.
+        /// half-started session. A join or a reconnect of this flow that is still in flight is cancelled first: the
+        /// room takes its transport.
         ///
         /// Outcomes:
         ///   • success            → returns the running session.
@@ -93,11 +94,12 @@ namespace xpTURN.Klotho.Core
             if (_setup.Transport == null)
                 throw new InvalidOperationException("KlothoFlowSetup.Transport is required for StartHostAndListen.");
 
+            CancelConnect();
             var session = StartHost(simulationConfig, sessionConfig);
             try
             {
                 session.HostGame(roomName, sessionConfig.MaxPlayers);
-                if (!_setup.Transport.Listen(address, port, sessionConfig.MaxPlayers))
+                if (!_setup.Transport.Listen(address, port, sessionConfig.MaxPlayers + sessionConfig.MaxSpectators))
                 {
                     _setup.Logger?.KError($"Host listen failed on {address}:{port} — tearing down session.");
                     session.Stop();

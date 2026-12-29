@@ -1034,6 +1034,9 @@ namespace xpTURN.Klotho.Network
                 _transport.OnPeerDisconnected -= HandlePeerDisconnected;
                 _transport.OnConnected -= HandleConnected;
                 _transport.OnDisconnected -= HandleDisconnected;
+                // The host would take a request to reconnect that is on its way, or that it holds, for a guest that is gone.
+                if (IsReconnecting)
+                    _transport.Disconnect();
             }
 
             // Discard cold-start Reconnect credentials on graceful session end.
@@ -2089,6 +2092,9 @@ namespace xpTURN.Klotho.Network
         {
             // A guest a guard has disconnected is ignored until its disconnect arrives (GuardDisconnect).
             if (IsHost && fromPeerId != -1 && _guardDisconnectedPeers.Contains(fromPeerId))
+                return;
+            // Nor is a command a guest's game sends while its request to reconnect waits: the peer has no player yet.
+            if (IsHost && fromPeerId != -1 && IsReconnectRequestHeld(fromPeerId))
                 return;
 
             var cmdSpan = msg.CommandDataSpan;

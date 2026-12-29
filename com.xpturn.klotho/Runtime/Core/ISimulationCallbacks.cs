@@ -40,7 +40,7 @@ namespace xpTURN.Klotho.Core
 
         /// <summary>
         /// Called after a received full state has been applied locally (late join /
-        /// corrective reset) — the frame now holds the restored world. Use this to rebuild
+        /// corrective reset / the state a spectator starts from) — the frame now holds the restored world. Use this to rebuild
         /// peer-local derivatives that live outside the state hash (for example: rebake
         /// the navmesh from restored building components so the nav fingerprint matches).
         /// Default no-op (default interface method) — existing implementations unaffected.

@@ -351,14 +351,15 @@ namespace xpTURN.Klotho.Network.Tests
             CollectionAssert.AreEqual(new byte[] { 5 }, spectator.Game.Joined[0].Entitlement, "what the game read for the player");
         }
 
-        // The game's other callbacks stay off a spectator, which starts no world, sends no input and applies no resync.
+        // The game's other callbacks stay off a spectator, which starts no world and sends no input. It takes one full
+        // state, the one it starts from.
         [Test]
         public void NothingElseIsCalledOnTheSpectatorsGame([Values(NetworkMode.P2P, NetworkMode.ServerDriven)] NetworkMode mode)
         {
             var spectator = WatchAMatchAPlayerJoins(mode, WatchingAlready);
             Frames(60);
 
-            Assert.AreEqual((0, 0, 0, 0), (spectator.Game.WorldsInitialized, spectator.Game.Polls, spectator.Game.StatesApplied, spectator.Game.ViewCalls),
+            Assert.AreEqual((0, 0, 1, 0), (spectator.Game.WorldsInitialized, spectator.Game.Polls, spectator.Game.StatesApplied, spectator.Game.ViewCalls),
                 "OnInitializeWorld, OnPollInput, OnFullStateApplied, the view callbacks");
         }
 

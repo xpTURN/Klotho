@@ -370,7 +370,8 @@ namespace xpTURN.Klotho.Network
             _deferredFullStateRequests.Remove(peerId);
             _probeServeState.Remove(peerId);
 
-            if (_peerToPlayer.TryGetValue(peerId, out int playerId))
+            bool wasPlayer = _peerToPlayer.TryGetValue(peerId, out int playerId);
+            if (wasPlayer)
             {
                 var player = FindPlayerById(playerId);
                 if (player != null)
@@ -512,6 +513,12 @@ namespace xpTURN.Klotho.Network
                 {
                     // Skip — see above. Countdown is also skipped: a lobby-leave re-eval may have
                     // just called StartGame() above, and resetting Phase here would revert it.
+                }
+                else if (IsHost && !wasPlayer && (Phase == SessionPhase.Syncing || Phase == SessionPhase.Synchronized))
+                {
+                    // A spectator, refused or leaving, or a connection that never joined: the host is as it was before
+                    // the peer came, and can still get ready.
+                    Phase = SessionPhase.Synchronized;
                 }
                 else
                 {

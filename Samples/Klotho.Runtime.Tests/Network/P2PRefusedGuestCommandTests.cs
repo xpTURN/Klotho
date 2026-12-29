@@ -110,7 +110,7 @@ namespace xpTURN.Klotho.Network.Tests
             if (!standsIn)
                 config.QuorumMissDropTicks = 0;
             _h.WithSimulationConfig(config);
-            _h.WithSessionConfig(() => new SessionConfig { LateJoinDelayTicks = 120 });
+            _h.WithSessionConfig(() => new SessionConfig { LateJoinDelayTicks = 120, MaxSpectators = 4 });
             _h.WithParticipantTracking(trackReliableCommands: true);
             _h.CreateHost(4);
             _h.AddGuest();
