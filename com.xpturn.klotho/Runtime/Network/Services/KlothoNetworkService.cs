@@ -63,8 +63,8 @@ namespace xpTURN.Klotho.Network
         // the disconnected one, so PeerSyncStates lookup misses. P2P does not consume this field;
         // KlothoNetworkService's Reconnect path does not currently set RecommendedExtraDelay.
         public int LastAvgRtt;
-        // True when this entry was added by the quorum-miss watchdog before transport-level
-        // detection. Cleared once transport disconnect confirms or real input arrival rolls back.
+        // True when this entry was added by the quorum-miss watchdog or the stand-in limit (PresumeDropped) before
+        // transport-level detection. Cleared once transport disconnect confirms or real input arrival rolls back.
         public bool IsPresumedDrop;
         // True from a transport-reported drop until the first fill of the player's slots has been sent: the
         // Disconnected notification goes out after it (InjectDisconnectedPlayerInputs).
@@ -115,9 +115,16 @@ namespace xpTURN.Klotho.Network
 
         /// <summary>
         /// An in-session resync. The peer sends its own commands from <see cref="JoinTick"/> on, so the host stands in
-        /// for it below that tick only.
+        /// for it below that tick only. Not set for a peer that asked for the state before its catch-up had ended: it has
+        /// sent none, and the host goes on standing in for it.
         /// </summary>
         public bool IsInSessionResync;
+
+        /// <summary>
+        /// The full state answers a request of the peer. The host holds a further request until the peer's
+        /// CatchupCompleteMessage has arrived.
+        /// </summary>
+        public bool AnswersRequest;
 
         /// <summary>
         /// The peer's CatchupCompleteMessage has arrived. The catch-up does not complete before it, and
@@ -126,6 +133,11 @@ namespace xpTURN.Klotho.Network
         /// </summary>
         public bool CompletionReceived;
         public int FirstOwnTick;
+
+        /// <summary>
+        /// The newest tick at which a stand-in pass found the player presumed dropped.
+        /// </summary>
+        public int LastPresumedTick;
     }
 
     /// <summary>
@@ -146,6 +158,18 @@ namespace xpTURN.Klotho.Network
         // AwaitingValidation state, while CountPendingHandshakes still counts it toward capacity. P2P
         // leaves it false (validation there is synchronous, so it never parks).
         public bool AwaitingValidation;
+        // A late join whose handshake ended before the match ran, or on a server one whose validation ended later than its
+        // handshake. The host or server completes it once the match runs (CompleteHeldLateJoins); until then CountPendingHandshakes counts it toward capacity.
+        public bool HeldForStart;
+        // The Attempt of the first notice (HELD_JOIN_NOTICE_MS) that went to a held peer once the match ran, 0 before, and
+        // whether the peer has answered that one or a later one. One whose link or app is gone does not, and takes no id.
+        public int StartNotice;
+        public bool AnsweredStartNotice;
+        // What the validator answered for a late join.
+        public bool ValidatorRan;
+        public string Account;
+        public string DisplayName;
+        public byte[] Entitlement;
 
         public void GetBestSample(out int rtt, out long offset)
         {
@@ -165,8 +189,19 @@ namespace xpTURN.Klotho.Network
     /// </summary>
     public partial class KlothoNetworkService : IKlothoNetworkService, IOwnCommandLimit
     {
-        private const int NUM_SYNC_PACKETS = 5;
+        internal const int NUM_SYNC_PACKETS = 5;
         private const int SYNC_TIMEOUT_MS = 5000;
+        // How often the host or server tells a peer that it holds its join. Each time restarts the peer's own wait
+        // (KlothoConnection.HandleSyncRequest), so a connect timeout longer than this outlasts any countdown.
+        internal const int HELD_JOIN_NOTICE_MS = 2000;
+        // The sequence of the request that tells it so. The one between it and the samples is what a host, or a server of an
+        // earlier version, repeats after a join has failed on it: that one restarts no wait.
+        internal const int HELD_JOIN_SEQUENCE = NUM_SYNC_PACKETS + 1;
+        // How long after the start a held join waits for the guests that have not started.
+        private const int GUEST_START_WAIT_MS = 1000;
+        // How long the start waits for a peer, counted from its connection, and for all of them, counted from when every
+        // player is ready. A handshake takes about seven round trips.
+        private const int START_HANDSHAKE_WAIT_MS = 10000;
         private const int PING_INTERVAL_MS = 1000;
 
         private IKLogger _logger;
@@ -190,6 +225,8 @@ namespace xpTURN.Klotho.Network
         private readonly HashSet<int> _inboundDropWarnedPeers = new HashSet<int>();
         private readonly HashSet<int> _guardDisconnectedPeers = new HashSet<int>();
         private readonly Dictionary<int, long> _peerConnectedAtMs = new Dictionary<int, long>();
+        // Host: since when every player is ready and there are enough of them, or 0 (StartGameWhenReady).
+        private long _allReadySinceMs;
         private readonly List<int> _zombieScanSnapshot = new List<int>();
         private readonly List<SpectatorInfo> _spectators = new List<SpectatorInfo>();
         private int _nextSpectatorId = -1;
@@ -245,6 +282,8 @@ namespace xpTURN.Klotho.Network
 
         // Guest: what reached the transport between the connection's completion and this service.
         private List<(int peerId, byte[] data)> _heldByConnection;
+        // Guest: how the link was lost before this service was made. The first Update handles it.
+        private DisconnectReason? _linkLostByConnection;
 
         // Cached list (GC avoidance)
         private readonly List<(int tick, int playerId)> _hashKeysToRemoveCache = new List<(int tick, int playerId)>();
@@ -502,6 +541,7 @@ namespace xpTURN.Klotho.Network
                     // Guests do not use these counters (host-only) but the reset is harmless and keeps
                     // setter semantics symmetric with the SD ServerNetworkService.
                     _gameStarted = false;
+                    _allReadySinceMs = 0;
                     _assignedPlayerIdCount = 0;
                     _nextPlayerId = 1;
 
@@ -702,7 +742,8 @@ namespace xpTURN.Klotho.Network
         {
             if (!_propagateOriginalTickets || _propagatedTicketVerifier == null || string.IsNullOrEmpty(originalTicket))
                 return;
-            var outcome = _propagatedTicketVerifier.ReverifyPropagatedTicket(originalTicket);
+            if (!TryReverifyTicket(originalTicket, out var outcome))
+                return;
             if (!outcome.Accepted)
             {
                 _logger?.KError($"[KlothoNetworkService] Propagated ticket re-verification FAILED for playerId={playerId} — host-forged identity (match integrity violated). Keeping host-relayed value; trusted entitlement data rejected.");
@@ -718,6 +759,23 @@ namespace xpTURN.Klotho.Network
             // signature check above fails: there is no trusted entitlement to fall back to, and the missing
             // seed surfaces as a desync rather than a silent default.
             entitlement = outcome.Entitlement;
+        }
+
+        // A throw is taken as a ticket that does not verify: out of the transport's poll it would cost this peer the messages
+        // behind the one with the ticket.
+        private bool TryReverifyTicket(string ticket, out IdentityValidationOutcome outcome)
+        {
+            try
+            {
+                outcome = _propagatedTicketVerifier.ReverifyPropagatedTicket(ticket);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logger?.KError($"[KlothoNetworkService] The ticket verifier threw — the ticket is taken as one that does not verify: {ex}");
+                outcome = default;
+                return false;
+            }
         }
 
         /// <summary>
@@ -742,8 +800,7 @@ namespace xpTURN.Klotho.Network
             entitlement = null;
             if (_propagateOriginalTickets && _propagatedTicketVerifier != null && !string.IsNullOrEmpty(_localIdentityTicket))
             {
-                var entOutcome = _propagatedTicketVerifier.ReverifyPropagatedTicket(_localIdentityTicket);
-                if (entOutcome.Accepted)
+                if (TryReverifyTicket(_localIdentityTicket, out var entOutcome) && entOutcome.Accepted)
                     entitlement = entOutcome.Entitlement;
             }
 
@@ -778,11 +835,31 @@ namespace xpTURN.Klotho.Network
             }
         }
 
+        // A throw of the game's validator refuses the join: out of the transport's poll it would cost the host the messages
+        // behind this one, and with them everyone the match.
+        private bool TryValidateIdentityP2P(int peerId, bool isLateJoin, out bool validatorRan, out string account, out string displayName, out byte[] entitlement)
+        {
+            try
+            {
+                return ValidateIdentityP2P(peerId, isLateJoin, out validatorRan, out account, out displayName, out entitlement);
+            }
+            catch (Exception ex)
+            {
+                _logger?.KError($"[KlothoNetworkService] The identity validator threw: peer={peerId}, rejecting: {ex}");
+                DisconnectWithReason(peerId, JoinFailReason.IdentityValidationFailed.ToWireCode());
+                _peerSyncStates.Remove(peerId);
+                validatorRan = true;
+                account = displayName = string.Empty;
+                entitlement = null;
+                return false;
+            }
+        }
+
         // Runs the validation hook for an incoming P2P guest. P2P is offline and synchronous, so there is
         // no pending queue or drain. Returns true to proceed (validatorRan + resolved validated identity
         // out-params); false if the peer was rejected (disconnect sent, sync state removed) and the caller
         // must return.
-        private bool TryValidateIdentityP2P(int peerId, bool isLateJoin, out bool validatorRan, out string account, out string displayName, out byte[] entitlement)
+        private bool ValidateIdentityP2P(int peerId, bool isLateJoin, out bool validatorRan, out string account, out string displayName, out byte[] entitlement)
         {
             validatorRan = false;
             account = string.Empty;
@@ -839,8 +916,7 @@ namespace xpTURN.Klotho.Network
                 // entitlements are off or the ticket is identity-only.
                 if (_propagateOriginalTickets && _propagatedTicketVerifier != null && !string.IsNullOrEmpty(ticket))
                 {
-                    var entOutcome = _propagatedTicketVerifier.ReverifyPropagatedTicket(ticket);
-                    entitlement = entOutcome.Accepted ? entOutcome.Entitlement : outcome.Entitlement;
+                    entitlement = TryReverifyTicket(ticket, out var entOutcome) && entOutcome.Accepted ? entOutcome.Entitlement : outcome.Entitlement;
                 }
                 else
                 {
@@ -870,20 +946,35 @@ namespace xpTURN.Klotho.Network
             if (IsHost || _reconnectCredentialsStore == null || _transport == null)
                 return;
 
-            var creds = new PersistedReconnectCredentials
+            // The match does not depend on the credentials: a throw of the game's store, or of its device id provider, is contained.
+            try
             {
-                RemoteAddress = _transport.RemoteAddress,
-                RemotePort = _transport.RemotePort,
-                SessionMagic = _sessionMagic,
-                ReconnectToken = _reconnectToken,
-                LocalPlayerId = LocalPlayerId,
-                SavedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                ReconnectTimeoutMs = _sessionConfig.ReconnectTimeoutMs,
-                RoomName = RoomName,
-                AppVersion = _appVersion,
-                DeviceId = GetDeviceId(),
-            };
-            _reconnectCredentialsStore.Save(creds);
+                var creds = new PersistedReconnectCredentials
+                {
+                    RemoteAddress = _transport.RemoteAddress,
+                    RemotePort = _transport.RemotePort,
+                    SessionMagic = _sessionMagic,
+                    ReconnectToken = _reconnectToken,
+                    LocalPlayerId = LocalPlayerId,
+                    SavedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    ReconnectTimeoutMs = _sessionConfig.ReconnectTimeoutMs,
+                    RoomName = RoomName,
+                    AppVersion = _appVersion,
+                    DeviceId = GetDeviceId(),
+                };
+                _reconnectCredentialsStore.Save(creds);
+                _credentialsAreAnothers = false;
+            }
+            catch (Exception ex)
+            {
+                _logger?.KError($"[KlothoNetworkService] The credentials were not saved — a restarted app may not be able to reconnect: {ex}");
+            }
+        }
+
+        private void ClearReconnectCredentials()
+        {
+            try { _reconnectCredentialsStore?.Clear(); }
+            catch (Exception ex) { _logger?.KError($"[KlothoNetworkService] The credentials were not cleared: {ex}"); }
         }
 
         /// <summary>
@@ -935,6 +1026,7 @@ namespace xpTURN.Klotho.Network
             }
 
             _heldByConnection = result.TakeHeld();
+            _linkLostByConnection = result.LostLink;
 
             // Wire up network events (same as Initialize)
             _transport.OnDataReceived += HandleDataReceived;
@@ -1041,8 +1133,8 @@ namespace xpTURN.Klotho.Network
 
             // Discard cold-start Reconnect credentials on graceful session end.
             // Process-shutdown paths pass keepReconnectCredentials=true so a relaunch can Reconnect.
-            if (!keepReconnectCredentials)
-                _reconnectCredentialsStore?.Clear();
+            if (!keepReconnectCredentials && !_credentialsAreAnothers)
+                ClearReconnectCredentials();
 
             int prevCount = _players.Count;
             bool prevReady = AllPlayersReady;
@@ -1079,6 +1171,9 @@ namespace xpTURN.Klotho.Network
             _peerClaimedDisplayNames.Clear();
             _peerTickets.Clear();
             _peerSyncStates.Clear();
+            _pendingPeers.Clear();
+            _peerConnectedAtMs.Clear();
+            _lateJoinCatchups.Clear();
             _syncHashes.Clear();
             _heldSyncHashMismatches.Clear();
             _syncHashFloorByPlayer.Clear();
@@ -1091,6 +1186,7 @@ namespace xpTURN.Klotho.Network
             _expectingResyncFullState = false;
             (_engine as KlothoEngine)?.EndResyncWait();
             _heldByConnection = null;
+            _linkLostByConnection = null;
             _gameStartTime = 0;
 
             // Explicit reset (the Phase setter also handles Disconnected — kept as defensive redundancy).
@@ -1104,9 +1200,15 @@ namespace xpTURN.Klotho.Network
 
         public void SetReady(bool ready)
         {
-            // Ready is only allowed once handshake has completed
-            if (Phase != SessionPhase.Synchronized)
+            // The host is in its room whatever the handshakes of others do: its ready counts, and the start waits for them
+            // (StartGameWhenReady).
+            if (Phase != SessionPhase.Synchronized && !(IsHost && Phase == SessionPhase.Syncing))
+            {
+                // Once the match starts a press changes nothing and is not worth a line.
+                if (Phase != SessionPhase.Countdown && Phase != SessionPhase.Playing)
+                    _logger?.KWarning($"[KlothoNetworkService][SetReady] Ignored in this phase: ready={ready}, phase={Phase}");
                 return;
+            }
 
             // Broadcast ready state
             var engineForFp = _engine as KlothoEngine;
@@ -1174,6 +1276,41 @@ namespace xpTURN.Klotho.Network
             }
         }
 
+        // What the entitlement guard leaves of a player's selection. False: this peer drops it.
+        internal bool PassesEntitlementGuard(int playerId, ref Core.PlayerConfigBase config)
+        {
+            if (_entitlementGuard == null)
+                return true;
+
+            // A throw drops the config, as a reject does.
+            PlayerConfigVerdict verdict;
+            try { verdict = _entitlementGuard.Check(playerId, FindPlayerById(playerId)?.Entitlement, config); }
+            catch (Exception ex)
+            {
+                _logger?.KError($"[KlothoNetworkService] The entitlement guard threw for playerId={playerId} — its PlayerConfig is dropped (no apply/relay): {ex}");
+                return false;
+            }
+            if (verdict.Kind == PlayerConfigVerdictKind.Reject)
+            {
+                // Post-join reject (strict-policy-only): drop locally and DO NOT relay — no peer
+                // receives it, so every peer falls back to the default for this player (consistent).
+                _logger?.KWarning($"[KlothoNetworkService] PlayerConfig rejected by entitlement guard: playerId={playerId} — dropped (no apply/relay).");
+                return false;
+            }
+            if (verdict.Kind == PlayerConfigVerdictKind.Clamp && verdict.Replacement == null)
+            {
+                // Fail-closed: a Clamp verdict with no replacement cannot be applied. Drop locally and
+                // DO NOT relay (mirrors Reject) instead of relaying the un-clamped client original, so a
+                // guard meant to restrict an over-privileged selection never fails open. Every peer runs
+                // the same deterministic guard and reaches the same drop, so all fall back to the default.
+                _logger?.KWarning($"[KlothoNetworkService] PlayerConfig clamp with null replacement: playerId={playerId} — dropped (no apply/relay).");
+                return false;
+            }
+            if (verdict.Kind == PlayerConfigVerdictKind.Clamp)
+                config = verdict.Replacement; // applied to the engine only; msg stays raw for relay
+            return true;
+        }
+
         // peerId is the sender's peer when the message arrived over the wire, or -1 for the host's own
         // config sent through SendPlayerConfig. It drives the per-peer entitlement clamp and the anti-spoof
         // binding below.
@@ -1225,28 +1362,8 @@ namespace xpTURN.Klotho.Network
             // msg untouched: the host relays the raw config and each peer clamps locally. Clamping before
             // relay would make the seed host-authored and clamp it twice on guests.
             var effective = configMsg;
-            if (_entitlementGuard != null)
-            {
-                var verdict = _entitlementGuard.Check(resolvedPlayerId, FindPlayerById(resolvedPlayerId)?.Entitlement, configMsg);
-                if (verdict.Kind == PlayerConfigVerdictKind.Reject)
-                {
-                    // Post-join reject (strict-policy-only): drop locally and DO NOT relay — no peer
-                    // receives it, so every peer falls back to the default for this player (consistent).
-                    _logger?.KWarning($"[KlothoNetworkService] PlayerConfig rejected by entitlement guard: playerId={resolvedPlayerId} — dropped (no apply/relay).");
-                    return;
-                }
-                if (verdict.Kind == PlayerConfigVerdictKind.Clamp && verdict.Replacement == null)
-                {
-                    // Fail-closed: a Clamp verdict with no replacement cannot be applied. Drop locally and
-                    // DO NOT relay (mirrors Reject) instead of relaying the un-clamped client original, so a
-                    // guard meant to restrict an over-privileged selection never fails open. Every peer runs
-                    // the same deterministic guard and reaches the same drop, so all fall back to the default.
-                    _logger?.KWarning($"[KlothoNetworkService] PlayerConfig clamp with null replacement: playerId={resolvedPlayerId} — dropped (no apply/relay).");
-                    return;
-                }
-                if (verdict.Kind == PlayerConfigVerdictKind.Clamp && verdict.Replacement != null)
-                    effective = verdict.Replacement; // applied to the engine only; msg stays raw for relay
-            }
+            if (!PassesEntitlementGuard(resolvedPlayerId, ref effective))
+                return;
             (_engine as KlothoEngine)?.HandlePlayerConfigReceived(resolvedPlayerId, effective);
 
             // If we are the host, relay the RAW message to every peer (including the sender — it also stores
@@ -1259,6 +1376,38 @@ namespace xpTURN.Klotho.Network
                         _transport.Send(kv.Key, serialized.Data, serialized.Length, DeliveryMethod.ReliableOrdered);
                 }
             }
+        }
+
+        // A peer whose handshake runs as the match starts comes in as a late joiner, or not at all.
+        private void StartGameWhenReady()
+        {
+            if (!AllPlayersReady || _players.Count < _sessionConfig.MinPlayers)
+            {
+                _allReadySinceMs = 0;
+                return;
+            }
+
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (_allReadySinceMs == 0)
+                _allReadySinceMs = now;
+            if (now - _allReadySinceMs >= START_HANDSHAKE_WAIT_MS || !IsPlayerComingIn())
+                StartGame();
+        }
+
+        // Whether the handshake of a peer that connected less than START_HANDSHAKE_WAIT_MS ago runs, and the room has a
+        // place left.
+        private bool IsPlayerComingIn()
+        {
+            if (_players.Count >= MaxPlayerCapacity)
+                return false;
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            foreach (var kvp in _peerConnectedAtMs)
+            {
+                if (now - kvp.Value < START_HANDSHAKE_WAIT_MS
+                    && (_pendingPeers.Contains(kvp.Key) || _peerSyncStates.TryGetValue(kvp.Key, out var sync) && !sync.Completed))
+                    return true;
+            }
+            return false;
         }
 
         private void StartGame()
@@ -1702,20 +1851,28 @@ namespace xpTURN.Klotho.Network
         {
             HandleHeldReconnectRequests();
             HandleHeldByConnection();
+            if (_linkLostByConnection is DisconnectReason lost)
+            {
+                _linkLostByConnection = null;
+                HandleDisconnected(lost);
+            }
             _transport?.PollEvents();
             if (_inSessionReconnectCompletionPending)
                 CompleteInSessionReconnect();
+
+            // The start may have waited for a handshake that has failed since, or that takes too long, and a not-ready
+            // player that left may have been the last one missing.
+            if (IsHost && !_gameStarted && (Phase == SessionPhase.Syncing || Phase == SessionPhase.Synchronized))
+                StartGameWhenReady();
 
             // Check countdown completion (common to host/client)
             if (Phase == SessionPhase.Countdown && _sharedClock.IsValid)
             {
                 if (_sharedClock.SharedNow >= _gameStartTime)
-                {
-                    Phase = SessionPhase.Playing;
-                    SaveReconnectCredentialsIfApplicable();
-                    OnGameStart?.Invoke();
-                }
+                    StartPlaying();
             }
+            if (IsHost && Phase == SessionPhase.Playing)
+                CompleteHeldLateJoins();
 
             // Reconnect / chain watchdogs — mixed host-only and peer-local; each method gates internally
             CheckQuorumMissPresumedDrop();
@@ -1741,7 +1898,7 @@ namespace xpTURN.Klotho.Network
             foreach (var kvp in _peerSyncStates)
             {
                 var state = kvp.Value;
-                int timeout = state.IsLateJoin ? LATE_JOIN_HANDSHAKE_TIMEOUT_MS : SYNC_TIMEOUT_MS;
+                int timeout = state.HeldForStart ? HELD_JOIN_NOTICE_MS : state.IsLateJoin ? LATE_JOIN_HANDSHAKE_TIMEOUT_MS : SYNC_TIMEOUT_MS;
                 if (!state.Completed && now - state.LastSyncSentTime > timeout)
                 {
                     state.Attempt++;
@@ -1750,6 +1907,13 @@ namespace xpTURN.Klotho.Network
             }
 
             SendPingWhenDue(now);
+        }
+
+        private void StartPlaying()
+        {
+            Phase = SessionPhase.Playing;
+            SaveReconnectCredentialsIfApplicable();
+            OnGameStart?.Invoke();
         }
 
         // Periodic ping (after game start): the host pings every peer it holds, a guest pings the host.
@@ -1858,9 +2022,8 @@ namespace xpTURN.Klotho.Network
                     _peerClaimedDisplayNames[peerId] = RosterEntry.ClampClaimedName(playerJoin.ClaimedDisplayName);
                     _peerTickets[peerId] = playerJoin.Ticket ?? string.Empty; // captured now; read by the validation hook later
                     // Dispatch on _gameStarted (not Phase == Playing).
-                    //   Countdown peers go to LateJoin too — a standard handshake completing
-                    //   after StartGame would land in a wire/PlayerId mismatch (no GameStartMessage
-                    //   sent to the new peer; the race guard in CompletePeerSync catches the residual case).
+                    //   Countdown peers go to LateJoin too: no GameStartMessage goes to a new peer. A standard
+                    //   handshake that ends after StartGame becomes a late join in CompletePeerSync.
                     if (_gameStarted)
                     {
                         HandleLateJoin(peerId);
@@ -2607,10 +2770,8 @@ namespace xpTURN.Klotho.Network
                 BroadcastMessagePooled(msg, DeliveryMethod.Reliable);
 
             // Host: start the game once every player is ready
-            if (IsHost && AllPlayersReady && _players.Count >= _sessionConfig.MinPlayers)
-            {
-                StartGame();
-            }
+            if (IsHost)
+                StartGameWhenReady();
         }
 
         // Receiver for a new player that completed the normal-join (lobby) handshake on the host. Adds it

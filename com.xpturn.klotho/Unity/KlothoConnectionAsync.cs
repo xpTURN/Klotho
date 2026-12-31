@@ -12,7 +12,7 @@ namespace xpTURN.Klotho.Unity
     /// Runtime.Unity utility that wraps KlothoConnection (callback-based Runtime API) with UniTask.
     /// Runtime asmdef does not reference UniTask, so the wrapper lives in the Runtime.Unity layer.
     ///
-    /// Scope: Normal Join (ConnectAsync), Late Join (same Connect path during Playing),
+    /// Scope: Normal Join (ConnectAsync), Late Join (same Connect path during the countdown or Playing),
     /// cold-start Reconnect (ReconnectAsync).
     /// warm reconnect (process-survival reconnect) is handled in KlothoNetworkService directly.
     /// </summary>

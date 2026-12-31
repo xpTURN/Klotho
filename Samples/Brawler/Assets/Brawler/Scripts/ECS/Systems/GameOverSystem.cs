@@ -45,13 +45,6 @@ namespace Brawler
         // ────────────────────────────────────────────
         bool TryStocksGameOver(ref Frame frame, ref GameTimerStateComponent state)
         {
-            // Expected participant count — engine-populated SessionParticipantComponent slot entities.
-            // Fail-closed when zero (component not yet written) to avoid firing during bootstrap.
-            int expected = 0;
-            var slotFilter = frame.Filter<SessionParticipantComponent>();
-            while (slotFilter.Next(out _)) expected++;
-            if (expected == 0) return false;
-
             int presentCount = 0;
             int aliveCount  = 0;
             int winnerPlayerId = -1;
@@ -74,10 +67,12 @@ namespace Brawler
                 }
             }
 
-            // Gate: all expected participants must have a CharacterComponent before judging stocks.
-            if (presentCount < expected) return false;
-
             if (aliveCount > 1) return false;
+
+            // Nobody has won while only one character has come out: another player can still come in as a late joiner.
+            // A participant without a character does not hold the end up: its player may be gone, and its slot stays. One who
+            // is just coming in is not waited for either.
+            if (presentCount == 0 || (aliveCount == 1 && presentCount < 2)) return false;
 
             if (aliveCount == 0)
             {

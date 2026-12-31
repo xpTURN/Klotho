@@ -593,19 +593,20 @@ namespace xpTURN.Klotho.Core
             else if (networkService is ServerDrivenClientService sdNs)
                 sdNs.SubscribeEngine(engine);
 
-            // 7.5 Late Join injection: restore FullState + start Catchup + seed existing players' PlayerConfig.
+            // 7.5 Late Join injection: seed existing players' PlayerConfig + restore FullState + start Catchup.
+            //     The configs go first: applying the state calls the game's OnFullStateApplied, which can read them.
             //     Since there is no HandleGameStart path, seed manually at this point.
             //     The extra-delay value from the accept message is applied by SDClientService.SubscribeEngine
             //     (drains a pending value buffered when the handshake handler fired before the engine existed).
             if (isLateJoin)
             {
+                SeedLateJoinPlayerConfigs(engine, networkService as KlothoNetworkService, setup.Connection.LateJoinPayload);
                 engine.SeedLateJoinFullState(setup.Connection.LateJoinPayload);
-                SeedLateJoinPlayerConfigs(engine, setup.Connection.LateJoinPayload);
             }
             else if (isReconnect)
             {
-                // cold-start Reconnect: FullState restore + Catchup. PlayerConfig is re-broadcast by the host
-                // upon reconnect (the existing runtime path), so no PlayerConfig seed array on this message.
+                // cold-start Reconnect: FullState restore + Catchup. The accept carries no PlayerConfigs, and no peer
+                // sends its own again for it.
                 engine.SeedReconnectFullState(setup.Connection.ReconnectPayload);
             }
 
@@ -637,10 +638,8 @@ namespace xpTURN.Klotho.Core
         /// Late Join path PlayerConfig injection.
         /// Sequentially deserializes LateJoinAcceptMessage.PlayerConfigData + PlayerConfigLengths and
         /// calls engine.HandlePlayerConfigReceived(playerId, configMsg). Same pattern as the regular runtime path.
-        /// Since MessageSerializer._messageCache reuses singletons by type, HandlePlayerConfigReceived must be invoked
-        /// immediately inside the loop (the engine copies/extracts into its internal store) — do not buffer into an intermediate array.
         /// </summary>
-        private static void SeedLateJoinPlayerConfigs(KlothoEngine engine, LateJoinPayload payload)
+        private static void SeedLateJoinPlayerConfigs(KlothoEngine engine, KlothoNetworkService p2pService, LateJoinPayload payload)
         {
             var msg = payload.AcceptMessage;
             if (msg.PlayerConfigData == null || msg.PlayerConfigData.Length == 0) return;
@@ -655,7 +654,8 @@ namespace xpTURN.Klotho.Core
                 if (len <= 0) continue;
 
                 var configMsg = serializer.Deserialize(msg.PlayerConfigData, len, offset) as PlayerConfigBase;
-                if (configMsg != null)
+                // Peer-to-peer every peer runs the game's guard itself; a server has run it.
+                if (configMsg != null && (p2pService == null || p2pService.PassesEntitlementGuard(msg.Roster[i].PlayerId, ref configMsg)))
                     engine.HandlePlayerConfigReceived(msg.Roster[i].PlayerId, configMsg);
                 offset += len;
             }

@@ -36,7 +36,7 @@ namespace xpTURN.Klotho.Network
     /// </summary>
     public partial class ServerNetworkService : IServerDrivenNetworkService
     {
-        private const int NUM_SYNC_PACKETS = 5;
+        private const int NUM_SYNC_PACKETS = KlothoNetworkService.NUM_SYNC_PACKETS;
         private const int SYNC_TIMEOUT_MS = 5000;
         // Routed/connected-but-not-joined peer eviction: a peer that connected (and, in multi-room, was routed
         // via RoomHandshake) but never sent its first app message (PlayerJoin/ReconnectRequest/SpectatorJoin)
@@ -658,7 +658,7 @@ namespace xpTURN.Klotho.Network
             _peerDeviceIds.Clear();
             _peerClaimedDisplayNames.Clear();
             _peerTickets.Clear();
-            foreach (var pv in _pendingValidation.Values) pv.Handle.Dispose();
+            foreach (var pv in _pendingValidation) DisposeValidation(pv.Key, pv.Value.Handle);
             _pendingValidation.Clear();
             _peerStates.Clear();
             _peerSyncStates.Clear();
@@ -853,7 +853,9 @@ namespace xpTURN.Klotho.Network
             foreach (var kvp in _peerSyncStates)
             {
                 var state = kvp.Value;
-                if (!state.Completed && !state.AwaitingValidation && now - state.LastSyncSentTime > SYNC_TIMEOUT_MS)
+                int timeout = state.HeldForStart ? KlothoNetworkService.HELD_JOIN_NOTICE_MS : SYNC_TIMEOUT_MS;
+                // With every sample in and no hold the join has failed (a validator that throws): the peer times out.
+                if (!state.Completed && !state.AwaitingValidation && (state.HeldForStart || state.SyncPacketsSent < NUM_SYNC_PACKETS) && now - state.LastSyncSentTime > timeout)
                 {
                     state.Attempt++;
                     SendSyncRequest(kvp.Key, state);
@@ -897,6 +899,10 @@ namespace xpTURN.Klotho.Network
                 Phase = SessionPhase.Playing;
                 OnGameStart?.Invoke();
             }
+
+            // Ahead of the engine's ticks of this frame.
+            if (Phase == SessionPhase.Playing && !IsMatchStarting)
+                CompleteHeldLateJoins();
 
             // Periodic ping (after game start)
             if (Phase == SessionPhase.Playing && now - _lastPingTime >= PING_INTERVAL_MS)
@@ -1127,9 +1133,8 @@ namespace xpTURN.Klotho.Network
                     }
 
                     // Dispatch on _gameStarted (not Phase == Playing).
-                    //   Countdown peers go to LateJoin too — a standard handshake completing
-                    //   after StartGame would land in a wire/PlayerId mismatch (no GameStartMessage
-                    //   sent to the new peer; the race guard in CompletePeerSync catches the residual case).
+                    //   Countdown peers go to LateJoin too: no GameStartMessage goes to a new peer. A standard
+                    //   handshake that ends after StartGame becomes a late join in CompletePeerSync.
                     if (_gameStarted)
                         HandleLateJoin(peerId);
                     else
@@ -2089,7 +2094,7 @@ namespace xpTURN.Klotho.Network
             // before it burns the lobby nonce.
             if (_pendingValidation.TryGetValue(peerId, out var pendingV))
             {
-                pendingV.Handle.Dispose();
+                DisposeValidation(peerId, pendingV.Handle);
                 _pendingValidation.Remove(peerId);
             }
 
@@ -2145,7 +2150,7 @@ namespace xpTURN.Klotho.Network
             var msg = new SyncRequestMessage
             {
                 Magic = _sessionMagic,
-                Sequence = state.SyncPacketsSent,
+                Sequence = state.HeldForStart ? KlothoNetworkService.HELD_JOIN_SEQUENCE : state.SyncPacketsSent,
                 Attempt = state.Attempt,
                 HostTime = now
             };
@@ -2161,8 +2166,11 @@ namespace xpTURN.Klotho.Network
                 return;
             if (!_peerSyncStates.TryGetValue(peerId, out var state))
                 return;
-            // AwaitingValidation: sync phase is done, async validation pending — ignore stray replies.
-            if (state.Completed || state.AwaitingValidation || msg.Sequence != state.SyncPacketsSent || msg.Attempt != state.Attempt)
+            // The answer to a notice (KlothoNetworkService.HELD_JOIN_NOTICE_MS).
+            if (state.HeldForStart && state.StartNotice > 0 && msg.Attempt >= state.StartNotice)
+                state.AnsweredStartNotice = true;
+            // AwaitingValidation and HeldForStart: sync phase is done — ignore stray replies.
+            if (state.Completed || state.AwaitingValidation || state.HeldForStart || msg.Sequence != state.SyncPacketsSent || msg.Attempt != state.Attempt)
                 return;
 
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -2187,14 +2195,12 @@ namespace xpTURN.Klotho.Network
                 return;
             }
 
-            // Race guard for a standard handshake completing after StartGame(). _gameStarted flips
-            // before Phase changes, so this catches the window where SyncReply arrives post-snapshot.
-            // Reject with RoomFull(=2); the client retries via the LateJoin path.
-            if (_gameStarted && !state.IsLateJoin)
+            // A standard handshake completing after StartGame(). _gameStarted flips before Phase changes, so this catches
+            // the window where SyncReply arrives post-snapshot. The peer got no GameStartMessage: it goes on as a late join.
+            if (_gameStarted)
             {
-                _logger?.KWarning($"[ServerNetworkService] Standard handshake completed after GameStart (race): peer={peerId}, dropping for LateJoin retry");
-                DisconnectWithReason(peerId, JoinFailReason.RoomFull.ToWireCode());
-                _peerSyncStates.Remove(peerId);
+                if (GoesOnAsLateJoin(peerId, state))
+                    CompleteLateJoinSync(peerId, state);
                 return;
             }
 
@@ -2226,7 +2232,7 @@ namespace xpTURN.Klotho.Network
             if (handle.IsComplete)
             {
                 var outcome = handle.Outcome;
-                handle.Dispose();
+                DisposeValidation(peerId, handle);
                 ApplyValidationOutcome(peerId, state, isLateJoin, outcome);
                 return;
             }
@@ -2303,35 +2309,46 @@ namespace xpTURN.Klotho.Network
                 if (!_pendingValidation.TryGetValue(peerId, out var pending))
                     continue; // already finalized/evicted earlier this drain
 
-                if (pending.Handle.IsComplete)
-                {
-                    var outcome = pending.Handle.Outcome;
-                    pending.Handle.Dispose();
-                    _pendingValidation.Remove(peerId);
-                    pending.State.AwaitingValidation = false;
-                    ApplyValidationOutcome(peerId, pending.State, pending.IsLateJoin, outcome);
-                }
-                else if (now - pending.BeginMs > _sessionConfig.ValidationTimeoutMs)
-                {
-                    pending.Handle.Dispose();
-                    _pendingValidation.Remove(peerId);
-                    pending.State.AwaitingValidation = false;
-                    DisconnectWithReason(peerId, JoinFailReason.IdentityValidationFailed.ToWireCode());
-                    _peerSyncStates.Remove(peerId);
-                }
+                if (!TryEndValidation(peerId, pending, now, out var outcome))
+                    continue;
+                DisposeValidation(peerId, pending.Handle);
+                _pendingValidation.Remove(peerId);
+                ApplyValidationOutcome(peerId, pending.State, pending.IsLateJoin, outcome);
             }
+        }
+
+        // False while the validation runs. One that timed out, or whose handle threw, refuses the join: out of Update a throw
+        // would stop the room, its match included, as long as the peer waits.
+        private bool TryEndValidation(int peerId, PendingValidation pending, long now, out IdentityValidationOutcome outcome)
+        {
+            outcome = IdentityValidationOutcome.Reject(JoinFailReason.IdentityValidationFailed.ToWireCode());
+            try
+            {
+                if (!pending.Handle.IsComplete)
+                    return now - pending.BeginMs > _sessionConfig.ValidationTimeoutMs;
+                outcome = pending.Handle.Outcome;
+            }
+            catch (Exception ex)
+            {
+                _logger?.KError($"[ServerNetworkService] The identity validation threw: peer={peerId}, rejecting: {ex}");
+            }
+            return true;
+        }
+
+        // A throw is contained: it would leave a peer that is gone its place, and as the room closes it would stop the server.
+        private void DisposeValidation(int peerId, IIdentityValidation handle)
+        {
+            try { handle.Dispose(); }
+            catch (Exception ex) { _logger?.KError($"[ServerNetworkService] The identity validation threw in Dispose: peer={peerId} — ignored: {ex}"); }
         }
 
         private void FinalizeNormalJoin(int peerId, PeerSyncState state, bool validatorRan, string account, string displayName, byte[] entitlement)
         {
-            // A pending validation may complete after StartGame() flipped _gameStarted. Re-evaluate the
-            // race guard at finalize time (the inline caller already passed it, so this is a no-op there).
+            // A pending validation may complete after StartGame() flipped _gameStarted (the inline caller has checked it).
             if (_gameStarted)
             {
-                _logger?.KWarning($"[ServerNetworkService] Validation completed after GameStart (race): peer={peerId}, dropping for LateJoin retry");
-                state.AwaitingValidation = false;
-                DisconnectWithReason(peerId, JoinFailReason.RoomFull.ToWireCode());
-                _peerSyncStates.Remove(peerId);
+                if (GoesOnAsLateJoin(peerId, state))
+                    FinalizeLateJoin(peerId, state, validatorRan, account, displayName, entitlement);
                 return;
             }
 

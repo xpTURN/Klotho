@@ -3,6 +3,9 @@ namespace xpTURN.Klotho.Network
     /// <summary>
     /// Reason for ReconnectRejectMessage.Reason, surfaced to the game via
     /// <see cref="xpTURN.Klotho.Core.ReconnectFailedException"/>.Reason and the OnReconnectFailed callback.
+    /// A peer-to-peer host also sends one, plus 128, in the disconnect packet to an app that loses its player's place
+    /// while its link is up. Its session gets it through OnReconnectFailed; an app whose restart to reconnect is not
+    /// complete yet gets it through that exception.
     /// Keep in sync with the reason switch in
     /// KlothoNetworkService.HandleReconnectReject / ServerDrivenClientService.HandleReconnectReject.
     ///
@@ -17,8 +20,15 @@ namespace xpTURN.Klotho.Network
         /// Timeout — raised by server reject (disconnect elapsed &gt; ReconnectTimeoutMs) OR by
         /// client-side elapsed-since-attempt-start exceeding the same threshold. Same user-visible
         /// semantics; caller distinction goes into the log message.
+        /// Also raised, with no reconnect running, when a peer-to-peer host has given this app's place up after it stood
+        /// still for longer than that.
         /// </summary>
         TimedOut         = 3,
+        /// <summary>
+        /// Peer-to-peer: another app has reconnected as this player and taken this app's place, or has asked to reconnect
+        /// as it while this app's own request waited at the host. The session keeps the stored credentials then, as the
+        /// other app may have stored them.
+        /// </summary>
         AlreadyConnected = 4,
         DeviceMismatch   = 5,
         // ── Client-only reasons — not sent over wire (local OnReconnectFailed event raise only) ──

@@ -321,14 +321,18 @@ namespace xpTURN.Klotho.Core.Tests
         }
 
         [Test]
-        public void GuestRetryExhausted_SendsReportAndResetsRetryCount()
+        public void GuestRetryExhausted_SendsReportAndResetsRetryCount([Values] bool theGameThrows)
         {
             CreateEngine(isHost: false);
 
             // Seed the retry counter at the limit; the next request exceeds it.
             RetryCountField.SetValue(_engine, _config.ResyncMaxRetries);
             bool resyncFailed = false;
-            _engine.OnResyncFailed += () => resyncFailed = true;
+            _engine.OnResyncFailed += () =>
+            {
+                resyncFailed = true;
+                if (theGameThrows) throw new InvalidOperationException("the game");
+            };
 
             RequestResyncMethod.Invoke(_engine, null);
 

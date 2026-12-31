@@ -338,7 +338,7 @@ while (filter.Next(out var entity)) {
 ### GameOverSystem (PostUpdate)
 
 Evaluates only when `GameTimerStateComponent.GameOverFired == false`:
-- If players with 0 stocks ≥ (totalPlayers - 1) → determine the winner
+- If players with 0 stocks ≥ (totalPlayers - 1) → determine the winner. A player who is alone from the start has not won, as another can still come in as a late joiner; when that player has no stock left the match ends without a winner. A participant whose character has not come out does not count: its player may have left, or be just coming in
 - On timeout → pick the winner by minimum stocks/knockback, with `reason = "timeout"`
 - Emit `GameOverEvent (Synced)` once, then set `GameOverFired = true`
 

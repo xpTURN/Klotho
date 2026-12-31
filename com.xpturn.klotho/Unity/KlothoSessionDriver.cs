@@ -117,15 +117,27 @@ namespace xpTURN.Klotho.Unity
             }
 
             float dt = DtSource == SessionDtSource.EngineFrame ? Time.deltaTime : WallClockDt();
+            var phase = s.NetworkService?.Phase;
 
             PreSessionUpdate?.Invoke(s, dt);
             if (s.IsStopped) { SelfDetach(s); return; }
 
             s.Update(dt);
             if (s.IsStopped) { SelfDetach(s); return; }
+            if (EndedBeforeTheMatch(phase, s))
+            {
+                // The game may have attached another session in a callback of this one.
+                if (Session == s) DetachAndStop(); else s.Stop();
+                return;
+            }
 
             PostSessionUpdate?.Invoke(s, dt);
         }
+
+        // A lost link ends a session that was not in the match when the update began: the host's state may have started the
+        // match ahead of the disconnect in the same poll, and a link lost before the session raises no disconnect here.
+        static bool EndedBeforeTheMatch(SessionPhase? before, KlothoSession s)
+            => before < SessionPhase.Playing && s.NetworkService.Phase == SessionPhase.Disconnected;
 
         // Real elapsed time since the previous step (engine-independent). 0 on the first step after Attach.
         float WallClockDt()

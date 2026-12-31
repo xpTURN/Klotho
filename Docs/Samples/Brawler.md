@@ -86,8 +86,8 @@ All Runtime assemblies use the in-house `xpTURN.Klotho.Logging` (`IKLogger`) —
 
 | Asset File | Type (ScriptableObject Class) | Path | Create Menu | Purpose |
 |---|---|---|---|---|
-| **SimulationConfig.asset** | `USimulationConfig` (provided by Klotho) | `Samples/Brawler/Config/` | `Assets > Create > Klotho > Simulation Config` | TickIntervalMs, InputDelayTicks, MaxRollbackTicks, Mode, etc. |
-| **BrawlerEntityViewFactory.asset** | `BrawlerEntityViewFactory` (sample-defined, inherits `EntityViewFactory`) | `Samples/Brawler/Config/` | `Assets > Create > Brawler > EntityViewFactory` | Character/Item prefab arrays (`_characterPrefabs[4]`, `_itemPrefabs[3]`) |
+| **SimulationConfig.asset** | `USimulationConfig` (provided by Klotho) | `Assets/Brawler/Config/` | `Assets > Create > Klotho > Simulation Config` | TickIntervalMs, InputDelayTicks, MaxRollbackTicks, Mode, etc. |
+| **BrawlerEntityViewFactory.asset** | `BrawlerEntityViewFactory` (sample-defined, inherits `EntityViewFactory`) | `Assets/Brawler/Config/` | `Assets > Create > Brawler > EntityViewFactory` | Character/Item prefab arrays (`_characterPrefabs[4]`, `_itemPrefabs[3]`) |
 
 > **Terminology**: `USimulationConfig` is the class name (type); `SimulationConfig.asset` is the Unity asset created from that class. Whenever this guide says `SimulationConfig.asset`, it refers to an asset of type `USimulationConfig`.
 

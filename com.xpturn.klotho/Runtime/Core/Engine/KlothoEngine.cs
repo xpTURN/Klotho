@@ -135,7 +135,8 @@ namespace xpTURN.Klotho.Core
         private int _lateJoinPrefillEndTick = int.MinValue;
 
         // While this guest waits for the end of the host's stand-ins for it, the network service fills its slots with
-        // empty commands and InputCommand takes system commands only (BeginStandInEndWait · EndStandInEndWait).
+        // empty commands (BeginStandInEndWait · EndStandInEndWait). InputCommand takes system commands only then, as it
+        // does before the wait (HostStandsInForThisPeer).
         private bool _awaitsStandInEnd;
 
         // The earliest tick of this peer's own commands after such a wait, or int.MinValue. A full state that clears the
@@ -819,7 +820,10 @@ namespace xpTURN.Klotho.Core
         {
             bool firstTime = !_playerConfigs.ContainsKey(playerId);
             _playerConfigs[playerId] = playerConfig;
-            OnPlayerConfigReceived?.Invoke(playerId, firstTime);
+            // A throw is contained: a peer-to-peer host relays the config after this, and out of the transport's poll it would
+            // cost this peer the messages behind it.
+            try { OnPlayerConfigReceived?.Invoke(playerId, firstTime); }
+            catch (Exception ex) { _logger?.KError($"[KlothoEngine] an OnPlayerConfigReceived subscriber threw for playerId={playerId} — ignored: {ex}"); }
         }
 
         // Canonical command digest of a tick's executed command set. Reuses the existing per-command
@@ -1481,6 +1485,7 @@ namespace xpTURN.Klotho.Core
             if (_networkService == null)
                 return;
 
+            int resyncRequestsBefore = _resyncRequestTotalCount;
             _networkService.Update();
 
             // Expire probe round trips whose answer never arrived. Wall-clock, off the deterministic
@@ -1517,10 +1522,12 @@ namespace xpTURN.Klotho.Core
 
             (_networkService as KlothoNetworkService)?.UpdateStandInEndWait(deltaTime);
 
-            // During Resync, halt tick progression and only check the timeout.
+            // During Resync, halt tick progression and only check the timeout. A request sent in this update has not waited
+            // for the frame, which may have been a long one.
             if (_resyncState == ResyncState.Requested)
             {
-                CheckResyncTimeout(deltaTime);
+                if (_resyncRequestTotalCount == resyncRequestsBefore)
+                    CheckResyncTimeout(deltaTime);
                 return;
             }
 
@@ -1955,6 +1962,15 @@ namespace xpTURN.Klotho.Core
             return false;
         }
 
+        // Whether the host fills this peer's slots at the ticks its inputs would go to now, or may: while a late joiner or a
+        // restarted app catches up, while this peer awaits a full state it asked for, from a link loss until the marker that
+        // follows the state of the reconnect, and from each of these markers until it knows the end of the stand-ins.
+        private bool HostStandsInForThisPeer()
+            => _awaitsStandInEnd
+                || _simConfig.Mode != NetworkMode.ServerDriven
+                    && (_isCatchingUp || _resyncState != ResyncState.None
+                        || _networkService is KlothoNetworkService service && service.IsComingBack);
+
         private int _refusedOwnCommandTypeId = -1;
 
         // Whether a command of this peer is past what the authority takes from it. The authority would disconnect this
@@ -1980,7 +1996,13 @@ namespace xpTURN.Klotho.Core
 
         /// <summary>
         /// Submit a command for the local player. A command past what the authority takes from a peer
-        /// (<c>MaxPeerMessageBytes</c> of the network service) is not sent; an error is logged.
+        /// (<c>MaxPeerMessageBytes</c> of the network service) is not sent; an error is logged. Peer-to-peer, a command
+        /// other than a system command is dropped, without a log, while the host may be standing in for this peer: after a
+        /// late join or a restart to reconnect until <see cref="IViewCallbacks.OnLateJoinActivated"/> comes, and from a link
+        /// loss or a request for a full state until the state is applied and the host has answered that it no longer stands
+        /// in. A reliable command is held then until this peer goes on from the state it applied. For about 0.2 s after
+        /// <see cref="IViewCallbacks.OnLateJoinActivated"/> a command given once can also be lost to those the game sends from
+        /// <c>OnPollInput</c>: give it in that callback itself, or with <see cref="IssueOnce"/>.
         ///
         /// <para><b>Ownership contract</b>: the caller transfers sole ownership of <paramref name="command"/>
         /// to the engine on entry. The caller MUST NOT retain or reuse the instance after this call returns —
@@ -1993,6 +2015,10 @@ namespace xpTURN.Klotho.Core
         /// further ahead than an honest client can be plus its <c>ServerNetworkService.FutureInputSlackTicks</c>
         /// (256 by default), so keep this below that slack or raise it on the server.</param>
         public void InputCommand(ICommand command, int extraDelay = 0)
+            => TryInputCommand(command, extraDelay);
+
+        // Whether the command goes out, now or with the ones held (HoldReliableCommand).
+        internal bool TryInputCommand(ICommand command, int extraDelay)
         {
             if (_simConfig.Mode != NetworkMode.ServerDriven)
                 extraDelay = 0;
@@ -2000,29 +2026,27 @@ namespace xpTURN.Klotho.Core
             if (RefusesOwnCommand(command))
             {
                 CommandPool.Return(command);
-                return;
+                return false;
             }
 
             if (command is IReliableCommand ownReliable)
             {
-                if (_holdsOwnReliableCommands && !ReferenceEquals(command, _releasedReliableCommand))
-                {
-                    HoldReliableCommand(command);
-                    return;
-                }
+                bool holds = _holdsOwnReliableCommands && !ReferenceEquals(command, _releasedReliableCommand);
                 _releasedReliableCommand = null;
                 if (ownReliable.SequenceNumber <= _hostReliableSequence)
                 {
                     CommandPool.Return(command);
-                    return;
+                    return false;
                 }
+                if (holds)
+                    return HoldReliableCommand(command);
             }
 
-            // The host may still be standing in for this guest at the ticks this input would go to.
-            if (_awaitsStandInEnd && !(command is ISystemCommand))
+            // The host stands in, or may stand in, for this guest at the ticks this input would go to.
+            if (HostStandsInForThisPeer() && !(command is ISystemCommand))
             {
                 CommandPool.Return(command);
-                return;
+                return false;
             }
 
             // Target tick reflecting input delay. In ServerDriven, extraDelay adds per-command lead margin
@@ -2196,7 +2220,7 @@ namespace xpTURN.Klotho.Core
 #endif
                     CommandPool.Return(command);
                 }
-                return;
+                return storeResult == CommandStoreResult.Stored && (_serverDrivenNetwork as ServerDrivenClientService)?.SendsClientInput != false;
             }
 
             // P2P broadcasts over the network.
@@ -2206,7 +2230,7 @@ namespace xpTURN.Klotho.Core
                 && _inputBuffer.IsReliableDuplicate(LocalPlayerId, hostReliable.SequenceNumber))
             {
                 CommandPool.Return(command);
-                return;
+                return false;
             }
             // A command for a tick whose slot this peer already holds — piled there by the clamp, the late-join floor or
             // a second call for the same tick — is dropped by every buffer that holds the slot (keep-first), but a peer
@@ -2219,9 +2243,10 @@ namespace xpTURN.Klotho.Core
             {
                 heldSlotService.SendHeldCommand(_inputBuffer.GetCommand(command.Tick, LocalPlayerId));
                 CommandPool.Return(command);
-                return;
+                return false;
             }
             _networkService.SendCommand(command);
+            return true;
         }
 
         public void AbortMatch(AbortReason reason)
@@ -2383,6 +2408,7 @@ namespace xpTURN.Klotho.Core
             _sentTickAtCorrectiveReset = -1;
             _lateJoinCommandFloorTick = 0;
             _lateJoinPrefillEndTick = int.MinValue;
+            _isCatchingUp = false;
             _awaitsStandInEnd = false;
             _ownCommandFloorTick = int.MinValue;
             CloseFollowWindow();
@@ -2922,8 +2948,9 @@ namespace xpTURN.Klotho.Core
                 CommandPool.Return(predicted);
             }
 
-            // If we were Paused and can now progress again, return to Running.
-            if (State == KlothoState.Paused && CanAdvanceTick())
+            // If we were Paused and can now progress again, return to Running. CanAdvanceTick is not asked here: it fills a
+            // dropped player's slots, and each of those fills comes through here.
+            if (State == KlothoState.Paused && _inputBuffer.HasAllCommands(CurrentTick, RosterAt(CurrentTick)))
             {
                 State = KlothoState.Running;
             }

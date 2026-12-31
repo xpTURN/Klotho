@@ -873,7 +873,7 @@ namespace xpTURN.Klotho.Network.Tests
             var late = _h.ConnectLateJoinGuest(new TestTransport(), insideConnectionCallback: false, deterministicHash: true);
             int latePeerId = late.Transport.LocalPeerId;
             Assert.IsTrue(Catchups(Host).TryGetValue(latePeerId, out var entry), "precondition: the host runs a catch-up for the late joiner");
-            var send = (Action<int, bool>)SendCatchupCompleteMethod.CreateDelegate(typeof(Action<int, bool>), late.NetworkService);
+            var send = (Action<int>)SendCatchupCompleteMethod.CreateDelegate(typeof(Action<int>), late.NetworkService);
             var take = (Action<CatchupCompleteMessage, int>)HandleCatchupCompleteMessageMethod.CreateDelegate(typeof(Action<CatchupCompleteMessage, int>), Host.NetworkService);
             var message = new CatchupCompleteMessage { PlayerId = late.LocalPlayerId, FirstOwnTick = entry.JoinTick };
 
@@ -899,7 +899,7 @@ namespace xpTURN.Klotho.Network.Tests
                 {
                     for (int i = 0; i < 100; i++)
                     {
-                        send(entry.JoinTick + i, false);
+                        send(entry.JoinTick + i);
                         take(message, latePeerId);
                         count();
                     }

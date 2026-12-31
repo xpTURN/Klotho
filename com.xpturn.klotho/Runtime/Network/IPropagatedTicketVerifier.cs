@@ -35,7 +35,9 @@ namespace xpTURN.Klotho.Network
         /// and any opaque entitlement bytes. <see cref="IdentityValidationOutcome.RejectWireCode"/>
         /// is MEANINGLESS on this path (a join-time disconnect code) — the caller consumes only
         /// <see cref="IdentityValidationOutcome.Accepted"/> + the authoritative fields; a failed
-        /// re-verification is routed as a match-integrity failure, not a peer disconnect.
+        /// re-verification is routed as a match-integrity failure, not a peer disconnect. A throw is logged and taken as a
+        /// failed one. The host verifies here too, for the entitlement: where that fails for a player who joins, it keeps
+        /// the one of its <see cref="IPlayerIdentityValidator"/>; at its own ticket it then has none.
         /// </para>
         /// </summary>
         /// <param name="ticket">The propagated original lobby ticket (opaque, e.g. base64url signed token).</param>

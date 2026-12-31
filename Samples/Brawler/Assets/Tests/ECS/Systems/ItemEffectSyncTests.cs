@@ -39,6 +39,9 @@ namespace xpTURN.Klotho.Tests
             ref var owner = ref frame.Get<OwnerComponent>(entity);
             owner.OwnerId = playerId;
 
+            ref var character = ref frame.Get<CharacterComponent>(entity);
+            character.StockCount = 3;
+
             frame.Add(entity, new SpawnMarkerComponent
             {
                 SpawnPosition = spawnPos,

@@ -349,14 +349,15 @@ namespace xpTURN.Klotho.Network.Tests
         // ── Race guard / stale entry cleanup ───────────────
 
         [Test]
-        public void RaceGuard_CompletePeerSyncAfterGameStart_RejectsStandardHandshake()
+        public void RaceGuard_CompletePeerSyncAfterGameStart_RejectsStandardHandshake_WhenLateJoinIsOff()
         {
             // Peer A starts a standard handshake → StartGame() fires while in flight →
             // peer A's final SyncReply arrives → CompletePeerSync entered with _gameStarted=true.
-            // The race guard must reject without consuming a slot.
+            // With late join off the race guard must reject without consuming a slot.
             //
             // Direct invocation via reflection — simulating the precise SyncReply timing through
             // PumpMessages alone is brittle; this drives the guard's exact preconditions.
+            _harness.WithSessionConfig(() => new SessionConfig { MaxPlayers = 4, AllowLateJoin = false });
             var host = _harness.CreateHost(4);
             _harness.AddGuest(); // PlayerId=1 — real handshake completes
             _harness.PumpMessages();

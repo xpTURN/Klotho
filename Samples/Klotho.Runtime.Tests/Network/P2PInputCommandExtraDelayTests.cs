@@ -361,8 +361,9 @@ namespace xpTURN.Klotho.Network.Tests
         {
             var run = RunLateJoin(hold, extraDelay, lateJoinerCalls: true);
             AssertEveryPeerKeepsVerifying(run);
-            int ranAt = TicksTheCommandRanAt(run, Host).DefaultIfEmpty(int.MinValue).First();
-            AssertEveryPeerRanTheCommandOnceAt(run, ranAt);
+            AssertTheEndStatesMatch(run);
+            foreach (var p in run.Peers)
+                CollectionAssert.IsEmpty(TicksTheCommandRanAt(run, p), $"the ticks player {p.LocalPlayerId} ran the command at");
         }
 
         // Extra delays whose lead would put the command past the host's future-command window: in this harness,

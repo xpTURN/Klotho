@@ -100,11 +100,14 @@ namespace xpTURN.Klotho.Network.Tests
         private static readonly Type _peerSyncStateType = _sdType.Assembly.GetType("xpTURN.Klotho.Network.PeerSyncState");
         private static readonly MethodInfo _sdCompletePeerSync = _sdType.GetMethod("CompletePeerSync", BindingFlags.NonPublic | BindingFlags.Instance);
         private static readonly MethodInfo _sdUpdate = _sdType.GetMethod("Update", BindingFlags.Public | BindingFlags.Instance);
+        private static readonly MethodInfo _sdHandleSyncReply = _sdType.GetMethod("HandleSyncReply", BindingFlags.NonPublic | BindingFlags.Instance);
         private static readonly FieldInfo _sdPlayers = _sdType.GetField("_players", BindingFlags.NonPublic | BindingFlags.Instance);
         private static readonly FieldInfo _sdAssigned = _sdType.GetField("_assignedPlayerIdCount", BindingFlags.NonPublic | BindingFlags.Instance);
         private static readonly FieldInfo _sdPending = _sdType.GetField("_pendingValidation", BindingFlags.NonPublic | BindingFlags.Instance);
         private static readonly FieldInfo _sdSyncStates = _sdType.GetField("_peerSyncStates", BindingFlags.NonPublic | BindingFlags.Instance);
         private static readonly FieldInfo _sdGameStarted = _sdType.GetField("_gameStarted", BindingFlags.NonPublic | BindingFlags.Instance);
+        private static readonly FieldInfo _sdPhase = _sdType.GetField("_phase", BindingFlags.NonPublic | BindingFlags.Instance);
+        private static readonly FieldInfo _sdGameStartTime = _sdType.GetField("_gameStartTime", BindingFlags.NonPublic | BindingFlags.Instance);
         private static readonly FieldInfo _sdPeerTickets = _sdType.GetField("_peerTickets", BindingFlags.NonPublic | BindingFlags.Instance);
 
         private static readonly FieldInfo _sdSessionMagic = _sdType.GetField("_sessionMagic", BindingFlags.NonPublic | BindingFlags.Instance);
@@ -435,25 +438,74 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(1, PlayerCount(), "no-validator peer is admitted (added to _players)");
         }
 
-        [Test] // StartGame race: pending completes after _gameStarted → drop(RoomFull), no slot
-        public void SD_StartGameRace_DropsForLateJoinRetry()
+        [Test] // StartGame race: pending completes after _gameStarted → held through the countdown, then a late join
+        public void SD_StartGameRace_IsHeld_ThenLateJoins()
         {
+            _sd.SubscribeEngine(new KlothoEngine(new SimulationConfig { Mode = NetworkMode.ServerDriven }, new SessionConfig()));
             var mock = new MockValidator(Mode.PendThenAccept);
             _sd.SetIdentityValidator(mock);
             int peerId = 7;
+            var dict = (IDictionary)_sdSyncStates.GetValue(_sd);
+            var state = MakeSyncState(peerId);
+            dict.Add(peerId, state);
+            InvokeCompletePeerSync(peerId, state);
+            Assert.AreEqual(1, PendingCount());
+
+            _sdGameStarted.SetValue(_sd, true); // StartGame raced while parked
+            _sdPhase.SetValue(_sd, SessionPhase.Countdown);
+            _sdGameStartTime.SetValue(_sd, long.MaxValue);
+            int before = _transport.DisconnectPeerCallCount;
+            mock.CompleteAccept();
+            InvokeUpdate(); // drain → FinalizeNormalJoin re-checks _gameStarted → late join, held while the match starts
+
+            Assert.AreEqual(0, PendingCount(), "completed entry evicted");
+            Assert.AreEqual(before, _transport.DisconnectPeerCallCount, "held peer is not dropped");
+            Assert.IsTrue(SyncStateExists(peerId), "held peer keeps its sync state");
+            Assert.IsTrue((bool)_peerSyncStateType.GetField("IsLateJoin").GetValue(state), "goes on as a late join");
+            Assert.AreEqual(0, PlayerCount(), "no player before the match runs");
+            Assert.AreEqual(0, AssignedCount(), "no slot before the match runs");
+
+            _sdGameStartTime.SetValue(_sd, 0L);
+            InvokeUpdate(); // countdown ends → the held peer is asked whether it is still there
+            Assert.AreEqual(0, PlayerCount(), "no player before the peer answers");
+
+            _sdHandleSyncReply.Invoke(_sd, new object[] { peerId, new SyncReplyMessage
+            {
+                Magic = (long)_sdSessionMagic.GetValue(_sd),
+                Attempt = (int)_peerSyncStateType.GetField("Attempt").GetValue(state)
+            } });
+            InvokeUpdate(); // the held late join completes
+
+            Assert.AreEqual(1, PlayerCount(), "admitted once the match runs and the peer has answered");
+            Assert.AreEqual("Alice", _sd.Players[0].DisplayName, "the validated name");
+            Assert.AreEqual("acc", _sd.Players[0].Account, "the validated account");
+            Assert.AreEqual(1, mock.BeginCount, "validated once");
+            Assert.AreEqual(before, _transport.DisconnectPeerCallCount);
+        }
+
+        [Test] // StartGame race without late join: pending completes after _gameStarted → drop(LateJoinDisabled), no slot
+        public void SD_StartGameRace_DropsWhenLateJoinIsOff()
+        {
+            _sd.SubscribeEngine(new KlothoEngine(new SimulationConfig { Mode = NetworkMode.ServerDriven }, new SessionConfig { AllowLateJoin = false }));
+            var mock = new MockValidator(Mode.PendThenAccept);
+            _sd.SetIdentityValidator(mock);
+            var client = new TestTransport();
+            client.Connect("localhost", 0);
+            int peerId = client.LocalPeerId;
             var dict = (IDictionary)_sdSyncStates.GetValue(_sd);
             dict.Add(peerId, MakeSyncState(peerId));
             InvokeCompletePeerSync(peerId, dict[peerId]);
             Assert.AreEqual(1, PendingCount());
 
             _sdGameStarted.SetValue(_sd, true); // StartGame raced while parked
-            int before = _transport.DisconnectPeerCallCount;
+            _sdPhase.SetValue(_sd, SessionPhase.Countdown);
+            _sdGameStartTime.SetValue(_sd, long.MaxValue);
             mock.CompleteAccept();
-            InvokeUpdate(); // drain → FinalizeNormalJoin re-checks _gameStarted → drop
+            InvokeUpdate();
 
-            Assert.AreEqual(0, PendingCount(), "race-dropped entry evicted");
-            Assert.AreEqual(0, PlayerCount(), "race-dropped peer not admitted");
-            Assert.AreEqual(before + 1, _transport.DisconnectPeerCallCount, "dropped with RoomFull for LateJoin retry");
+            Assert.AreEqual(0, PendingCount(), "completed entry evicted");
+            Assert.AreEqual(0, PlayerCount(), "dropped peer not admitted");
+            Assert.AreEqual((int)JoinFailReason.LateJoinDisabled.ToWireCode(), client.LastDisconnectPayload, "told that late join is off");
             Assert.IsFalse(SyncStateExists(peerId));
         }
 

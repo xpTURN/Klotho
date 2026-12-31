@@ -67,6 +67,8 @@ namespace xpTURN.Klotho.Network
 
         // Guest: what reached the transport between the connection's completion and this service.
         private List<(int peerId, byte[] data)> _heldByConnection;
+        // Guest: how the link was lost before this service was made. The first Update handles it.
+        private DisconnectReason? _linkLostByConnection;
 
         // Message cache (GC avoidance)
         private readonly ClientInputMessage _clientInputCache = new ClientInputMessage();
@@ -197,21 +199,35 @@ namespace xpTURN.Klotho.Network
             if (_reconnectCredentialsStore == null || _transport == null)
                 return;
 
-            var creds = new PersistedReconnectCredentials
+            // The match does not depend on the credentials: a throw of the game's store, or of its device id provider, is contained.
+            try
             {
-                RemoteAddress = _transport.RemoteAddress,
-                RemotePort = _transport.RemotePort,
-                SessionMagic = _sessionMagic,
-                ReconnectToken = _reconnectToken,
-                LocalPlayerId = _localPlayerId,
-                SavedAtUnixMs = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                ReconnectTimeoutMs = _sessionConfig.ReconnectTimeoutMs,
-                RoomName = null,    // SD path uses RoomId; RoomName retained for P2P symmetry
-                RoomId = _roomId,   // SD multi-room routing identifier
-                AppVersion = _appVersion,
-                DeviceId = GetDeviceId(),
-            };
-            _reconnectCredentialsStore.Save(creds);
+                var creds = new PersistedReconnectCredentials
+                {
+                    RemoteAddress = _transport.RemoteAddress,
+                    RemotePort = _transport.RemotePort,
+                    SessionMagic = _sessionMagic,
+                    ReconnectToken = _reconnectToken,
+                    LocalPlayerId = _localPlayerId,
+                    SavedAtUnixMs = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    ReconnectTimeoutMs = _sessionConfig.ReconnectTimeoutMs,
+                    RoomName = null,    // SD path uses RoomId; RoomName retained for P2P symmetry
+                    RoomId = _roomId,   // SD multi-room routing identifier
+                    AppVersion = _appVersion,
+                    DeviceId = GetDeviceId(),
+                };
+                _reconnectCredentialsStore.Save(creds);
+            }
+            catch (Exception ex)
+            {
+                _logger?.KError($"[SDClientService] The credentials were not saved — a restarted app may not be able to reconnect: {ex}");
+            }
+        }
+
+        private void ClearReconnectCredentials()
+        {
+            try { _reconnectCredentialsStore?.Clear(); }
+            catch (Exception ex) { _logger?.KError($"[SDClientService] The credentials were not cleared: {ex}"); }
         }
 
         /// <summary>
@@ -290,6 +306,7 @@ namespace xpTURN.Klotho.Network
             ApplyOrPendExtraDelay(seedExtraDelay, seedSource);
 
             _heldByConnection = result.TakeHeld();
+            _linkLostByConnection = result.LostLink;
 
             _transport.OnDataReceived += HandleDataReceived;
             _transport.OnConnected += HandleConnected;
@@ -449,7 +466,7 @@ namespace xpTURN.Klotho.Network
             // Discard cold-start Reconnect credentials on graceful session end.
             // Process-shutdown paths pass keepReconnectCredentials=true so a relaunch can Reconnect.
             if (!keepReconnectCredentials)
-                _reconnectCredentialsStore?.Clear();
+                ClearReconnectCredentials();
 
             int prevPlayerCount = _players.Count;
             bool prevAllReady = AllPlayersReady;
@@ -461,6 +478,7 @@ namespace xpTURN.Klotho.Network
             _reconnectToken = 0;
             _reconnectState = ReconnectState.None;
             _heldByConnection = null;
+            _linkLostByConnection = null;
             _gameStartTime = 0;
             _localPlayerId = 0;
             Phase = SessionPhase.Disconnected;
@@ -574,10 +592,12 @@ namespace xpTURN.Klotho.Network
 
         // ── SD-only methods ──────────────────────────────────
 
+        // Not while reconnecting: the server takes only a reconnect request as the reconnected link's first message.
+        internal bool SendsClientInput => _reconnectState == ReconnectState.None;
+
         public void SendClientInput(int tick, ICommand command)
         {
-            // Not while reconnecting: the server takes only a reconnect request as the reconnected link's first message.
-            if (_reconnectState != ReconnectState.None)
+            if (!SendsClientInput)
                 return;
 
             // Serialize command
@@ -753,6 +773,11 @@ namespace xpTURN.Klotho.Network
         public void Update()
         {
             HandleHeldByConnection();
+            if (_linkLostByConnection is DisconnectReason lost)
+            {
+                _linkLostByConnection = null;
+                HandleDisconnected(lost);
+            }
             _transport?.PollEvents();
 
             UpdateReconnect();
@@ -1129,12 +1154,23 @@ namespace xpTURN.Klotho.Network
             int prevPlayerCount = _players.Count;
             bool prevAllReady = AllPlayersReady;
             _players.Add(newPlayer);
-            RaisePlayerCountIfChanged(prevPlayerCount);
-            RaiseAllPlayersReadyIfChanged(prevAllReady);
             if (msg.Entitlement != null && msg.Entitlement.Length > 0)
                 _logger?.KInformation($"[SDClientService][Entitlement] loaded via LateJoinNotification: playerId={msg.PlayerId}, bytes={msg.Entitlement.Length}");
 
-            OnPlayerJoined?.Invoke(newPlayer);
+            // A throw is contained, as on the server: it would cost this client the messages behind this one.
+            try
+            {
+                try { RaisePlayerCountIfChanged(prevPlayerCount); }
+                finally
+                {
+                    try { RaiseAllPlayersReadyIfChanged(prevAllReady); }
+                    finally { OnPlayerJoined?.Invoke(newPlayer); }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.KError($"[SDClientService][HandleLateJoinNotification] A subscriber threw as player {msg.PlayerId} joined — ignored: {ex}");
+            }
 
             _logger?.KInformation($"[SDClientService][HandleLateJoinNotification] Late join player added: playerId={msg.PlayerId}, joinTick={msg.JoinTick}");
         }
@@ -1259,7 +1295,8 @@ namespace xpTURN.Klotho.Network
                 // natural NetworkFailure path keeps Phase==Playing, so the setter's change-guard
                 // makes this a no-op there. Mirrors P2P HandleFullStateResponse.
                 Phase = SessionPhase.Playing;
-                OnReconnected?.Invoke();
+                try { OnReconnected?.Invoke(); }
+                catch (Exception ex) { _logger?.KError($"[SDClientService] An OnReconnected subscriber threw — ignored: {ex}"); }
             }
 
             OnServerFullStateReceived?.Invoke(msg.Tick, msg.StateData, msg.StateHash);
@@ -1393,7 +1430,7 @@ namespace xpTURN.Klotho.Network
             Phase = SessionPhase.Disconnected;
 
             // Any reject reason invalidates persisted credentials — discard.
-            _reconnectCredentialsStore?.Clear();
+            ClearReconnectCredentials();
 
             OnReconnectFailed?.Invoke((ReconnectRejectReason)msg.Reason);
         }

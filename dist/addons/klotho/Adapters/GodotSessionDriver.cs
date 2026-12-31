@@ -82,6 +82,8 @@ namespace xpTURN.Klotho.Godot
         // Drive one step. Public so headless/deterministic loops can pump with an explicit dt.
         public void Tick(float dt)
         {
+            var attached = Session;
+            var phase = attached?.NetworkService?.Phase;
             _transport?.PollEvents();   // idle pump — lets the connect/reconnect handshake complete
             PumpInflight();             // timeout watchdog for an in-flight connect/reconnect
 
@@ -91,8 +93,15 @@ namespace xpTURN.Klotho.Godot
             PreSessionUpdate?.Invoke(s, dt);
             if (s.IsStopped) { SelfDetach(s); return; }
 
+            if (s != attached) phase = s.NetworkService?.Phase;
             s.Update(dt);
             if (s.IsStopped) { SelfDetach(s); return; }
+            if (EndedBeforeTheMatch(phase, s))
+            {
+                // The game may have attached another session in a callback of this one.
+                if (Session == s) DetachAndStop(); else s.Stop();
+                return;
+            }
 
             PostSessionUpdate?.Invoke(s, dt);
         }
@@ -117,6 +126,11 @@ namespace xpTURN.Klotho.Godot
             if (ns != null && ns.Phase != SessionPhase.Playing)
                 Session.RequestClientShutdown();
         }
+
+        // A lost link ends a session that was not in the match when the step began: the host's state may have started the
+        // match ahead of the disconnect in the same poll, and a link lost before the session raises no disconnect here.
+        private static bool EndedBeforeTheMatch(SessionPhase? before, KlothoSession s)
+            => before < SessionPhase.Playing && s.NetworkService.Phase == SessionPhase.Disconnected;
 
         // The session stopped without DetachAndStop (framework-internal stop). Fire Stopping once and
         // detach so this does not re-fire every frame.

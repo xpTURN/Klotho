@@ -231,7 +231,7 @@ Of the four `IKlothoSessionObserver` state callbacks the controller implements o
 ### 5-4. HUD
 
 `P2pHud` displays:
-- **`StateText`** — current `SessionPhase` (`Synchronized` / `Countdown` / `Playing` / …). When you press Ready during `Synchronized`, a `(Ready)` suffix appears; Countdown and later phases drop the suffix because "all ready" is implied.
+- **`StateText`** — current `SessionPhase` (`Synchronized` / `Countdown` / `Playing` / …). After you press Ready, a `(Ready)` suffix appears while the phase is `Synchronized`; Countdown and later phases drop the suffix because "all ready" is implied.
 - **Score × 2 + Timer** — polled from PlayerComponent each `OnTickExecuted`.
 - **Result panel** — activated on `GameOverEvent`. Shows WIN / LOSE / DRAW based on `engine.LocalPlayerId`.
 

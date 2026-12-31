@@ -1,5 +1,214 @@
 # Changelog
 
+## [0.23.0] - 2026-12-31
+
+### Fixed
+
+- **A peer-to-peer host's Ready counts whenever it is pressed in the lobby.** After its last guest had left, the host's
+  phase fell to `Lobby`, and `SetReady` did nothing until another peer came; nor did it while a peer was connecting.
+  Nothing was logged. The host now goes back to `Synchronized`, where it was before, and its Ready counts at once. **A
+  game that watched for `Lobby` to notice that its last guest had left has to use `OnPlayerCountChanged`.** A `SetReady`
+  the session ignores, before the room is made or after it is left, now logs a warning.
+- **A player who is still connecting is no longer refused because the others got ready (peer-to-peer).** The match
+  started during the handshake, and the player got `RoomFull`. The start now waits for the handshake, up to 10 seconds
+  from when that player connected and never past 10 seconds after everyone in the room is ready, and not at all when the
+  room is full. The player then has to get ready too, so `OnAllPlayersReadyChanged` can come well before the countdown,
+  and come with false again before it. A player whose handshake is not over even then comes in as a late joiner (next
+  entry).
+- **A player who joins during the countdown comes in step with the others.** It got its state before the match had built
+  its world. Peer-to-peer it desynced as the match began and had to resync, at times another guest with it, or its game
+  threw in every tick for want of that world. From a server it played on an empty world for about a second, and the
+  match began about a second late for everyone. Its join now completes once the match runs: the join call returns then,
+  and the others get `OnPlayerJoined` and `OnPlayerCountChanged` then, so a lobby that reads `PlayerCount` counts it
+  later. An app that is gone by then takes no place, and neither does one that is gone when a server's identity check of
+  it ends. The wait does not use up its `connectTimeoutMs`, as long as that is well above 2 seconds and above the time
+  the host's or server's `OnInitializeWorld` and `OnGameStart` take, and an identity validator is still asked before it.
+  A player whose handshake or check is not over when the countdown begins comes in the same way, where it got
+  `RoomFull`, though its validator may have been told `IsLateJoin` false; with `AllowLateJoin` off it gets
+  `LateJoinDisabled`. This takes a host or server on this version. An app on an earlier version can join too, but gives
+  up with `TimedOut` where the wait outlasts its `connectTimeoutMs`. The player is not in the world the match begins
+  with: when others leave during the countdown, the match begins with those who are left, even if they are fewer than
+  `MinPlayers` or only one, and on a server even with nobody. **A game that ends its match when one player is left has
+  to wait until a second one has come in.** The Brawler sample now does: a match that a player began alone ended at
+  once, won by that player or, with a bot that was there before that player's character, by the bot, and now goes on.
+  Without bots, if nobody comes, it goes on until that player's stocks are gone, and then nobody wins, or until the time
+  limit. Once two characters have come in, a bot's included, a match of the sample now also ends when only one player
+  has stocks left while another has no character yet: one who left before getting it, one who is just coming in, or one
+  whose app is still loading. The last two then find the match over. Build the sample's apps and its server together.
+  With a new server, an app of an earlier build ends a match that one player began alone while the others play on, and
+  plays on alone after one that ended without such a character. The server's `--verify` can report a recording of either
+  from an earlier build as a claim mismatch. **A peer-to-peer guest whose own clock runs late now starts its match as
+  the host's first state arrives:** its countdown can end a little early, and `OnGameStart` can come from inside the
+  transport's poll. Upgrade the guests of a peer-to-peer game together with the host: a host lets the player in once its
+  guests have started, or a second after its own start, but one on an earlier version can still desync once, when it
+  starts later than that or the player's handshake ends just after the host's start.
+- **`GetPlayerConfig` gives each player's own `PlayerConfig`.** It gave the last one received for every player, the
+  local one included, on every peer-to-peer peer, server and client. An app on an earlier version still reads it so.
+- **A player who comes into a running peer-to-peer match gets the `PlayerConfig`s sent before.** It had none of them:
+  `GetPlayerConfig` gave null for the players who were there first. This takes a host on this version, whatever the
+  guest's. From a server it had them already. They come as the host's `IPlayerConfigEntitlementGuard` left them, and the
+  player's own guard sees them again, so a guard has to leave its own replacement unchanged. They are there from the
+  start of its session: read them with `GetPlayerConfig`, no `OnPlayerConfigReceived` comes for them, and a later one of
+  the same player comes with `firstTime` false. An app on this version, a server's client included, can already read
+  them in the `OnFullStateApplied` of the state it comes in with. An app restarted to reconnect still gets none, and a
+  player who joins in the lobby still does not get those sent before it joined, from a server either.
+- **An app that hangs while it joins or reconnects no longer holds the match up (peer-to-peer).** Its player kept its
+  place for as long as the link stayed open. On a host whose frames ran several ticks, some of the ticks it filled for
+  that player stayed empty and no peer verified past them, until the match ended. The host now fills every tick. A
+  player that has not finished its catch-up after 5 seconds and has sent nothing for as long counts as presumed dropped:
+  its app can start again and get back in at once, unless it was joining and had not made its session yet, as the
+  session stores the credentials. Otherwise it leaves `ReconnectTimeoutMs` later, and is told so (next entry). **An app
+  that takes longer than that to load, a scene between the connection and the session for example, now loses its place:
+  raise `ReconnectTimeoutMs` if yours can.** With `UsePrediction` off nothing changes: an app that hangs still holds the
+  match up.
+- **An app that has lost its place in the match is told so (peer-to-peer).** The host gives a player's place up when its
+  app has stood still for too long, and gives it to another app that reconnects as that player. The app that had it got
+  `OnPhaseChanged` with `Disconnected`, without a reason, and played on alone. Right after that it now gets
+  `OnReconnectFailed`, with `TimedOut` or `AlreadyConnected`. **It can come without `OnReconnecting` before it: a game
+  that does nothing in `OnReconnectFailed` has to leave the match there.** A game that stops its session at
+  `Disconnected` already does not get it. The stored credentials are cleared with `TimedOut` and stay with
+  `AlreadyConnected`, as the other app may have stored them. When the host's app quits, when the host cuts an app off
+  for bad data, and once the match has ended, only `Disconnected` comes, as before. This takes a host and a guest on
+  this version. Of two apps that ask to come back as one player at the same time, the one refused now gets
+  `AlreadyConnected` too, where it got `InvalidPlayer`. A game that clears the stored credentials itself when
+  `ReconnectAsync` fails should keep them with `AlreadyConnected`.
+- **A session made on a link that is already lost notices it.** An app that stood still at the end of its join or its
+  reconnect, until the link was gone, and made its session a frame or more after the connection was complete, made it
+  all the same, stayed in `Playing` alone and was told nothing. The session now handles the loss in its first `Update`:
+  it reconnects, or goes to `Disconnected`, and the driver stops one that was not in a match yet, also when the game has
+  left the room from a callback. A game that joins with `JoinAsync`, `JoinP2PAsync` or `JoinServerDrivenAsync` was told
+  already.
+- **Many callbacks of the game no longer cost a player its place when they throw.** One in `OnPlayerCountChanged` or
+  `OnAllPlayersReadyChanged` as a player came into a running match left that player out, though the host or server
+  counted it. Both now come once the join is complete, right before `OnPlayerJoined`. One in `OnPlayerCountChanged`,
+  `OnPlayerJoined` or `OnPlayerConfigReceived`, or in the `IPlayerConfigEntitlementGuard` or the
+  `IPropagatedTicketVerifier`, could end the match of a peer-to-peer guest that was there first, and one in the host's
+  `OnPlayerConfigReceived`, guard, verifier or `IPlayerIdentityValidator` everyone's. One in the verifier of the host or
+  of the app that came in kept that app out. A server's validator can answer later, through the handle it returns: a
+  throw in that handle stopped the whole room, with the match running in it, until the app whose ticket was being
+  checked gave up, and one in its `Dispose` as the room closed stopped the whole server. One in `OnResyncCompleted` as a
+  full state was applied cost a peer-to-peer guest its place, and one in `OnHashMismatch` or `OnDesyncDetected` left it
+  playing on in another state than the host's. One in `OnReconnected` or `OnResyncFailed` could cost a peer-to-peer
+  guest its place too. On a server's client that gives up its match, one in `OnResyncFailed` kept the match going,
+  without `OnMatchAborted`. One in `OnCatchupComplete` kept `OnLateJoinActivated`, where a game gives its first
+  commands, from ever coming. One in `Save` of the game's `IReconnectCredentialsStore`, or in its `IDeviceIdProvider` as
+  the credentials are made, kept a player out of the match, as it started or as the player came into it. One in `Clear`
+  stopped an app halfway as it left the room, its `Phase` still `Playing` and without `OnSessionStopped`, and kept
+  `OnReconnectFailed` from coming where a reconnect was refused. **In these places a throw is now caught and logged as
+  an error. So is one in `OnMatchReset`; one in `OnMatchEnded` or the replay's `OnRecordingStopped` as a full state is
+  applied; one in `OnPlayerJoined` as a player comes into a running match; and one in a peer-to-peer guest's
+  `OnGameStart` as the host's state starts its match.** `OnDesyncDetected` comes also when `OnHashMismatch` threw. A
+  `PlayerConfig` at which a guard threw is dropped by that peer, and by a host for everyone: a peer without that config
+  desyncs from the others if the simulation reads it. A player at whose ticket a guest's verifier threw keeps the name
+  the host gave and has no entitlement there, as with a ticket that does not verify. Where the host's verifier threw,
+  the host goes on with the entitlement its validator gave, or with none at its own ticket. Peers that hold different
+  entitlements for the same player desync if the simulation reads them. Where a peer-to-peer host's validator throws at
+  the ticket of a player who joins, or `IsComplete` or `Outcome` of a handle that a server waits for throws, that player
+  is refused with `IdentityValidationFailed`. A throw of the validator at the host's own ticket still leaves `HostGame`.
+  Only the log tells of a store that threw: after `Save` a restarted app may not get back into the match, after `Clear`
+  it may go back to one the player has left. **Do not let a callback throw:** elsewhere a throw can still leave
+  `Update`, and one that comes out of the transport's poll loses the messages behind it in that poll. One in a player's
+  own app can still end the match for that player, and one on the host or server can end it for everyone: for example,
+  as the match starts, in `OnInitializeWorld`, in `OnPhaseChanged` with `Playing`, in `OnAllPlayersReadyChanged` or in a
+  server's `OnGameStart`; as a player leaves, loses its link or comes back, in `OnPlayerCountChanged`, `OnPlayerLeft`,
+  `OnPlayerDisconnected`, `OnPlayerReconnected` or `OnReconnecting`; and while the match runs, in `OnSyncedEvent`, in
+  `OnExtraDelayChanged` of a peer-to-peer app or in a server's `OnFrameVerified`. One in the `OnPlayerCountChanged` of
+  the host or server as a player joins the lobby keeps that player out, and the match cannot start until that player's
+  app gives up. One in a server's `OnPlayerJoinedWorld` leaves the player who comes in without what the game makes for
+  it there. On a server's client one is caught in `OnReconnected`, `OnResyncFailed`, `OnCatchupComplete`,
+  `OnPlayerConfigReceived` and the credentials store, in `OnPlayerCountChanged`, `OnAllPlayersReadyChanged` and
+  `OnPlayerJoined` as another player comes into the running match, and in `OnHashMismatch`, `OnDesyncDetected`,
+  `OnMatchEnded` and the replay's `OnRecordingStopped` as a full state is applied, but not in `OnResyncCompleted`.
+- **A command the game gives while its app catches up or reconnects no longer makes it differ from the others
+  (peer-to-peer).** Given with `InputCommand` or `IssueOnce` after a late join or a restart to reconnect, before the
+  catch-up had ended, it could come for a tick the host had already filled for that player, and so could one given with
+  `InputCommand` while the app awaited a full state or had lost its link. The app then differed from the others for a
+  few ticks, or until it resynced, and at times the others resynced with it. `InputCommand` now drops such a command, a
+  system command aside. `IssueOnce` holds a reliable one until the app goes on, and gives any other again at its next
+  retry; after a resync that brings a state far behind the host the reliable one goes out about a round trip later than
+  before. Commands from `OnPollInput` are not affected. **A command given once with `InputCommand` during the catch-up,
+  while a full state is awaited, in `OnResyncCompleted` or `OnReconnected`, or in `OnMatchReset` when the reset came in
+  place of a state the app had asked for, could run and now does not, and no log says so. Give it with `IssueOnce`, or,
+  after a late join or a restart to reconnect, in `OnLateJoinActivated` itself.** That callback does not come after a
+  resync or a reconnect within the session, and for about 0.2 seconds after it a command given once can be lost to those
+  the game sends from `OnPollInput`, as before. This takes a guest on this version, whatever the host's.
+- **`IReliableCommandHandle` tells what went out.** `IssueCount` counted, and the log told as `Retry`, commands that
+  were never sent: ones dropped right after a peer-to-peer guest had caught up, resynced or reconnected, until the host
+  had answered it, ones for a tick that already has one of that player's, ones a server's client gives while it
+  reconnects, and on a peer-to-peer host every retry of an `IReliableCommand`. It now counts only what goes out or is
+  held to go out: it can be 0 after `IssueOnce`, and on a peer-to-peer host it stays at 1 while an `IReliableCommand` is
+  not confirmed; one of a server's client still counts as sent once. **A peer-to-peer game that gives up after a number
+  of tries has to count them in the factory it gives `IssueOnce`, which is still called at every retry.**
+  `OutstandingTargetTick` is -1 while nothing is out, and for a system command, which every `IReliableCommand` is: it
+  takes no input's place, so `WouldCollideAt` is false for it. A peer-to-peer game that sends no input where
+  `WouldCollideAt` is true left inputs out that it had no need to leave out. They now go out.
+- **A guest that was held up while it reconnected within its session comes back in step (peer-to-peer).** When its app
+  stood still for about 1.6 seconds or more at the defaults, or the host's state took several seconds to arrive on a
+  slow link, it sent commands for ticks the others could no longer roll back to, and it, and at times the other guests,
+  desynced. It now asks the host for a fresh state first, so `OnResyncCompleted` comes twice, and where states are slow
+  to arrive it can wait longer than before. This takes a guest on this version, whatever the host's. Upgrade the guests
+  together with the host: where the host's frames run several ticks, a guest on an earlier version that is held up that
+  long now desyncs, and at times the others resync with it, instead of holding the match up. **If the fresh state takes
+  longer than `ResyncMaxRetries` × 5 seconds to arrive, 15 at the default, the host resets every player to its own
+  state, and does so again while the link stays that slow:** raise `ResyncMaxRetries` if your states are that large. The
+  reconnect's state and the fresh one together have to arrive within about 5 seconds plus `ReconnectTimeoutMs`, or the
+  player loses its place: raise that too if yours take longer. With `CorrectiveResetCooldownMs` above its default of 5
+  seconds, such a match can end with `StateDivergence`.
+- **Two players who come in at about the same time no longer make a Unity host throw (peer-to-peer).** When the catch-up
+  of one ended while the other's went on, the host threw an `InvalidOperationException`, once, and lost the rest of that
+  frame. The match went on. A Godot host was not affected.
+- **A host with `UsePrediction` off no longer crashes when it has to wait for one guest's input while another is
+  disconnected (peer-to-peer).** The fill of the lost player's ticks called itself without end, and the process ended
+  with a stack overflow. An ordinary link loss in a match of three or more players was enough.
+
+### Compatibility
+
+- **Upgrade every app of a peer-to-peer match together, the host's and the guests'.** The message layouts are those of
+  0.22.0 and the versions can still play together. Most fixes above need the guest, the host or both on this version,
+  as their entries say, and a guest on an earlier version can desync where one on this version does not, for example
+  when it starts late in a match someone joined during the countdown, or was held up for long while it reconnected. A
+  host now puts a reason, 128 plus the `ReconnectRejectReason`, into the disconnect of an app that has lost its place;
+  an app on an earlier version only goes to `Disconnected`, as before. A server on this version takes apps on an
+  earlier one. **If your simulation reads `GetPlayerConfig`, do not mix versions, with a server either:** an earlier
+  app reads the last config received there, for whichever player, and can desync. Build the Brawler sample's apps and
+  its server together.
+- **What a game may have to change.** All but the last are peer-to-peer, and each is told in its entry above.
+  - It has to leave the match in `OnReconnectFailed` also when no `OnReconnecting` came before it.
+  - After its last guest has left, a host's phase is `Synchronized`, not `Lobby`: watch `OnPlayerCountChanged` instead.
+  - An `InputCommand` given while the app catches up, reconnects or awaits a full state is dropped, a system command
+    aside: use `IssueOnce`, or `OnLateJoinActivated` after a late join or a restart to reconnect.
+  - Where an app can take longer than 5 seconds plus `ReconnectTimeoutMs`, 65 at the defaults, to load as it comes into
+    a running match, raise `ReconnectTimeoutMs`.
+  - A rule that gives a command up after a number of tries has to count them in the factory given to `IssueOnce`, not
+    with `IssueCount`.
+  - An `IPlayerConfigEntitlementGuard` has to leave its own replacement unchanged: a late joiner's guard sees it again.
+  - Where a full state can take longer than `ResyncMaxRetries` × 5 seconds to arrive, 15 at the default, raise
+    `ResyncMaxRetries`.
+  - A rule that ends the match when one player is left has to wait until a second one has come in.
+
+### Tests
+
+- **Apps that stop while they come in, and Ready in the lobby.** 145 more dotnet test cases, 88 in
+  `P2PStandInLimitTests`, 30 in `P2PStandInLongFrameTests`, 26 in `P2PLobbyReadyTests` and one in
+  `P2PDropWithoutPredictionTests`: 118 fail on the code before, and the other 27 check that what already works stays the
+  same. Two tests that expected a host whose guest has left at `Lobby`, one in `HandshakeTests` and one in
+  `ReconnectTests`, expect it at `Synchronized`. The one on the `CatchupComplete` of a guest that reconnected within its
+  session too far behind the host is removed: such a guest asks for a fresh state instead.
+- **Joins during the countdown, apps that have lost their place, commands given while an app comes in, and code of the
+  game that throws.** 359 more dotnet test cases, 178 in `P2PStandInLimitTests`, 102 in `P2PCountdownJoinTests`, 63 in
+  `SdCountdownJoinTests`, 7 in `SdReconnectTokenTests`, 6 in `PeerMessageLimitTests`, 2 in
+  `ConnectionResultKeepsMessagesTests` and one in `RecoveryLadderUnitTests`: 285 fail on the code before, and the other
+  74 check that what already works stays the same. In `P2PInputCommandExtraDelayTests` three cases that expected a
+  command given during the catch-up to run on every peer expect it on none. In `P2PFullStateOwnReliableTests` three that
+  expected a held command in the very frame its state is applied allow it a round trip later. In
+  `P2PUnnoticedLinkLossTests` four expect `AlreadyConnected` where they expected `InvalidPlayer`, and the one in
+  `PlayerCountAccountingTests` on a handshake that ends after the start turns late join off. One in
+  `PeerMessageLimitTests` no longer expects a target tick for an `IReliableCommand`, and one in
+  `ReliableCommandTrackerTests` expects -1 after a resync. Five in `P2PCatchupFirstOwnTickTests` and four in
+  `P2PUnnoticedLinkLossTests`, on what the host does with a command of an app that comes in, send it as an older guest
+  does: the guest now drops it. The Brawler server's `--test` has seven more checks, on a player who is alone and on the
+  last one left.
+
 ## [0.22.0] - 2026-12-29
 
 ### Changed

@@ -188,7 +188,7 @@ public class BrawlerSettings
 Notes:
 - `BrawlerGameController.Update()` no longer polls session state. The per-frame `UpdateStatus` push was lifted — state / phase / player-count / ready-state changes are routed through the `IKlothoSessionObserver` callbacks `OnStateChanged` / `OnPhaseChanged` / `OnPlayerCountChanged` / `OnAllPlayersReadyChanged` (implemented on `BrawlerGameController`, registered via `KlothoFlowSetup.LifecycleObserver`). The session-Update loop lives in `KlothoSessionDriver` — wired via `Awake` hook registration. The spectator path also routes through the same driver since the framework now returns a `KlothoSession` from `_flow.SpectateAsync`.
 - `_entityViewUpdater` is the EntityViewUpdater field name (renamed from the older `_viewUpdater`); its setup runs via `InitializeViewSync(engine, simulation)` rather than a direct `Initialize(engine)` call. EVU also owns the built-in **PlayerViewRegistry** (player ↔ view lookup) — previously a sample-side helper.
-- `_credentialsStore` underpins cold-start auto-reconnect (`Start()` → `KlothoAutoReconnect.TryStart(...)` → `ReconnectAsync(ct)`). It is injected into the Flow via `KlothoFlowSetup.CredentialsStore` — no separate `InjectCredentialsStoreIntoSession()` call. Process-exit teardown (`OnApplicationQuit` / `OnDestroy` → `TeardownAll`) calls `_sessionDriver?.DetachAndStop(keepReconnectCredentials: true)` so persisted credentials survive into the next launch — `StopGame` (match-end / explicit stop) keeps the default `false` and discards them via the graceful session-end path.
+- `_credentialsStore` underpins cold-start auto-reconnect (`Start()` → `KlothoAutoReconnect.TryStart(...)` → `ReconnectAsync(ct)`). It is injected into the Flow via `KlothoFlowSetup.CredentialsStore` — no separate `InjectCredentialsStoreIntoSession()` call. Process-exit teardown (`OnApplicationQuit` / `OnDestroy` → `TeardownAll`) calls `_sessionDriver?.DetachAndStop(keepReconnectCredentials: true)` so persisted credentials survive into the next launch — `StopGame` (match-end / explicit stop) keeps the default `false` and discards them via the graceful session-end path, except after `AlreadyConnected`.
 - `BrawlerGameController` implements `IKlothoSessionObserver`, and `KlothoFlowSetup.LifecycleObserver = this` registers it as the single subscription site for session lifecycle (replaces per-event `+=` wiring across StartHost / JoinGame / Reconnect / StopGame).
 - `BrawlerPlayerConfig` is sent automatically on guest / reconnect paths via `KlothoFlowSetup.InitialPlayerConfigFactory`. The 3 controller-side `session.SendPlayerConfig(...)` calls (formerly in `StartHost` / `JoinGameAsync` / `ReconnectAsync`) are removed.
 - The spectator transport is instantiated by `KlothoFlowSetup.SpectatorTransportFactory` — `StartSpectatorAsync` no longer creates a `LiteNetLibTransport` inline. Replay loading goes through `_flow.StartReplayFromFile(path)` which throws `ReplayLoadException` on failure.
@@ -509,7 +509,7 @@ private async UniTaskVoid JoinGameAsync(CancellationToken ct)
 }
 ```
 
-`ReconnectAsync(ct)` mirrors this shape with `_flow.ReconnectAsync(_transport, creds, _sessionConfig, ct)` — Flow internally calls `KlothoConnectionAsync.ReconnectAsync` and reads `roomId` from the persisted credentials (`creds.RoomId`). It catches `ReconnectFailedException` and branches on `e.Reason` (a `ReconnectRejectReason` byte; e.g. `AlreadyConnected` triggers a user-choice fallback flow). EVU/ViewSync wiring is identical (single source: `OnSessionCreated`).
+`ReconnectAsync(ct)` mirrors this shape with `_flow.ReconnectAsync(_transport, creds, _sessionConfig, ct)` — Flow internally calls `KlothoConnectionAsync.ReconnectAsync` and reads `roomId` from the persisted credentials (`creds.RoomId`). It catches `ReconnectFailedException` and branches on `e.Reason` (a `ReconnectRejectReason` byte): `HandleReconnectFailure` clears the credentials, except after `AlreadyConnected`, shows the reason and goes back to the initial menu. EVU/ViewSync wiring is identical (single source: `OnSessionCreated`).
 
 IKlothoSessionObserver wires the lifecycle callbacks once at the Flow constructor (`LifecycleObserver = this`). The forwarded handler names match the prior `OnReconnecting / OnReconnectFailed(byte) / OnReconnected / OnLateJoinActive (forwarded from `IKlothoSessionObserver.OnCatchupComplete`) / OnResyncCompleted(int)` shape; the framework unsubscribes them at `Stop()` and then dispatches `OnSessionStopped()` so the game can do its own teardown (transport disconnect, null-out `_session`, etc.).
 
@@ -571,7 +571,6 @@ public class BrawlerSimulationCallbacks : ISimulationCallbacks
 
     public void OnPollInput(IKlothoEngine engine, int playerId, int tick)
     {
-        if (_spawnHandle != null && _spawnHandle.WouldCollideAt(tick)) return;
         if (HasCharacterFor(playerId)) _spawnHandle?.Confirm();
         // ... regular input handling ...
     }

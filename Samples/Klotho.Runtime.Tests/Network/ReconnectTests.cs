@@ -1229,15 +1229,15 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         [Test]
-        public void PeerDisconnect_BeforePlaying_HostReturnsToLobby()
+        public void PeerDisconnect_BeforePlaying_HostStaysSynchronized()
         {
             CompleteHandshake();
 
             _clientTransport.Disconnect();
             _hostService.Update();
 
-            Assert.AreEqual(SessionPhase.Lobby, _hostService.Phase,
-                "Pre-Playing disconnect should return to Lobby");
+            Assert.AreEqual(SessionPhase.Synchronized, _hostService.Phase,
+                "Pre-Playing disconnect should leave the host able to get ready");
             Assert.AreEqual(1, _hostService.PlayerCount, "Only host should remain");
         }
 

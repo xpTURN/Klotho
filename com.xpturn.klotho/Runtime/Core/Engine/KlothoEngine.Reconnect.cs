@@ -128,7 +128,7 @@ namespace xpTURN.Klotho.Core
         // the network service's _emptyCommandCache (which is single-use per call).
         private ICommand _engineEmptyCommandCache;
 
-        // Range fill for a player the quorum-miss watchdog presumes dropped. The watchdog tells no other peer, so each
+        // Range fill for a player the host presumes dropped. The host tells no other peer, so each
         // ran these ticks on its prediction of the player; at each tick in [fromTick, toTickInclusive] this inserts
         // that prediction, and the verified command is the one the host ran. At a tick below the current tick it is the
         // prediction the host ran there, taken from the pending predictions: a late command of the player that reached

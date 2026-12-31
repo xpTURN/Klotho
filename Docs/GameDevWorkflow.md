@@ -285,7 +285,7 @@ public class MySimulationCallbacks : ISimulationCallbacks, INetworkServiceReceiv
 
 For commands that must reach the deterministic timeline exactly once despite duplicate / past-tick rejects, use `engine.IssueOnce`. The framework `ReliableCommandTracker` owns the retry-interval cooldown, past-tick escalation, empty-move collision avoidance, and resync reset.
 
-> Mark the command `IReliableCommand` (subtype of `ISystemCommand`; add a serialized `[KlothoOrder] int SequenceNumber { get; set; }` + `OrderKey`) to route it onto the reliable channel — in **ServerDriven** the server assigns the execution tick (confirmed-only, no retry/escalation/`WouldCollideAt`); in **P2P** (or for a plain `IssueOnce` command) it uses the legacy path below. The call site is identical for both. Reliable commands are **not predicted** — latency-insensitive actions only (spawn / purchase / surrender).
+> Mark the command `IReliableCommand` (subtype of `ISystemCommand`; add a serialized `[KlothoOrder] int SequenceNumber { get; set; }` + `OrderKey`) to route it onto the reliable channel — in **ServerDriven** the server assigns the execution tick (confirmed-only, no retry/escalation/`WouldCollideAt`); in **P2P** (or for a plain `IssueOnce` command) it uses the legacy path below, where `WouldCollideAt` is always false for an `IReliableCommand`: it takes no input's place. The call site is identical for both. Reliable commands are **not predicted** — latency-insensitive actions only (spawn / purchase / surrender).
 
 ```csharp
 private Func<ICommand>          _spawnBuilder;     // bound delegate, single-alloc
@@ -303,7 +303,7 @@ private void SendSpawn(IKlothoEngine engine)
 
 public void OnPollInput(int playerId, int tick, ICommandSender sender)
 {
-    if (_spawnHandle != null && _spawnHandle.WouldCollideAt(tick)) return;   // empty-move skip
+    if (_spawnHandle != null && _spawnHandle.WouldCollideAt(tick)) return;   // for a plain command only: never true for an IReliableCommand
     if (HasCharacterFor(playerId)) _spawnHandle?.Confirm();                  // state-driven ack
     // ... regular per-tick input ...
 }

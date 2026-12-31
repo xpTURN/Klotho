@@ -161,7 +161,7 @@ namespace xpTURN.Klotho.Network
                 if (prefillStart + inputDelay + extraDelay - 1 > prefillEnd)
                     prefillEnd = prefillStart + inputDelay + extraDelay - 1;
             }
-            // The host goes on standing in for this player at its own current tick until the marker reaches it, past the
+            // The host goes on standing in for this player up to its own current tick until the marker reaches it, past the
             // ticks the catch-up brought: the prefill reaches past those stand-ins too (EstimateStandInEnd).
             int standInEnd = EstimateStandInEnd(LateJoinStandInMarginTicks);
             if (standInEnd > prefillEnd)
@@ -184,7 +184,7 @@ namespace xpTURN.Klotho.Network
         // How far the host's stand-ins for this player may run while this peer's catch-up end marker travels to the host:
         // the newest tick at which this peer holds another player's command, + marginTicks, or int.MinValue if it holds
         // none. A command carries its sender's current tick + InputDelay + RecommendedExtraDelay, and the host stands in
-        // at its own current tick, so with an extra delay that covers the round trip the stand-ins lie below it. A command
+        // up to its own current tick, so with an extra delay that covers the round trip the stand-ins lie below it. A command
         // more than MaxRollbackTicks + InSessionReconnectLeadMarginTicks − marginTicks past the current tick tells nothing
         // of the stand-ins: for each player the newest tick up to there counts, and the estimate stays within
         // MaxRollbackTicks + InSessionReconnectLeadMarginTicks of the current tick. GC-free.
@@ -217,18 +217,12 @@ namespace xpTURN.Klotho.Network
         }
 
         // Tells the host this guest's catch-up has ended and its own commands start at firstOwnTick, and waits for the
-        // host's answer (HandleStandInEnd). pastLeadCap: the host is further ahead than a first own tick may lie, so its
-        // stand-ins end past what this guest could take, and the guest neither waits nor takes an answer.
-        private void SendCatchupComplete(int firstOwnTick, bool pastLeadCap = false)
+        // host's answer (HandleStandInEnd).
+        private void SendCatchupComplete(int firstOwnTick)
         {
-            _standInEndsToSkip = pastLeadCap ? _standInEndsOutstanding + 1 : _standInEndsOutstanding;
+            _standInEndsToSkip = _standInEndsOutstanding;
             _standInEndsOutstanding++;
-            if (pastLeadCap)
-            {
-                _awaitsStandInEnd = false;
-                (_engine as KlothoEngine)?.CancelStandInEndWait();
-            }
-            else if (_engine is KlothoEngine engine)
+            if (_engine is KlothoEngine engine)
             {
                 int lastOwnSlotTick = engine.LastOwnSlotTick;
                 _standInFillFrom = lastOwnSlotTick >= firstOwnTick ? lastOwnSlotTick + 1 : firstOwnTick;
@@ -367,7 +361,7 @@ namespace xpTURN.Klotho.Network
 
         private int InputFrontier() => _engine.CurrentTick + _engine.InputDelay + _engine.RecommendedExtraDelay;
 
-        private int NewestTickTooLateForTheHost() => NewestKnownHostTick() - _simConfig.MaxRollbackTicks / 2;
+        internal int NewestTickTooLateForTheHost() => NewestKnownHostTick() - _simConfig.MaxRollbackTicks / 2;
 
         private void EndStandInEndWait(int standInEnd)
         {
@@ -498,23 +492,84 @@ namespace xpTURN.Klotho.Network
             int prevPlayerCount = _players.Count;
             bool prevAllReady = AllPlayersReady;
             _players.Add(newPlayer);
-            RaisePlayerCountIfChanged(prevPlayerCount);
-            RaiseAllPlayersReadyIfChanged(prevAllReady);
             if (ljnEntitlement != null && ljnEntitlement.Length > 0)
                 _logger?.KInformation($"[KlothoNetworkService][Entitlement] loaded via LateJoinNotification: playerId={msg.PlayerId}, bytes={ljnEntitlement.Length}");
 
-            OnPlayerJoined?.Invoke(newPlayer);
+            // A throw is contained, as on the host (CompleteLateJoinSync): it would cost this peer the messages behind this one,
+            // the new player's join command among them.
+            try
+            {
+                try { RaisePlayerCountIfChanged(prevPlayerCount); }
+                finally
+                {
+                    try { RaiseAllPlayersReadyIfChanged(prevAllReady); }
+                    finally { OnPlayerJoined?.Invoke(newPlayer); }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.KError($"[KlothoNetworkService][HandleLateJoinNotification] A subscriber threw as player {msg.PlayerId} joined — ignored: {ex}");
+            }
 
             _logger?.KInformation($"[KlothoNetworkService][HandleLateJoinNotification] Late join player added: playerId={msg.PlayerId}, joinTick={msg.JoinTick}");
         }
 
         // ── Late Join (Host) ──────────────────────
 
+        // Completes the late joins whose handshake ended during the countdown, once the engine has started and broadcast the
+        // tick-0 state: they join a running match, and no peer counts them among the players it started with. Update calls it
+        // on every frame of the match. A join waits for its peer's answer to a notice of the running match, and for every
+        // guest to have started: a guest of an earlier version, which starts on its own clock, would count the newcomer among
+        // the players of the start.
+        private void CompleteHeldLateJoins()
+        {
+            List<int> heldPeers = null;
+            foreach (var kvp in _peerSyncStates)
+            {
+                var state = kvp.Value;
+                if (!state.HeldForStart)
+                    continue;
+                if (state.StartNotice == 0)
+                {
+                    state.StartNotice = ++state.Attempt;
+                    SendSyncRequest(kvp.Key, state);
+                }
+                else if (state.AnsweredStartNotice && (EveryGuestHasStarted() || _sharedClock.SharedNow - _gameStartTime > GUEST_START_WAIT_MS))
+                    (heldPeers ??= new List<int>()).Add(kvp.Key);
+            }
+            if (heldPeers == null)
+                return;
+
+            for (int i = 0; i < heldPeers.Count; i++)
+            {
+                // The game may leave the room from a callback of the one before.
+                if (_peerSyncStates.TryGetValue(heldPeers[i], out var state))
+                    CompleteLateJoinSync(heldPeers[i], state);
+            }
+        }
+
+        // A guest sends its first command as it starts. A late joiner does not start with the others.
+        private bool EveryGuestHasStarted()
+        {
+            foreach (var kvp in _peerToPlayer)
+            {
+                if (!_maxCommandTickByPeer.ContainsKey(kvp.Key) && !(_peerSyncStates.TryGetValue(kvp.Key, out var state) && state.IsLateJoin))
+                    return false;
+            }
+            return true;
+        }
+
         private void CompleteLateJoinSync(int peerId, PeerSyncState state)
         {
-            // Identity validation gate — before slot reservation. P2P validation is synchronous.
-            if (!TryValidateIdentityP2P(peerId, isLateJoin: true, out bool validatorRan, out string vAccount, out string vDisplayName, out byte[] vEntitlement))
+            // Identity validation gate — before slot reservation. P2P validation is synchronous. A held join passed it before
+            // the hold.
+            if (!state.HeldForStart
+                && !TryValidateIdentityP2P(peerId, isLateJoin: true, out state.ValidatorRan, out state.Account, out state.DisplayName, out state.Entitlement))
                 return;
+            state.HeldForStart = false;
+            bool validatorRan = state.ValidatorRan;
+            string vAccount = state.Account, vDisplayName = state.DisplayName;
+            byte[] vEntitlement = state.Entitlement;
 
             // PlayerId allocation goes through TryReservePlayerSlot — the Post-GameStart
             // path bumps _nextPlayerId and _assignedPlayerIdCount; on overflow it rejects + cleans up.
@@ -544,8 +599,6 @@ namespace xpTURN.Klotho.Network
             int prevPlayerCount = _players.Count;
             bool prevAllReady = AllPlayersReady;
             _players.Add(newPlayer);
-            RaisePlayerCountIfChanged(prevPlayerCount);
-            RaiseAllPlayersReadyIfChanged(prevAllReady);
             _peerToPlayer[peerId] = newPlayerId;
             if (newPlayer.Entitlement != null && newPlayer.Entitlement.Length > 0)
                 _logger?.KInformation($"[KlothoNetworkService][Entitlement] loaded via LateJoinHost: playerId={newPlayerId}, bytes={newPlayer.Entitlement.Length}");
@@ -600,6 +653,7 @@ namespace xpTURN.Klotho.Network
                 if (_propagateOriginalTickets)
                     accept.RosterTickets.Add(_players[i].OriginalTicket ?? string.Empty);
             }
+            AddPlayerConfigs(accept);
             using (var serialized = _messageSerializer.SerializePooled(accept))
             {
                 _transport.Send(peerId, serialized.Data, serialized.Length, DeliveryMethod.ReliableOrdered);
@@ -666,9 +720,37 @@ namespace xpTURN.Klotho.Network
             // OnPlayerJoinedWorld callback it triggers never precedes the entitlement that callback reads.
             OnLateJoinPlayerAdded?.Invoke(newPlayerId, joinTick);
 
-            // 7. Notify existing peers
+            // 7. Tell the game, once the join is complete: it may leave the room from a callback, or throw. A throw keeps
+            // none of the other callbacks away, and is contained: the transport would drop the messages that came behind the
+            // joiner's last one.
             _logger?.KInformation($"[KlothoNetworkService][CompleteLateJoinSync] Late join sync complete: peerId={peerId}, playerId={newPlayerId}, joinTick={joinTick}");
-            OnPlayerJoined?.Invoke(newPlayer);
+            try
+            {
+                try { RaisePlayerCountIfChanged(prevPlayerCount); }
+                finally
+                {
+                    try { RaiseAllPlayersReadyIfChanged(prevAllReady); }
+                    finally { OnPlayerJoined?.Invoke(newPlayer); }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.KError($"[KlothoNetworkService][CompleteLateJoinSync] A subscriber threw as player {newPlayerId} joined — ignored: {ex}");
+            }
+        }
+
+        // The configs the players sent before the joiner came in, index-parallel to the roster.
+        private void AddPlayerConfigs(LateJoinAcceptMessage accept)
+        {
+            var data = new List<byte>();
+            for (int i = 0; i < _players.Count; i++)
+            {
+                byte[] config = _engine.TryGetPlayerConfig<Core.PlayerConfigBase>(_players[i].PlayerId, out var held)
+                    ? _messageSerializer.Serialize(held) : Array.Empty<byte>();
+                accept.PlayerConfigLengths.Add(config.Length);
+                data.AddRange(config);
+            }
+            accept.PlayerConfigData = data.ToArray();
         }
 
         private void HandleLateJoin(int peerId)

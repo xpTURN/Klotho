@@ -4,7 +4,8 @@ namespace xpTURN.Klotho.Network
 {
     /// <summary>
     /// Persisted credentials for cold-start Reconnect (app-restart recovery).
-    /// Saved at Phase = Playing entry and discarded on session end / reject / expiry / build-version mismatch.
+    /// Saved at Phase = Playing entry and discarded on session end / reject / expiry / build-version mismatch, but kept
+    /// after <see cref="ReconnectRejectReason.AlreadyConnected"/>: the app that has the place now may have saved them.
     /// </summary>
     [Serializable]
     public class PersistedReconnectCredentials
@@ -27,6 +28,9 @@ namespace xpTURN.Klotho.Network
     /// Decouples NetworkService / KlothoConnection from any Unity-specific storage backend.
     /// Production: PlayerPrefsReconnectCredentialsStore (Unity asmdef).
     /// Tests: InMemoryReconnectCredentialsStore.
+    /// The match does not depend on it: a throw in Save or Clear as the network service calls them is logged and goes no
+    /// further. Only the log tells of it: after Save a restarted app may not get back into the match, after Clear it may go
+    /// back to one the player has left.
     /// </summary>
     public interface IReconnectCredentialsStore
     {

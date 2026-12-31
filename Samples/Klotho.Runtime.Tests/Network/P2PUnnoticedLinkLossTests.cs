@@ -548,7 +548,7 @@ namespace xpTURN.Klotho.Network.Tests
             _guests.Add(first);
             Frames(8);
 
-            Assert.AreEqual(ReconnectRejectReason.InvalidPlayer, first.Refused);
+            Assert.AreEqual(ReconnectRejectReason.AlreadyConnected, first.Refused);
             CollectionAssert.AreEqual(new[] { _guests[0].Transport.LocalPeerId }, HeldRequests(), "the request that waits");
             _guests.Remove(first);
             AssertEveryonePlaysOn(2);
@@ -585,7 +585,11 @@ namespace xpTURN.Klotho.Network.Tests
             int closed = _hostTransport.DisconnectPeerCallCount;
             while (HeldRequests().Length == 1)
             {
-                _guests[0].Session.InputCommand(CommandPool.Get<ColdReconnectContinuousCommand>());
+                // As an older guest's InputCommand does.
+                var command = CommandPool.Get<ColdReconnectContinuousCommand>();
+                command.PlayerId = _guests[0].Service.LocalPlayerId;
+                command.Tick = _guests[0].Engine.CurrentTick + _guests[0].Engine.InputDelay + _guests[0].Engine.RecommendedExtraDelay;
+                _guests[0].Service.SendCommand(command);
                 Frame();
             }
             FramesUntil(() => _guests[0].Plays, 40);

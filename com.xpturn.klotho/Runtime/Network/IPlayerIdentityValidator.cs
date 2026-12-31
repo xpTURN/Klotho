@@ -26,6 +26,15 @@ namespace xpTURN.Klotho.Network
         /// for background use — it is passed by <c>in</c> (a stack reference) and must not be retained.
         /// Its string fields are immutable, so a copied request is safe to read from a background thread.
         /// </para>
+        /// <para>
+        /// Must not throw. A peer-to-peer host logs a throw, here or in the handle, and refuses the join with
+        /// <see cref="JoinFailReason.IdentityValidationFailed"/>. At its own ticket
+        /// (<see cref="IdentityValidationRequest.IsHostSelf"/>) the throw leaves <c>HostGame</c>: stop that session. A server
+        /// logs and refuses as well where <see cref="IIdentityValidation.IsComplete"/> or
+        /// <see cref="IIdentityValidation.Outcome"/> of a handle it waits for throws. A throw here, or as it first looks at the
+        /// handle, leaves the join unanswered, and the app gives up with <see cref="JoinFailReason.TimedOut"/>. A server only
+        /// logs one in <see cref="IDisposable.Dispose"/>.
+        /// </para>
         /// </summary>
         IIdentityValidation BeginValidate(in IdentityValidationRequest request);
     }
@@ -75,7 +84,8 @@ namespace xpTURN.Klotho.Network
         public readonly int PeerId;
         /// <summary>Reconnect device fingerprint (client-provided). Not an account identifier.</summary>
         public readonly string DeviceId;
-        /// <summary>True when this join arrives after the game has started (late join).</summary>
+        /// <summary>True when this join arrives after the game has started (late join). A player whose validation is still
+        /// running as the countdown begins is a late joiner too, though this was false when it began.</summary>
         public readonly bool IsLateJoin;
         /// <summary>True when the authority is validating its own ticket (the P2P host validating itself
         /// as it adds itself to the roster).</summary>

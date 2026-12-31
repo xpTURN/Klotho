@@ -10,8 +10,11 @@ namespace xpTURN.Klotho.Tests.Network
     {
         private PersistedReconnectCredentials _stored;
 
+        public bool Throws;
+
         public void Save(PersistedReconnectCredentials creds)
         {
+            if (Throws) throw new System.InvalidOperationException("the store");
             _stored = creds;
         }
 
@@ -22,6 +25,7 @@ namespace xpTURN.Klotho.Tests.Network
 
         public void Clear()
         {
+            if (Throws) throw new System.InvalidOperationException("the store");
             _stored = null;
         }
 

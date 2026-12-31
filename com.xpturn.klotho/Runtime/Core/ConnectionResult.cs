@@ -97,6 +97,9 @@ namespace xpTURN.Klotho.Core
         private System.Collections.Generic.List<(int peerId, byte[] data)> _held;
         private bool _holding;
 
+        // How the link was lost before that service was made; null while it is up.
+        internal Network.DisconnectReason? LostLink { get; private set; }
+
         internal void StartHolding()
         {
             _holding = true;
@@ -115,7 +118,11 @@ namespace xpTURN.Klotho.Core
             (_held ??= new System.Collections.Generic.List<(int, byte[])>()).Add((peerId, copy));
         }
 
-        private void StopHolding(Network.DisconnectReason reason) => TakeHeld();
+        private void StopHolding(Network.DisconnectReason reason)
+        {
+            LostLink = reason;
+            TakeHeld();
+        }
         private void StopHoldingOnConnect() => TakeHeld();
 
         // Ends the holding and hands over what was held; null when nothing was.

@@ -61,11 +61,12 @@ namespace xpTURN.Klotho.Core
         // CatchupComplete again after it.
         internal bool LastFullStateWasLaterResyncAnswer { get; private set; }
 
-        // Peer-to-peer guest: its own reliable commands, in sequence order, from when it asks for a full state or loses
-        // its link until it goes on from the state it applied. They are neither stored nor sent meanwhile, so the
-        // sequence number the host sends with the state stays the newest the host has taken: a command sent in between
-        // could run on the host at a tick this guest never runs it at. Applying the state adds those the input buffer
-        // held (ResetInputsAfterFullState).
+        // Peer-to-peer guest: its own reliable commands, in sequence order, from when it asks for a full state, loses its
+        // link or starts from the state it came in with, until it goes on from the state it applied and its catch-up, if it
+        // runs one, has ended. They are neither stored nor sent meanwhile, so the sequence number the host sends with the
+        // state stays the newest the host has taken: a command sent in between could run on the host at a tick this guest
+        // never runs it at, or one the host has stood in for this guest at. Applying a later state adds those the input
+        // buffer held (ResetInputsAfterFullState).
         private bool _holdsOwnReliableCommands;
         private readonly List<ICommand> _heldReliableCommands = new List<ICommand>();
 
@@ -131,7 +132,8 @@ namespace xpTURN.Klotho.Core
 
         // Total RequestFullStateResync invocations across the match. Separate from
         // _resyncRetryCount which resets after a completed resync; this counter never resets
-        // so the operator sees the lifetime resync-request burden.
+        // so the operator sees the lifetime resync-request burden. Update compares it too, to tell a request
+        // sent in the same update.
         private int _resyncRequestTotalCount;
         internal int ResyncRequestTotalCount => _resyncRequestTotalCount;
 
@@ -317,7 +319,14 @@ namespace xpTURN.Klotho.Core
             AbortMatch((AbortReason)reason);
         }
 
-        private void RequestFullStateResync()
+        // A throw is contained: what comes after it tells the host that this peer has given up, or ends the match.
+        private void RaiseResyncFailed()
+        {
+            try { OnResyncFailed?.Invoke(); }
+            catch (Exception ex) { _logger?.KError($"[KlothoEngine][FullStateResync] an OnResyncFailed subscriber threw — ignored: {ex}"); }
+        }
+
+        internal void RequestFullStateResync()
         {
             if (_resyncState != ResyncState.None)
                 return;
@@ -331,7 +340,7 @@ namespace xpTURN.Klotho.Core
             if (_resyncRetryCount > _simConfig.ResyncMaxRetries)
             {
                 _logger?.KError($"[KlothoEngine][FullStateResync] failed: max retry count exceeded");
-                OnResyncFailed?.Invoke();
+                RaiseResyncFailed();
                 // Rung-3 escalation: local retries are exhausted — hand the episode
                 // to the host's recovery ladder. Reset the retry counter so the desync path can
                 // attempt fresh local resyncs if the host's corrective reset restores flow.
@@ -361,9 +370,11 @@ namespace xpTURN.Klotho.Core
         {
             _holdsOwnReliableCommands = _networkService is KlothoNetworkService;
             _holdsUntilReset = false;
+            _reliableHoldMs = 0f;
         }
 
-        private void HoldReliableCommand(ICommand command)
+        // False when the list has the command already.
+        private bool HoldReliableCommand(ICommand command)
         {
             int sequence = ((IReliableCommand)command).SequenceNumber;
             int index = _heldReliableCommands.Count;
@@ -372,24 +383,26 @@ namespace xpTURN.Klotho.Core
             if (index > 0 && ((IReliableCommand)_heldReliableCommands[index - 1]).SequenceNumber == sequence)
             {
                 CommandPool.Return(command);
-                return;
+                return false;
             }
             _heldReliableCommands.Insert(index, command);
+            return true;
         }
 
-        // Once per update that runs ticks, after the network service's: this guest has applied the full state it asked
-        // for, or given it up, and its CatchupComplete is out. While another answer to its resync may still come the
-        // commands are held on: the host leaves out of that state what reaches it after it has served it. The answer
-        // comes once the host's cooldown has passed; a host that was sent several requests meanwhile answers only the
-        // last, so the hold ends ReliableHoldMs after the state applied at the latest. A guest that gave its resync up
-        // holds them until the host's reset (_holdsUntilReset), for RESYNC_TIMEOUT_MS at most. A frame counts for one tick
-        // interval at most, so that a hitch does not use up the hold. A command the game issues while these go out joins
-        // the list behind them.
+        // Once per update that runs ticks, after the network service's, and as a catch-up ends: this guest has applied the
+        // full state it asked for, or given it up, and its CatchupComplete is out. A catch-up that ends while the guest
+        // awaits another state, its link lost, releases nothing. While another answer to its resync may still come the
+        // commands are held on too: the host leaves out of that state what reaches it after it has served it.
+        // The answer comes once the host's cooldown has passed; a host that was sent several requests meanwhile answers
+        // only the last, so the hold ends ReliableHoldMs after the state applied at the latest. A guest that gave its
+        // resync up holds them until the host's reset (_holdsUntilReset), for RESYNC_TIMEOUT_MS at most. A frame counts
+        // for one tick interval at most, so that a hitch does not use up the hold. A command the game issues while these
+        // go out joins the list behind them.
         private void ReleaseHeldReliableCommands(float deltaTime)
         {
-            if (!_holdsOwnReliableCommands)
+            if (!_holdsOwnReliableCommands || _resyncState == ResyncState.Requested)
                 return;
-            if (_holdsUntilReset || _resyncAnswersAwaited > _resyncAnswersOverdue)
+            if (_holdsUntilReset || _resyncAnswersAwaited > _resyncAnswersOverdue || LiesTooFarBehindToSend())
             {
                 _reliableHoldMs += Math.Min(deltaTime * 1000f, _simConfig.TickIntervalMs);
                 if (_reliableHoldMs <= (_holdsUntilReset ? RESYNC_TIMEOUT_MS : ReliableHoldMs))
@@ -404,6 +417,13 @@ namespace xpTURN.Klotho.Core
             }
             _holdsOwnReliableCommands = false;
         }
+
+        // The host moves a reliable command that comes too late to a later tick, while this guest runs it at its own once
+        // it has filled its slots up to there: before the end of the host's stand-ins is known it must not lie that far
+        // behind when it sends one.
+        private bool LiesTooFarBehindToSend()
+            => _awaitsStandInEnd && _networkService is KlothoNetworkService service
+                && CurrentTick < service.NewestTickTooLateForTheHost();
 
         internal void EndResyncWait() => _resyncState = ResyncState.None;
 
@@ -520,11 +540,15 @@ namespace xpTURN.Klotho.Core
                     ecsSimDiag.LogStaticFingerprint(_logger, "ClientApplyMismatch");
                 }
 
-                OnHashMismatch?.Invoke(tick, localHash, stateHash);
                 // External notification only. Escalation accounting happens in the caller via
                 // RegisterDesyncForEscalation — calling it here would be suppressed by the
-                // in-progress guard (_resyncState is still Applying at this point).
-                OnDesyncDetected?.Invoke(localHash, stateHash);
+                // in-progress guard (_resyncState is still Applying at this point). A throw is contained, as
+                // OnFullStateApplied's is (FinishFullStateApply): it would leave the state half applied, and a guest
+                // whose resync never ends sends none of its input.
+                try { OnHashMismatch?.Invoke(tick, localHash, stateHash); }
+                catch (Exception ex) { _logger?.KError($"[KlothoEngine][FullStateResync] an OnHashMismatch subscriber threw at tick={tick} — ignored: {ex}"); }
+                try { OnDesyncDetected?.Invoke(localHash, stateHash); }
+                catch (Exception ex) { _logger?.KError($"[KlothoEngine][FullStateResync] an OnDesyncDetected subscriber threw at tick={tick} — ignored: {ex}"); }
             }
 
             // 2. Reset snapshot manager
@@ -605,7 +629,8 @@ namespace xpTURN.Klotho.Core
                 if (endEvt != null)
                 {
                     _matchEndedDispatched = true;
-                    OnMatchEnded?.Invoke(tick, endEvt);
+                    try { OnMatchEnded?.Invoke(tick, endEvt); }
+                    catch (Exception ex) { _logger?.KError($"[KlothoEngine][FullStateResync] an OnMatchEnded subscriber threw at tick={tick} — ignored: {ex}"); }
                 }
             }
 
@@ -780,7 +805,6 @@ namespace xpTURN.Klotho.Core
                 while ((own = _inputBuffer.TakeReliableCommand(LocalPlayerId)) != null)
                     HoldReliableCommand(own);
                 _reliableHighWaterScratch.Remove(LocalPlayerId);
-                _reliableHoldMs = 0f;
                 _hostReliableSequence = ((KlothoNetworkService)_networkService).FullStateNewestReliableSequence;
             }
             _inputBuffer.Clear();
@@ -854,9 +878,17 @@ namespace xpTURN.Klotho.Core
             if (!_replaySystem.IsRecording) return;
             if (reason != ApplyReason.CorrectiveReset && reason != ApplyReason.ResyncRequest) return;
             int truncateAt = preResetTotalTicks < 0 ? 0 : preResetTotalTicks;
-            _replaySystem.StopRecording(truncateAt, reason == ApplyReason.CorrectiveReset
-                ? ReplayEndReason.CorrectiveReset
-                : ReplayEndReason.ResyncRequest);
+            // A throw is contained, as OnResyncCompleted's is: the recording has ended by then.
+            try
+            {
+                _replaySystem.StopRecording(truncateAt, reason == ApplyReason.CorrectiveReset
+                    ? ReplayEndReason.CorrectiveReset
+                    : ReplayEndReason.ResyncRequest);
+            }
+            catch (Exception ex)
+            {
+                _logger?.KError($"[KlothoEngine][Replay] an OnRecordingStopped subscriber threw at tick={resetTick} — ignored: {ex}");
+            }
             _logger?.KWarning($"[KlothoEngine][Replay] truncated at {reason}: resetTick={resetTick}, totalTicks={truncateAt}");
         }
 
@@ -1219,7 +1251,6 @@ namespace xpTURN.Klotho.Core
             // Resync path: state restoration + event firing
             if (isResync)
             {
-                _resyncState = ResyncState.None;
                 if (hashMatched)
                 {
                     _hasCompletedResync = true;
@@ -1231,10 +1262,15 @@ namespace xpTURN.Klotho.Core
                         _logger?.KWarning($"[KlothoEngine][FullStateResync] complete: tick={tick} (WITH a failed peer-local derivative rebuild — see the preceding KError)");
                     else
                         _logger?.KWarning($"[KlothoEngine][FullStateResync] complete: tick={tick}");
-                    OnResyncCompleted?.Invoke(tick);
+                    // The marker of this state's catch-up goes out after this: a reliable command the game gives here
+                    // waits for it, and any other but a system command is dropped. A throw is contained: that marker would
+                    // not go, and the host would count the player as dropped.
+                    try { OnResyncCompleted?.Invoke(tick); }
+                    catch (Exception ex) { _logger?.KError($"[KlothoEngine][FullStateResync] an OnResyncCompleted subscriber threw at tick={tick} — ignored: {ex}"); }
                 }
                 else
                 {
+                    _resyncState = ResyncState.None;
                     // Bridge into the desync escalation pipeline: the resync state
                     // is None again here, so the in-progress guard does not suppress it. No rung-1
                     // rollback — a mismatch right after applying a full state is a divergence in
@@ -1248,8 +1284,12 @@ namespace xpTURN.Klotho.Core
             if (isCorrectiveReset && hashMatched)
             {
                 _logger?.KWarning($"[KlothoEngine][CorrectiveReset] state restored at tick={tick}, firing OnMatchReset");
-                OnMatchReset?.Invoke(ResetReason.StateDivergence);
+                try { OnMatchReset?.Invoke(ResetReason.StateDivergence); }
+                catch (Exception ex) { _logger?.KError($"[KlothoEngine][CorrectiveReset] an OnMatchReset subscriber threw at tick={tick} — ignored: {ex}"); }
             }
+
+            if (isResync && hashMatched)
+                _resyncState = ResyncState.None;
         }
 
         // Serves a spectator the state at the first tick within the rollback window that holds an unsealed empty command, or

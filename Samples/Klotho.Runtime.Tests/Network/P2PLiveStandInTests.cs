@@ -535,7 +535,7 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.LessOrEqual(run.HostLag, MostHostLag, $"the host's verified tick behind its current tick at the end {run}");
         }
 
-        // T9 — a reconnect held up past the rollback window: its commands start at the current tick, and the match ends
+        // T9 — a reconnect held up past the rollback window: it asks for a fresh state, and the match ends
         // with the same state on every peer and g1 caught up.
         [Test]
         public void AReconnectHeldUpPastTheRollbackWindow_EndsWithTheSameState([Values(3, 4)] int peers, [Values(1, 4, 8, 12)] int link, [Values(120, 200)] int stall)

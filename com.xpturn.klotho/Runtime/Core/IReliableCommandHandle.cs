@@ -15,7 +15,14 @@ namespace xpTURN.Klotho.Core
         /// <summary>Command type id of the first sent cmd. Retries must produce the same type — used to filter reject events.</summary>
         int CommandTypeId { get; }
 
-        /// <summary>Total number of sends (initial + retries).</summary>
+        /// <summary>
+        /// Number of times the command was sent, or was held to be sent later (initial + retries). One that was dropped is
+        /// not counted, so it can be 0 after <see cref="IKlothoEngine.IssueOnce"/>. A reliable command
+        /// (<c>IReliableCommand</c>) that the engine sends again because of a full state is not counted, but a peer-to-peer
+        /// guest's next retry comes right after that state, and is counted unless the host has the command already or this
+        /// guest still holds it. One of a peer-to-peer host stays at 1: no retry of it is sent. One of a ServerDriven client
+        /// has no retries: it counts as 1 from the start, also when it is lost on the way.
+        /// </summary>
         int IssueCount { get; }
 
         /// <summary>Per-command extra delay currently applied to retries. Bumped on PastTick reject by ExtraDelayStep, capped at ExtraDelayMax.</summary>
@@ -25,16 +32,19 @@ namespace xpTURN.Klotho.Core
         bool IsResolved { get; }
 
         /// <summary>
-        /// Target tick of the last sent retry that is currently outstanding on the wire
+        /// Target tick of the last send, without the engine's RecommendedExtraDelay
         /// (= sendTick + InputDelay + CurrentExtraDelay, where sendTick is the tick at which the
-        /// last InputCommand was emitted). -1 if no send has happened yet. Used by the caller's
-        /// OnPollInput to skip emitting per-tick filler cmds that would collide with this slot.
+        /// last InputCommand was emitted): the command itself goes out for a tick at least that much later. -1 if no send has
+        /// happened yet or since the last resync or reconnect (<see cref="IKlothoEngine.OnResyncCompleted"/>), and for a
+        /// command that holds no input slot (<c>ISystemCommand</c>, and so every <c>IReliableCommand</c>). Used by the
+        /// caller's OnPollInput to skip emitting per-tick filler cmds that would collide with this slot.
         /// </summary>
         int OutstandingTargetTick { get; }
 
         /// <summary>
         /// Returns true if a sender.Send at the given OnPollInput tick would collide with the
-        /// outstanding retry's target tick (single cmd per (tick, playerId) slot, last write wins).
+        /// outstanding retry's target tick (single cmd per (tick, playerId) slot, which keeps the first one: the input
+        /// would be lost).
         /// </summary>
         bool WouldCollideAt(int pollTick);
 

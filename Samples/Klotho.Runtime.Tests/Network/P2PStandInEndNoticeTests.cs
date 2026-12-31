@@ -57,8 +57,8 @@ namespace xpTURN.Klotho.Network.Tests
 
         static int OwnFloor(TestPeer guest) => (int)OwnCommandFloorField.GetValue(guest.Engine);
 
-        static void SendTheMarker(TestPeer guest, int firstOwnTick, bool pastLeadCap = false)
-            => SendCatchupCompleteMethod.Invoke(guest.NetworkService, new object[] { firstOwnTick, pastLeadCap });
+        static void SendTheMarker(TestPeer guest, int firstOwnTick)
+            => SendCatchupCompleteMethod.Invoke(guest.NetworkService, new object[] { firstOwnTick });
 
         static void TakeTheAnswer(TestPeer guest, int playerId, int tick)
             => HandleStandInEndMethod.Invoke(guest.NetworkService, new object[] { new CatchupCompleteMessage { PlayerId = playerId, FirstOwnTick = tick } });
@@ -294,26 +294,6 @@ namespace xpTURN.Klotho.Network.Tests
             TakeTheAnswer(G1, G1.LocalPlayerId, current + 9);
             Assert.IsFalse(Awaits(G1), "g1 took the answer to its second marker");
             Assert.GreaterOrEqual(OwnFloor(G1), current + 10, "the start of g1's own commands");
-        }
-
-        // A marker sent with the host further ahead than a first own tick may lie: the guest neither waits nor takes the
-        // answer, and it ends a wait already on.
-        [Test]
-        public void AMarkerPastTheLeadCap_NeitherWaitsNorTakesTheAnswer([Values(false, true)] bool afterAnother)
-        {
-            Start(new SimulationConfig(), 120);
-            G1.Transport.LinkLatencyFrames = 20;
-            for (int i = 0; i < 20; i++)
-                _h.Tick();
-            int current = G1.Engine.CurrentTick;
-            if (afterAnother)
-                SendTheMarker(G1, current);
-            SendTheMarker(G1, current, pastLeadCap: true);
-
-            Assert.IsFalse(Awaits(G1), "g1 does not wait");
-            for (int i = 0; i < (afterAnother ? 2 : 1); i++)
-                TakeTheAnswer(G1, G1.LocalPlayerId, current + 9);
-            Assert.AreEqual(int.MinValue, OwnFloor(G1), "the start of g1's own commands");
         }
 
         // A guest that takes the answer as a message it does not know — an older guest — stays connected and in step.
@@ -860,7 +840,7 @@ namespace xpTURN.Klotho.Network.Tests
                 _h.Tick();
             var service = G1.NetworkService;
             var update = (Action<float>)UpdateStandInEndWaitMethod.CreateDelegate(typeof(Action<float>), service);
-            var send = (Action<int, bool>)SendCatchupCompleteMethod.CreateDelegate(typeof(Action<int, bool>), service);
+            var send = (Action<int>)SendCatchupCompleteMethod.CreateDelegate(typeof(Action<int>), service);
             var take = (Action<CatchupCompleteMessage>)HandleStandInEndMethod.CreateDelegate(typeof(Action<CatchupCompleteMessage>), service);
             int current = G1.Engine.CurrentTick;
             var answer = new CatchupCompleteMessage { PlayerId = G1.LocalPlayerId, FirstOwnTick = current + 5 };
@@ -874,7 +854,7 @@ namespace xpTURN.Klotho.Network.Tests
                 {
                     for (int i = 0; i < 100; i++)
                     {
-                        send(current, false);
+                        send(current);
                         for (int f = 0; f < 5; f++)
                             update(FrameSeconds);
                         take(answer);

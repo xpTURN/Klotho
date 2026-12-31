@@ -255,7 +255,7 @@ When a player is evicted, its per-player state is dropped and the `byte[]` is ga
 
 1. **Never on the roster wire.** The entitlement (and, in P2P, the ticket) live outside `IPlayerInfo`, so they never end up in `RosterEntry`. `GetPlayerEntitlement` is the only door.
 2. **Frozen once published.** The `byte[]` you hand the core is immutable thereafter. That's what makes caches and the seed path safe to share it by reference.
-3. **P2P must be bit-identical everywhere.** The seed, the clamp, and the in-match no-op all have to produce the same result on every peer. No RNG, no floats, no culture-sensitive or dictionary-order logic — any of those desyncs tick-0.
+3. **P2P must be bit-identical everywhere.** The seed, the clamp, and the in-match no-op all have to produce the same result on every peer. No RNG, no floats, no culture-sensitive or dictionary-order logic — any of those desyncs tick-0. The guard also runs again on a P2P late joiner, for the configs sent before it came in, so it has to leave its own replacement unchanged. It must not throw either: a peer whose guard threw goes without that config, and if it was the host's guard, everyone does.
 4. **Fully opt-in.** No hook configured → `GetPlayerEntitlement` returns `null` → guard/gate skipped, P2P propagation off, `PlayerConfig` behaves exactly as before.
 5. **SD client bytes are read-only.** A client holds the propagated bytes for display (UI), but the *seed* is authored server-side and delivered in the Initial FullState. Client code must treat `GetPlayerEntitlement` as read-only and never re-seed simulation from it.
 

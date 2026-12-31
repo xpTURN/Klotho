@@ -145,5 +145,37 @@ namespace xpTURN.Klotho.Network.Tests
             }
             h.Reset();
         }
+
+        [Test]
+        public void AServiceThatLeavesBeforeItsFirstUpdate_ForgetsTheLinkLostBeforeIt([Values(false, true)] bool serverDriven)
+        {
+            var h = Playing(out var log);
+            var transport = new TestTransport();
+            var result = Connect(h, log, transport);
+            transport.SimulateDisconnect(DisconnectReason.RemoteDisconnect);
+            var factory = new CommandFactory();
+            SessionPhase nextRoom;
+            if (serverDriven)
+            {
+                var client = new ServerDrivenClientService();
+                client.InitializeFromConnection(result, factory, log);
+                client.LeaveRoom();
+                client.JoinRoom("next");
+                client.Update();
+                nextRoom = client.Phase;
+            }
+            else
+            {
+                var service = new KlothoNetworkService();
+                service.InitializeFromConnection(result, factory, log);
+                service.LeaveRoom();
+                service.JoinRoom("next");
+                service.Update();
+                nextRoom = service.Phase;
+            }
+
+            Assert.AreEqual(SessionPhase.Lobby, nextRoom);
+            h.Reset();
+        }
     }
 }

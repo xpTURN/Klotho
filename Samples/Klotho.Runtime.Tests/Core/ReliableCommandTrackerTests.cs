@@ -74,12 +74,14 @@ namespace xpTURN.Klotho.Tests.Core
         public void OnResyncCompleted_ResetsLastAttemptTick()
         {
             var (tracker, handle) = NewTrackerWithHandle();
+            handle.OutstandingTargetTick = SeedTick + 4;
             Assert.AreEqual(SeedTick, handle.LastAttemptTick, "precondition: LastAttemptTick seeded");
 
             InvokeHandleResyncCompleted(tracker, restoredTick: 0);
 
             Assert.AreEqual(-1, handle.LastAttemptTick,
                 "FullState resync must invalidate the outstanding handle's LastAttemptTick");
+            Assert.AreEqual(-1, handle.OutstandingTargetTick, "... and its target tick, which is of the time before the state");
         }
 
         [Test]
@@ -169,7 +171,7 @@ namespace xpTURN.Klotho.Tests.Core
 
         // --- WouldCollideAt collision-tick correctness ---------------------------------------
         // The accurate collision tick is OutstandingTargetTick - InputDelay (the tick whose
-        // input slot the outstanding spawn cmd targets). The former 1st clause
+        // input slot the outstanding command targets; a reliable one holds none). The former 1st clause
         // (pollTick == LastAttemptTick) was a stale CurrentTick-axis check: equivalent to the
         // accurate clause when extraDelay == 0, but a false positive once extraDelay > 0
         // (PastTick escalation), suppressing the empty-move filler at a non-colliding tick.

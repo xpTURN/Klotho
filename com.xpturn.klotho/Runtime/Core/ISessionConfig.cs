@@ -48,7 +48,8 @@ namespace xpTURN.Klotho.Core
         // --- LateJoin / Reconnect Policy ---
 
         /// <summary>
-        /// Whether Late Join is allowed. If false, requests from new players to join while the game is in progress are rejected.
+        /// Whether Late Join is allowed. If false, a new player who asks to join once the countdown has begun, or whose
+        /// handshake is not over when it begins, is refused with <c>JoinFailReason.LateJoinDisabled</c>.
         /// </summary>
         bool AllowLateJoin { get; }
 
@@ -61,7 +62,9 @@ namespace xpTURN.Klotho.Core
 
         /// <summary>
         /// Reconnect timeout (milliseconds). If a player does not reconnect within this window after disconnecting, they are removed.
-        /// Guests also stop attempting to reconnect once this time elapses.
+        /// Guests also stop attempting to reconnect once this time elapses. It runs as well for a player a peer-to-peer
+        /// host presumes dropped while its link is up, such as one whose app is still loading 5 s after it came into a
+        /// running match.
         /// Range: 1000 or greater. Typically 10000~60000ms.
         /// </summary>
         int ReconnectTimeoutMs { get; }
@@ -115,6 +118,7 @@ namespace xpTURN.Klotho.Core
         /// Game start countdown duration (milliseconds). After all players are ready,
         /// the game starts simultaneously after waiting this duration based on SharedClock.
         /// Compensates for network latency differences to guarantee a synchronized start.
+        /// A player who joins during it comes in, as a late joiner, once the match runs.
         /// Range: 0 or greater. 0 means immediate start.
         /// </summary>
         int CountdownDurationMs { get; }

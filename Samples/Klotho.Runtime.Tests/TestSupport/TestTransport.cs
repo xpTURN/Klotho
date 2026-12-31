@@ -70,6 +70,12 @@ namespace xpTURN.Klotho.Helper.Tests
         public Func<int, byte[], bool> DropIncoming { get; set; }
 
         /// <summary>
+        /// When true, an exception that a subscriber lets out of PollEvents loses the messages which that poll had yet to
+        /// deliver, as LiteNetLib does. When false they stay for the next poll.
+        /// </summary>
+        public bool ThrowLosesThePoll { get; set; }
+
+        /// <summary>
         /// Starts the next frame of the link-latency clock.
         /// </summary>
         public static void AdvanceFrame() => _frame++;
@@ -164,6 +170,17 @@ namespace xpTURN.Klotho.Helper.Tests
         }
 
         public void PollEvents()
+        {
+            try { DeliverEvents(); }
+            catch when (ThrowLosesThePoll)
+            {
+                _latencyHeld.RemoveAll(entry => entry.releaseFrame <= _frame);
+                _incomingMessages.Clear();
+                throw;
+            }
+        }
+
+        private void DeliverEvents()
         {
             if (_deferredPeerDisconnects.Count > 0)
             {

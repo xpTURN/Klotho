@@ -45,7 +45,8 @@ namespace xpTURN.Klotho.Core
         Running,
         /// <summary>
         /// Lockstep client (prediction OFF) only: a player's input is missing for the current tick — halt and wait.
-        /// Returns to Running automatically once CanAdvanceTick() succeeds. Replay seek also uses this transiently.
+        /// Returns to Running automatically when a command arrives and every player's command for the current tick is there.
+        /// Replay seek also uses this transiently.
         /// </summary>
         Paused,
         /// <summary>
@@ -293,7 +294,12 @@ namespace xpTURN.Klotho.Core
         /// for specific commands without changing the global InputDelayTicks. A peer-to-peer engine ignores it:
         /// no peer would fill the ticks the lead skips, so the session's verified tick would stop at the first of them.
         /// It places a system command (<c>ISystemCommand</c>) at a tick after the last one the local player's input has
-        /// gone out for.
+        /// gone out for. It drops any other command while the host may be standing in for the local player: after a late
+        /// join or a restart to reconnect until <see cref="IViewCallbacks.OnLateJoinActivated"/> comes, and from a link
+        /// loss or a request for a full state until the state is applied and the host has answered that it no longer
+        /// stands in, about one round trip later. For about 0.2 s after <c>OnLateJoinActivated</c> a command given once can
+        /// also be lost to those the game sends from <c>OnPollInput</c>: give it in that callback itself, or with
+        /// <see cref="IssueOnce"/>.
         /// </summary>
         void InputCommand(ICommand command, int extraDelay = 0);
 
@@ -305,8 +311,8 @@ namespace xpTURN.Klotho.Core
         /// Use for commit-exactly-once commands (e.g. character spawn) whose ack is observable in the
         /// simulation frame.
         /// <para>
-        /// <paramref name="commandFactory"/> is invoked once per send (initial + retries). The factory
-        /// should acquire a fresh instance from <c>CommandPool</c> and populate its payload from
+        /// <paramref name="commandFactory"/> is invoked as the command is issued and at every retry, also for one that does
+        /// not go out. The factory should acquire a fresh instance from <c>CommandPool</c> and populate its payload from
         /// current engine state — retries pick up newer state (e.g. PlayerConfig arrived after the first
         /// attempt). Use a bound method group rather than a lambda capturing locals to avoid per-call GC.
         /// The framework takes ownership of each returned instance; the caller must not return it to
@@ -318,7 +324,17 @@ namespace xpTURN.Klotho.Core
         /// <c>KlothoNetworkService.MaxReliableCommandsPerTick</c> of the local player's reliable commands is placed
         /// on the next tick, and one issued after the local player's input for its tick has gone out is placed on the
         /// tick after that input's. Each retry carries the sequence number of the first send. A guest holds one issued
-        /// while it awaits a full state, of a resync or of a reconnect, and sends it once it goes on from that state.
+        /// while it awaits a full state, of a resync or of a reconnect, and while it catches up from the state it came in
+        /// with, and sends it once it goes on from that state. Any other command it issues then, or before the host has
+        /// answered that it no longer stands in for it, a system command aside, does not go out.
+        /// </para>
+        /// <para>
+        /// A command does not go out in three cases: the one above; when its tick already has a command of the local player's;
+        /// and while a ServerDriven client is reconnecting, unless the command is a reliable one. It is then made again every
+        /// <see cref="ReliabilityPolicy.RetryIntervalTicks"/>, and is not counted until it goes out. A retry of a peer-to-peer
+        /// host's own reliable command, and of a guest's that a full state showed the host to have, is made too, but neither
+        /// sent nor counted. A reliable command of a ServerDriven client is counted as it is issued, and is sent again after a
+        /// full state, but not after the first one the client gets, also when that comes with a reconnect.
         /// </para>
         /// <para>
         /// A command past what the authority takes from a peer (<c>MaxPeerMessageBytes</c> of the network service) is
@@ -685,6 +701,8 @@ namespace xpTURN.Klotho.Core
         /// <summary>
         /// Raised when player config data is received (playerId, firstTime).
         /// firstTime is true if this is the first time the config for this player is received.
+        /// A player who comes into a match has the configs sent before from the start of its session: this does not come
+        /// for them, and a later one of the same player comes with firstTime false.
         /// </summary>
         event Action<int, bool> OnPlayerConfigReceived;
     }

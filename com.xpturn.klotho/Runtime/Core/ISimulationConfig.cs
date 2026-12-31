@@ -67,7 +67,8 @@ namespace xpTURN.Klotho.Core
 
         /// <summary>
         /// Maximum retry count for Full State Resync.
-        /// When desyncs occur DesyncThresholdForResync times in a row, a Resync is attempted;
+        /// When desyncs occur DesyncThresholdForResync times in a row, or a peer-to-peer guest was held up too long
+        /// while it reconnected within its session, a Resync is attempted;
         /// if this count is exceeded, the OnResyncFailed event is raised.
         /// Range: 1 or greater.
         /// </summary>
@@ -197,7 +198,9 @@ namespace xpTURN.Klotho.Core
         /// transport-level DisconnectTimeout fires.
         /// Range: 0 or greater. 0 disables the watchdog. Typically 20 (1s @ 50ms tick).
         /// Tuning: too low causes false-positive rollback thrash on normal jitter; too high
-        /// delays recovery. Safe range 10~80, sweet spot 20~40.
+        /// delays recovery. It acts only while this value and InputDelayTicks + extra delay + 12 are
+        /// both below MaxRollbackTicks, and never with UsePrediction off. Safe range 10 to
+        /// MaxRollbackTicks - 1, sweet spot 20~40.
         /// </summary>
         int QuorumMissDropTicks { get; }
 

@@ -156,13 +156,18 @@ namespace xpTURN.Klotho.Core
                     ApplySDWarmUpLead();
                 }
 
-                OnCatchupComplete?.Invoke();
+                // A throw is contained: OnLateJoinActivated, where a game gives its first commands, comes after it.
+                try { OnCatchupComplete?.Invoke(); }
+                catch (Exception ex) { _logger?.KError($"[KlothoEngine][LateJoin] an OnCatchupComplete subscriber threw — ignored: {ex}"); }
+
+                // P2P: the marker of the catch-up's end and the prefill have gone out.
+                ReleaseHeldReliableCommands(0f);
 
                 // SD mode: OnLateJoinActivated fires after the warmup burst completes.
                 //   Game code sends Spawn etc. with the CurrentTick at the callback moment;
                 //   if it is a pre-burst value, the server rejects it as a past tick. Single-flag ratchet.
-                // P2P has no ApplySDWarmUpLead path and therefore no burst. InputCommand drops the game's commands while
-                // this guest waits for the end of the host's stand-ins, so it fires once that wait has ended.
+                // P2P has no ApplySDWarmUpLead path and therefore no burst. InputCommand drops the game's commands until
+                // the wait for the end of the host's stand-ins is over, so it fires then.
                 if (_simConfig.Mode == NetworkMode.ServerDriven || _awaitsStandInEnd)
                     _pendingLateJoinActivation = true;
                 else
@@ -313,6 +318,7 @@ namespace xpTURN.Klotho.Core
             }
             else
             {
+                _reliableTracker.ContinueSequenceAfter(LocalPlayerId, payload.FullStateNewestReliableSequence);
                 ApplyP2PLateJoinFullState(
                     payload.FullStateTick, payload.FullStateData, payload.FullStateHash);
                 int newestHeldTick = payload.FullStateNewestHeldTick;
@@ -322,7 +328,6 @@ namespace xpTURN.Klotho.Core
                     _lastOwnSlotTick = newestHeldTick;
                     _sentTickAtCorrectiveReset = newestHeldTick >= payload.FullStateTick ? newestHeldTick : -1;
                 }
-                _reliableTracker.ContinueSequenceAfter(LocalPlayerId, payload.FullStateNewestReliableSequence);
                 if (payload.JoinTick != int.MinValue)
                     _inputBuffer.SetJoinTick(LocalPlayerId, payload.JoinTick);
             }
@@ -337,6 +342,9 @@ namespace xpTURN.Klotho.Core
         private void ApplyP2PLateJoinFullState(int tick, byte[] stateData, long stateHash)
         {
             _expectingFullState = false;
+            // Before the state is applied: the game may issue commands in OnFullStateApplied.
+            _isCatchingUp = true;
+            HoldOwnReliableCommands();
             ApplyFullState(tick, stateData, stateHash, ApplyReason.LateJoin);
 
             _inputBuffer.Clear();

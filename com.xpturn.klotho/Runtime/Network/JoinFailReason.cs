@@ -28,13 +28,16 @@ namespace xpTURN.Klotho.Network
         RoomFull             = 8,
         /// <summary>Server rejected: the server is at capacity.</summary>
         ServerFull           = 9,
-        /// <summary>Server rejected: late join is not allowed for this room.</summary>
+        /// <summary>
+        /// Server or host rejected: late join is not allowed for this room, and the countdown had begun when this player
+        /// asked to join or before its handshake was over.
+        /// </summary>
         LateJoinDisabled     = 10,
         /// <summary>Server rejected: the room is ending or not active.</summary>
         RoomClosing          = 11,
 
         // Identity validation rejections. Delivered via the disconnect packet payload (wire codes 6~11),
-        // distinct from these enum values. Unlike RoomFull (which the game retries via a late join),
+        // distinct from these enum values. Unlike RoomFull (which may pass once a player leaves the lobby),
         // these mean the credential is bad or already spent — the game should re-acquire a lobby ticket
         // rather than blindly retrying with the same one.
         /// <summary>Identity rejected: ticket signature / format invalid.</summary>

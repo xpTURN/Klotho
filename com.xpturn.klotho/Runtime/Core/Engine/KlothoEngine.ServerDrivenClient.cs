@@ -102,7 +102,7 @@ namespace xpTURN.Klotho.Core
         private void HandleSdResyncFailure(AbortReason reason)
         {
             ClearFullStateRequestState();
-            OnResyncFailed?.Invoke();
+            RaiseResyncFailed();
             if (_simConfig.AutoAbortOnRecoveryExhausted)
                 AbortMatch(reason);
             // else: game layer decides (teardown/reconnect). Engine is left as-is; OnResyncFailed
@@ -1072,7 +1072,7 @@ namespace xpTURN.Klotho.Core
                     return;
                 }
                 // AutoAbort off: warn the game layer, then fall through to normal post-processing.
-                OnResyncFailed?.Invoke();
+                RaiseResyncFailed();
             }
 
             // DerivativeRebuildFailed — the state and its hash are sound; only this peer's

@@ -14,6 +14,13 @@ namespace xpTURN.Klotho.Network
         private const int RECONNECT_REQUEST_TIMEOUT_MS = 5000;
         // Commands a player sent before its link failed can reach the host this long after its reconnect request.
         private const int RECONNECT_LATE_COMMAND_MS = 1000;
+        // The host stands in for a late joiner or a reconnecting player for this long past its join tick, in ticks it has
+        // run. One that has not finished its catch-up by then, and has sent no command for as long, counts as presumed
+        // dropped (PresumeDropped).
+        private const int CATCHUP_STAND_IN_LIMIT_MS = 5000;
+        // The disconnect packet to an app that loses its player's place carries this plus a ReconnectRejectReason. The codes
+        // of a refused join (JoinFailReasonExtensions), which come the same way, are all below it.
+        internal const int PLACE_LOST_CODE = 128;
         private DisconnectedPlayerInfo[] _disconnectedPlayerInfoPool;
         private int _disconnectedPlayerCount;
         private ICommand _emptyCommandCache;
@@ -35,9 +42,14 @@ namespace xpTURN.Klotho.Network
         // Guest: from the link loss until the reconnect's full state has arrived or the reconnect has failed.
         internal bool IsReconnecting => _reconnectState != ReconnectState.None && _reconnectState != ReconnectState.Failed;
 
+        // Reconnecting, or with the state of the reconnect applied and its CatchupComplete still to go.
+        internal bool IsComingBack => IsReconnecting || _inSessionReconnectCompletionPending;
+
         private long _reconnectStartTimeMs;
         private long _reconnectRequestSentTime;
         private int _reconnectRetryCount;
+        // Another app has the player's place, with the credentials this one stored.
+        private bool _credentialsAreAnothers;
         private long _lastTransportReconnectTime;
 
         #region Reconnect: DisconnectedPlayerInfo pool
@@ -259,14 +271,24 @@ namespace xpTURN.Klotho.Network
             FillAndBroadcastDisconnectedRange(playerId, fromTick, toTick);
         }
 
+        // The catch-ups of one InjectCatchupPlayerInputs pass, reused.
+        private readonly List<LateJoinCatchupInfo> _catchupsToFill = new List<LateJoinCatchupInfo>();
+
         private void InjectCatchupPlayerInputs()
         {
             if (!IsHost || _lateJoinCatchups.Count == 0)
                 return;
 
+            // A fill can advance the verified tick, which takes the catch-ups it completes out of the dictionary
+            // (HandleFrameVerifiedForCatchup).
+            _catchupsToFill.Clear();
             foreach (var kvp in _lateJoinCatchups)
+                _catchupsToFill.Add(kvp.Value);
+
+            int limitTicks = CATCHUP_STAND_IN_LIMIT_MS / System.Math.Max(1, _simConfig.TickIntervalMs);
+            for (int i = 0; i < _catchupsToFill.Count; i++)
             {
-                var info = kvp.Value;
+                var info = _catchupsToFill[i];
                 // Reconnect: inject from the tick following LastSentTick (= reconnect entry tick).
                 // Cold-start LateJoin: defer to JoinTick (existing behavior — pre-join input is
                 // semantically undefined for a never-joined player).
@@ -280,6 +302,14 @@ namespace xpTURN.Klotho.Network
                 // the player as any other (IsPlayerInActiveCatchup).
                 if (info.CompletionReceived)
                     continue;
+                // Presumed dropped, by the limit below or by the watchdog: the disconnect fill covers the player. A command
+                // of its own or its CatchupComplete ends that; after a command the host stands in for it again, up to the
+                // limit.
+                if (IsPlayerDisconnected(info.PlayerId))
+                {
+                    info.LastPresumedTick = _localTick;
+                    continue;
+                }
                 // An in-session resync: the guest sends its own commands from the join tick on, so the stand-in stops
                 // below it. A stand-in there would be overwritten by the guest's command on every peer after they had
                 // run the tick on it. A guest whose CatchupComplete has not arrived by the time a stall at the join tick
@@ -287,15 +317,43 @@ namespace xpTURN.Klotho.Network
                 // (IsPlayerInActiveCatchup).
                 if (info.IsInSessionResync && _localTick >= info.JoinTick)
                     continue;
-                if (_localTick >= injectStartTick)
+                if (_localTick < injectStartTick)
+                    continue;
+                // Every slot a frame of several ticks left empty is filled too, from the verified frontier. Not for an
+                // in-session resync: the guest's own commands for those ticks may be on their way.
+                int fromTick = System.Math.Max(injectStartTick,
+                    info.IsInSessionResync || _engine == null ? _localTick : _engine.LastVerifiedTick + 1);
+                for (int t = fromTick; t <= _localTick; t++)
                 {
-                    _commandFactory.PopulateEmpty(_emptyCommandCache, info.PlayerId, _localTick);
+                    if (t < _localTick)
+                    {
+                        if (_engine.HasCommand(t, info.PlayerId))
+                            continue;
+                        // Past its rollback window the host keeps what it ran: the slot takes the prediction it ran there.
+                        if (t <= _engine.CurrentTick - _simConfig.MaxRollbackTicks)
+                        {
+                            ConfirmRanPredictionAt(info.PlayerId, t);
+                            continue;
+                        }
+                    }
+                    _commandFactory.PopulateEmpty(_emptyCommandCache, info.PlayerId, t);
                     // _emptyCommandCache reuse: sent through BroadcastCommand, which does not pool-return it.
                     // catchup proxy fill — carries host timing, must not vote for info.PlayerId.
                     _proxyTimingPending = true;
                     BroadcastCommand(_emptyCommandCache);
                 }
+                // An app that never finishes its catch-up while its link stays up: with the stand-ins the verified tick moves
+                // on, so neither the watchdog nor the chain-stall timeout would take the player out of the match.
+                if (_engine != null
+                    && _localTick - System.Math.Max(info.JoinTick, info.LastPresumedTick) >= limitTicks
+                    && TicksSinceCommandHeard(info.PlayerId, _engine.CurrentTick) >= limitTicks
+                    && PresumeDropped(info.PlayerId))
+                {
+                    info.LastPresumedTick = _localTick;
+                    _logger?.KInformation($"[KlothoNetworkService][PresumedDrop] Stand-in limit: playerId={info.PlayerId}, joinTick={info.JoinTick}, tick={_localTick}");
+                }
             }
+            _catchupsToFill.Clear();
         }
 
         /// <summary>
@@ -489,28 +547,36 @@ namespace xpTURN.Klotho.Network
                 if (TicksSinceCommandHeard(playerId, currentTick) < silenceTicks)
                     continue;
 
-                var info = RentDisconnectedInfo();
-                if (info == null)
-                    continue;
-
-                info.PlayerId = playerId;
-                info.PeerId = -1;
-                info.DisconnectTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                info.LastConfirmedTick = verifiedTick;
-                info.PredictedTickCount = 0;
-                info.IsPresumedDrop = true;
-                _disconnectedPlayerCount++;
-
-                _engine.NotifyPlayerDisconnected(playerId);
-
-                _logger?.KInformation($"[KlothoNetworkService][PresumedDrop] Activated quorum-miss watchdog: playerId={playerId}, stallTick={stallTick}, lag={lag}, threshold={threshold}");
-
-                // Directly fill the stall window. CanAdvanceTick may never fail if peer is
-                // sending late inputs at currentTick, so cannot rely on OnDisconnectedInputNeeded
-                // callback alone. Fill is host-local + broadcast to keep all peers in sync, with
-                // what every peer predicted there.
-                FillAndBroadcastPresumedDropRange(playerId, stallTick, currentTick);
+                if (PresumeDropped(playerId))
+                    _logger?.KInformation($"[KlothoNetworkService][PresumedDrop] Activated quorum-miss watchdog: playerId={playerId}, stallTick={stallTick}, lag={lag}, threshold={threshold}");
             }
+        }
+
+        // Counts the player as presumed dropped: its reconnect time starts, its slots are filled from the verified
+        // frontier or its join tick on, and a reconnect request for it is taken. False when no entry of the pool is free.
+        private bool PresumeDropped(int playerId)
+        {
+            var info = RentDisconnectedInfo();
+            if (info == null)
+                return false;
+
+            int verifiedTick = _engine.LastVerifiedTick;
+            info.PlayerId = playerId;
+            info.PeerId = -1;
+            info.DisconnectTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            info.LastConfirmedTick = verifiedTick;
+            info.PredictedTickCount = 0;
+            info.IsPresumedDrop = true;
+            _disconnectedPlayerCount++;
+
+            _engine.NotifyPlayerDisconnected(playerId);
+
+            // Directly fill the stall window. CanAdvanceTick may never fail if peer is
+            // sending late inputs at currentTick, so cannot rely on OnDisconnectedInputNeeded
+            // callback alone. Fill is host-local + broadcast to keep all peers in sync, with
+            // what every peer predicted there.
+            FillAndBroadcastPresumedDropRange(playerId, System.Math.Max(verifiedTick + 1, JoinTickOf(playerId)), _engine.CurrentTick);
+            return true;
         }
 
         // Called from HandleCommandMessage when a real command arrives from the network
@@ -723,11 +789,11 @@ namespace xpTURN.Klotho.Network
                     BroadcastPlayerState(playerId, PlayerStateChange.Left);
 
                     // A presumed-drop entry can reach this timeout with its
-                    // transport still alive (the quorum-miss watchdog never saw transport
-                    // loss). Cut the peer: otherwise the removed player keeps sending — every
+                    // transport still alive (neither the quorum-miss watchdog nor the stand-in limit saw
+                    // transport loss). Cut the peer: otherwise the removed player keeps sending — every
                     // cmd would re-insert a fresh _remoteTicks entry and keep flowing into the
-                    // buffer/relay — and the client never learns it was removed (the cut lets
-                    // it enter its reconnect flow). Removal first, then cut: the re-entrant
+                    // buffer/relay — and the client never learns it was removed (the cut tells
+                    // it, with the reason). Removal first, then cut: the re-entrant
                     // HandlePeerDisconnected finds no player and only cleans peer mappings.
                     if (IsHost)
                     {
@@ -737,7 +803,7 @@ namespace xpTURN.Klotho.Network
                             if (kvp.Value == playerId) { alivePeerId = kvp.Key; break; }
                         }
                         if (alivePeerId != -1)
-                            _transport?.DisconnectPeer(alivePeerId);
+                            DisconnectLosingPlace(alivePeerId, ReconnectRejectReason.TimedOut);
                     }
                 }
             }
@@ -968,18 +1034,39 @@ namespace xpTURN.Klotho.Network
             if (!IsReconnecting)
                 return;
 
+            FailReconnect((ReconnectRejectReason)msg.Reason);
+        }
+
+        // The host refused the reconnect, or has taken the player's place from this app.
+        private void FailReconnect(ReconnectRejectReason reason)
+        {
+            // The persisted credentials are of no more use — discard. An app that another one has taken the place of
+            // leaves them: on one device they are the other's too. Before the phase: the game may leave the room from its
+            // callback.
+            if (reason == ReconnectRejectReason.AlreadyConnected)
+                _credentialsAreAnothers = true;
+            else
+                ClearReconnectCredentials();
+
             _reconnectState = ReconnectState.Failed;
             Phase = SessionPhase.Disconnected;
 
-            // Any reject reason invalidates persisted credentials — discard.
-            _reconnectCredentialsStore?.Clear();
-
-            OnReconnectFailed?.Invoke((ReconnectRejectReason)msg.Reason);
+            OnReconnectFailed?.Invoke(reason);
         }
 
         #endregion
 
         #region Reconnect: Host reconnect request handling
+
+        // The reason rides the disconnect packet: a message sent just ahead of it is lost with the link. Once the match has
+        // ended there is none: the app holds the commands to the end, and its game is to show that.
+        private void DisconnectLosingPlace(int peerId, ReconnectRejectReason reason)
+        {
+            if (_engine != null && _engine.IsMatchEnded)
+                _transport.DisconnectPeer(peerId);
+            else
+                DisconnectWithReason(peerId, (byte)(PLACE_LOST_CODE + (int)reason));
+        }
 
         private void SendReconnectReject(int peerId, byte reason)
         {
@@ -1009,7 +1096,7 @@ namespace xpTURN.Klotho.Network
                 if (_heldReconnectRequests[i].PlayerId == msg.PlayerId)
                 {
                     slot = i;
-                    SendReconnectReject(_heldReconnectPeerIds[i], 2); // Invalid player
+                    SendReconnectReject(_heldReconnectPeerIds[i], (byte)ReconnectRejectReason.AlreadyConnected);
                     break;
                 }
             }
@@ -1168,7 +1255,7 @@ namespace xpTURN.Klotho.Network
             if (stalePeerId >= 0)
             {
                 _peerToPlayer.Remove(stalePeerId);
-                _transport.DisconnectPeer(stalePeerId);
+                DisconnectLosingPlace(stalePeerId, ReconnectRejectReason.AlreadyConnected);
             }
 
             // 5. Accept the reconnect

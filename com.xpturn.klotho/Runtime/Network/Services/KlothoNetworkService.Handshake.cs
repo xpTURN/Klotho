@@ -40,14 +40,15 @@ namespace xpTURN.Klotho.Network
 
         private void SendSyncRequest(int peerId, PeerSyncState state)
         {
-            _logger?.KInformation($"[KlothoNetworkService][SendSyncRequest] Sync request sent: peerId={peerId}, seq={state.SyncPacketsSent}, attempt={state.Attempt}");
+            int sequence = state.HeldForStart ? HELD_JOIN_SEQUENCE : state.SyncPacketsSent;
+            _logger?.KInformation($"[KlothoNetworkService][SendSyncRequest] Sync request sent: peerId={peerId}, seq={sequence}, attempt={state.Attempt}");
 
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             state.LastSyncSentTime = now;
             var msg = new SyncRequestMessage
             {
                 Magic = _sessionMagic,
-                Sequence = state.SyncPacketsSent,
+                Sequence = sequence,
                 Attempt = state.Attempt,
                 HostTime = now
             };
@@ -70,6 +71,14 @@ namespace xpTURN.Klotho.Network
             if (!_peerSyncStates.TryGetValue(peerId, out var state))
             {
                 _logger?.KWarning($"[KlothoNetworkService][HandleSyncReply] No sync state: peerId={peerId}");
+                return;
+            }
+
+            // The answer to a notice (HELD_JOIN_NOTICE_MS). It may come once the held join is complete.
+            if (msg.Sequence >= NUM_SYNC_PACKETS)
+            {
+                if (state.StartNotice > 0 && msg.Attempt >= state.StartNotice)
+                    state.AnsweredStartNotice = true;
                 return;
             }
 
@@ -160,22 +169,44 @@ namespace xpTURN.Klotho.Network
 
         private void CompletePeerSync(int peerId, PeerSyncState state)
         {
-            if (state.IsLateJoin)
+            // A handshake that began before StartGame() and ends after it: the peer never received GameStartMessage, so it
+            // comes in as a late joiner, where the room takes them.
+            if (_gameStarted && !state.IsLateJoin)
             {
-                CompleteLateJoinSync(peerId, state);
+                if (!_sessionConfig.AllowLateJoin)
+                {
+                    _logger?.KWarning($"[KlothoNetworkService][CompletePeerSync] Handshake completed after the match started and late join not allowed, peer {peerId} rejected");
+                    DisconnectWithReason(peerId, JoinFailReason.LateJoinDisabled.ToWireCode());
+                    _peerSyncStates.Remove(peerId);
+                    return;
+                }
+                // The lobby counts players; from the start on it is the ids that are used up. This peer is one of the pending.
+                if (EffectivePlayerCount > MaxPlayerCapacity)
+                {
+                    _logger?.KWarning($"[KlothoNetworkService][CompletePeerSync] Handshake completed after the match started and no player id is left, peer {peerId} rejected");
+                    DisconnectWithReason(peerId, JoinFailReason.RoomFull.ToWireCode());
+                    _peerSyncStates.Remove(peerId);
+                    return;
+                }
+                state.IsLateJoin = true;
+            }
+
+            if (Phase == SessionPhase.Countdown)
+            {
+                // A player the validator refuses hears of it now, and takes up no place while the countdown runs.
+                if (!TryValidateIdentityP2P(peerId, isLateJoin: true, out state.ValidatorRan, out state.Account, out state.DisplayName, out state.Entitlement))
+                    return;
+
+                // The engine builds the tick-0 state as the countdown ends; there is none to serve before.
+                state.HeldForStart = true;
+                // A request past the last sample tells the peer so (KlothoConnection.HandleSyncRequest). Update repeats it.
+                SendSyncRequest(peerId, state);
                 return;
             }
 
-            // Race guard for a standard handshake completing after StartGame().
-            // _gameStarted flips at StartGame() entry before Phase changes, so a standard
-            // handshake completing past this point lands in a wire/PlayerId mismatch (the peer never
-            // received GameStartMessage). Drop and let the client retry via the LateJoin path.
-            // !state.IsLateJoin is guaranteed by the dispatch above; kept explicit for clarity.
-            if (_gameStarted && !state.IsLateJoin)
+            if (state.IsLateJoin)
             {
-                _logger?.KWarning($"[KlothoNetworkService][CompletePeerSync] Standard handshake completed after GameStart (race): peer={peerId}, dropping for LateJoin retry");
-                DisconnectWithReason(peerId, JoinFailReason.RoomFull.ToWireCode()); // client retries via LateJoin
-                _peerSyncStates.Remove(peerId);
+                CompleteLateJoinSync(peerId, state);
                 return;
             }
 
@@ -330,6 +361,9 @@ namespace xpTURN.Klotho.Network
 
             bool reconnectEligible = reason == DisconnectReason.NetworkFailure
                                   || reason == DisconnectReason.ReconnectRequested;
+            // The host tells an app it takes the player's place from (DisconnectLosingPlace). It does not get back in.
+            int placeLostCode = reason == DisconnectReason.RemoteDisconnect ? _transport.LastDisconnectPayload : -1;
+            bool placeLost = placeLostCode > PLACE_LOST_CODE && Phase != SessionPhase.Disconnected;
 
             if (Phase == SessionPhase.Playing && reconnectEligible)
             {
@@ -342,14 +376,17 @@ namespace xpTURN.Klotho.Network
                 EndStandInEndWaitOnLinkLoss();
                 _engine?.PauseForReconnect();
             }
-            else if (!IsReconnecting)
+            else if (placeLost || !IsReconnecting)
             {
                 if (_lateJoinState != LateJoinState.None)
                 {
                     _engine?.CancelExpectFullState();
                     _lateJoinState = LateJoinState.None;
                 }
-                Phase = SessionPhase.Disconnected;
+                if (placeLost)
+                    FailReconnect((ReconnectRejectReason)(placeLostCode - PLACE_LOST_CODE));
+                else
+                    Phase = SessionPhase.Disconnected;
             }
         }
 
@@ -370,8 +407,7 @@ namespace xpTURN.Klotho.Network
             _deferredFullStateRequests.Remove(peerId);
             _probeServeState.Remove(peerId);
 
-            bool wasPlayer = _peerToPlayer.TryGetValue(peerId, out int playerId);
-            if (wasPlayer)
+            if (_peerToPlayer.TryGetValue(peerId, out int playerId))
             {
                 var player = FindPlayerById(playerId);
                 if (player != null)
@@ -459,12 +495,6 @@ namespace xpTURN.Klotho.Network
                             BroadcastMessagePooled(
                                 new PlayerLeaveNotificationMessage { PlayerId = playerId },
                                 DeliveryMethod.ReliableOrdered);
-
-                            // A not-ready player leaving can make the remaining roster all-ready.
-                            // Re-evaluate the start condition here so the room is not stuck waiting
-                            // for another PlayerReadyMessage (the only other trigger).
-                            if (!_gameStarted && AllPlayersReady && _players.Count >= _sessionConfig.MinPlayers)
-                                StartGame();
                         }
                     }
                 }
@@ -511,13 +541,12 @@ namespace xpTURN.Klotho.Network
                 // leave could reach here while Playing.
                 if (Phase == SessionPhase.Playing || Phase == SessionPhase.Countdown)
                 {
-                    // Skip — see above. Countdown is also skipped: a lobby-leave re-eval may have
-                    // just called StartGame() above, and resetting Phase here would revert it.
+                    // Skip — see above. Countdown is also skipped: resetting Phase here would revert the start.
                 }
-                else if (IsHost && !wasPlayer && (Phase == SessionPhase.Syncing || Phase == SessionPhase.Synchronized))
+                else if (IsHost && (Phase == SessionPhase.Syncing || Phase == SessionPhase.Synchronized))
                 {
-                    // A spectator, refused or leaving, or a connection that never joined: the host is as it was before
-                    // the peer came, and can still get ready.
+                    // Whoever it was, a player, a spectator or a connection that never joined: the host is as it was
+                    // before the peer came, and can still get ready.
                     Phase = SessionPhase.Synchronized;
                 }
                 else

@@ -1035,7 +1035,9 @@ namespace Brawler
 
         private void HandleReconnectFailure(ReconnectRejectReason reason)
         {
-            _credentialsStore.Clear();
+            // The app that has the place now may have saved them.
+            if (reason != ReconnectRejectReason.AlreadyConnected)
+                _credentialsStore.Clear();
 
             if (reason == ReconnectRejectReason.AlreadyConnected)
             {
@@ -1071,8 +1073,8 @@ namespace Brawler
         public void OnReconnectFailed(ReconnectRejectReason reason)
         {
             _logger?.KError($"[Brawler] Reconnection failed: {reason.ToName()}");
-            _gameMenu.ReconnectStatus = null;
             StopGame();
+            _gameMenu.ReconnectStatus = reason.ToDefaultMessage();
         }
 
         public void OnMatchAborted(AbortReason reason)

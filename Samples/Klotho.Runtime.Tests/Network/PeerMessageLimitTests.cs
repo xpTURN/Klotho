@@ -465,8 +465,94 @@ namespace xpTURN.Klotho.Network.Tests
                 _h.Tick();
             Assert.AreEqual(2, arrived, "it goes out once it fits");
             Assert.AreEqual(2, handle.IssueCount);
-            Assert.Greater(handle.OutstandingTargetTick, target);
+            Assert.AreEqual(!reliable, handle.OutstandingTargetTick > target, "the target tick of a command that holds an input slot is the retry's");
             Assert.IsFalse(handle.IsResolved);
+        }
+
+        public enum NotOut { AHostsRetry, ASecondCommandOfATick, ASecondCommandOfATickServerDriven }
+
+        // IssueOnce counts, logs and shows as outstanding what goes out: not a retry of a reliable command the host has given
+        // every peer already, nor a command for a tick that has one, which is made again on the retry interval.
+        [Test]
+        public void ACommandThatDoesNotGoOut_IsNotCounted([Values] NotOut what)
+        {
+            KlothoEngine engine;
+            TestTransport to;
+            Action tick = () => _h.Tick();
+            if (what == NotOut.ASecondCommandOfATickServerDriven)
+            {
+                StartSd();
+                (engine, to, tick) = (_sd[1].Engine, _sd[0].Transport, () => TickSd());
+            }
+            else
+            {
+                StartP2P();
+                (engine, to) = what == NotOut.AHostsRetry ? (_h.Host.Engine, _h.Guests[0].Transport) : (_h.Guests[0].Engine, _h.Host.Transport);
+            }
+            // A server's client also sends what the server has not answered again, on the wall clock (ClientInputBundle).
+            int arrived = 0;
+            to.DropIncoming = (from, data) => { if (data[0] != (byte)NetworkMessageType.ClientInputBundle && IsMarked(data)) arrived++; return false; };
+            int sent = 1;
+            if (what != NotOut.AHostsRetry)
+            {
+                engine.InputCommand(new LargeCompareBlobCommand { Blob = new byte[8] });
+                sent = 0;
+            }
+            var handle = engine.IssueOnce(() => what == NotOut.AHostsRetry ? new LimitBlobReliableCommand { Blob = MarkedBlob(8) } : (ICommand)new LargeCompareBlobCommand { Blob = MarkedBlob(8) });
+            Assert.AreEqual(-1, handle.OutstandingTargetTick, "its target tick, as nothing is out or it holds no input slot");
+            for (int i = 0; i < 10; i++) tick();
+            Assert.AreEqual((sent, sent), (arrived, handle.IssueCount), "commands that arrived, and the count");
+
+            for (int i = 0; i < 20; i++) tick();
+            Assert.AreEqual((1, 1), (arrived, handle.IssueCount), "commands that arrived, and the count, past the first retry");
+            Assert.AreEqual(what != NotOut.AHostsRetry, handle.OutstandingTargetTick >= 0, "it has a target tick");
+            Assert.AreEqual(what == NotOut.AHostsRetry ? 0 : 1, _log.Entries.Count(e => e.Message.Contains("[Reliable] Retry:")), "retries logged");
+        }
+
+        // The handle's target tick is the one its command goes out for, less the lead every command of the client has: of the
+        // first one, and of the retry that follows a PastTick reject.
+        [Test]
+        public void TheTargetTickOfAHandle_IsTheOneItsCommandGoesOutFor()
+        {
+            StartSd();
+            var engine = _sd[1].Engine;
+            var ticks = new List<int>();
+            _sd[0].Transport.DropIncoming = (from, data) =>
+            {
+                if (data[0] == (byte)NetworkMessageType.ClientInput && IsMarked(data))
+                    ticks.Add(((ClientInputMessage)new MessageSerializer().Deserialize(data, data.Length)).Tick - engine.RecommendedExtraDelay);
+                return false;
+            };
+            var handle = engine.IssueOnce(() => new LargeCompareBlobCommand { Blob = MarkedBlob(8) });
+            int first = handle.OutstandingTargetTick;
+            TickSd(3);
+            _sd[0].Transport.Send(_sd[1].Transport.LocalPeerId, Wire(new CommandRejectedMessage { Tick = first, CommandTypeId = handle.CommandTypeId, Reason = (byte)RejectionReason.PastTick }), DeliveryMethod.Reliable);
+            TickSd(3);
+
+            Assert.AreEqual((2, ReliabilityPolicy.Default.ExtraDelayStep), (handle.IssueCount, handle.CurrentExtraDelay), "precondition: it went out again, with a lead");
+            CollectionAssert.AreEqual(new[] { first, handle.OutstandingTargetTick }, ticks);
+        }
+
+        // Peer-to-peer a reliable command holds no input slot: a game that asks its handle sends the input of that tick too,
+        // and both arrive.
+        [Test]
+        public void AReliableCommand_CollidesWithNoInput([Values] bool ofTheHost)
+        {
+            StartP2P();
+            var (engine, to) = ofTheHost ? (_h.Host.Engine, _h.Guests[0].Transport) : (_h.Guests[0].Engine, _h.Host.Transport);
+            int arrived = 0;
+            to.DropIncoming = (from, data) => { if (IsMarked(data)) arrived++; return false; };
+            var handle = engine.IssueOnce(() => new LimitBlobReliableCommand { Blob = MarkedBlob(8) });
+            bool collides = false;
+            for (int i = 0; i < 25; i++)
+            {
+                collides |= handle.WouldCollideAt(engine.CurrentTick);
+                if (i == 0) engine.InputCommand(new LargeCompareBlobCommand { Blob = MarkedBlob(8) });
+                _h.Tick();
+            }
+
+            Assert.IsFalse(collides);
+            Assert.AreEqual(ofTheHost ? (2, 1) : (3, 2), (arrived, handle.IssueCount), "commands that arrived, the input among them, and the count past the first retry");
         }
 
         // Server-driven: the client issues two commands and confirms the first, neither arrives, and a full state is applied.

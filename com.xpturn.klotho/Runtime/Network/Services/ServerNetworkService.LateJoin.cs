@@ -12,7 +12,7 @@ namespace xpTURN.Klotho.Network
         private const int LATE_JOIN_HANDSHAKE_TIMEOUT_MS = 10000;
 
         /// <summary>
-        /// Starts the Late Join handshake when a new peer connects during Playing state.
+        /// Starts the Late Join handshake when a new peer connects once the countdown has begun.
         /// </summary>
         private void HandleLateJoin(int peerId)
         {
@@ -47,6 +47,28 @@ namespace xpTURN.Klotho.Network
             SendSyncRequest(peerId, state);
         }
 
+        // A standard handshake that completes after StartGame(): a late join, where the session takes them.
+        private bool GoesOnAsLateJoin(int peerId, PeerSyncState state)
+        {
+            if (!_sessionConfig.AllowLateJoin)
+            {
+                _logger?.KWarning($"[ServerNetworkService] Handshake completed after GameStart and late join not allowed, peer {peerId} rejected");
+                DisconnectWithReason(peerId, JoinFailReason.LateJoinDisabled.ToWireCode());
+                _peerSyncStates.Remove(peerId);
+                return false;
+            }
+            // The lobby counts players; from the start on it is the ids that are used up. This peer is one of the pending.
+            if (EffectivePlayerCount > MaxPlayerCapacity)
+            {
+                _logger?.KWarning($"[ServerNetworkService] Handshake completed after GameStart and no player id is left, peer {peerId} rejected");
+                DisconnectWithReason(peerId, JoinFailReason.RoomFull.ToWireCode());
+                _peerSyncStates.Remove(peerId);
+                return false;
+            }
+            state.IsLateJoin = true;
+            return true;
+        }
+
         /// <summary>
         /// Synchronizes after Late Join handshake completes (section 3.8.3).
         /// CompleteLateJoinSync: assign PlayerId → send FullState → register for broadcast.
@@ -58,15 +80,63 @@ namespace xpTURN.Klotho.Network
             RunJoinValidation(peerId, state, isLateJoin: true);
         }
 
+        // From the start of the countdown to the first tick. The engine builds the world a joiner starts from when the
+        // countdown ends, and then waits for an ack of it from every player in the room, which a late joiner does not send.
+        private bool IsMatchStarting =>
+            Phase == SessionPhase.Countdown || _engine.State == KlothoState.BootstrapPending;
+
+        // Update calls it on every frame of the running match. A join waits for its peer's answer to a notice of that match.
+        private void CompleteHeldLateJoins()
+        {
+            List<int> heldPeers = null;
+            foreach (var kvp in _peerSyncStates)
+            {
+                var state = kvp.Value;
+                if (!state.HeldForStart)
+                    continue;
+                if (state.StartNotice == 0)
+                {
+                    state.StartNotice = ++state.Attempt;
+                    SendSyncRequest(kvp.Key, state);
+                }
+                else if (state.AnsweredStartNotice)
+                    (heldPeers ??= new List<int>()).Add(kvp.Key);
+            }
+            if (heldPeers == null)
+                return;
+
+            for (int i = 0; i < heldPeers.Count; i++)
+            {
+                // The game may close the room from a callback of the one before.
+                if (_peerSyncStates.TryGetValue(heldPeers[i], out var state))
+                    FinalizeLateJoin(heldPeers[i], state, state.ValidatorRan, state.Account, state.DisplayName, state.Entitlement);
+            }
+        }
+
         private void FinalizeLateJoin(int peerId, PeerSyncState state, bool validatorRan, string account, string displayName, byte[] entitlement)
         {
+            // A player whose validation ran after the handshake is held as well: its app may be gone by now.
+            if (IsMatchStarting || state.AwaitingValidation)
+            {
+                _logger?.KInformation($"[ServerNetworkService] Late join held until the match runs and the player answers: peerId={peerId}");
+                state.AwaitingValidation = false;
+                state.HeldForStart = true;
+                state.ValidatorRan = validatorRan;
+                state.Account = account;
+                state.DisplayName = displayName;
+                state.Entitlement = entitlement;
+                // A request past the last sample tells the peer so (KlothoConnection.HandleSyncRequest). Update repeats it.
+                SendSyncRequest(peerId, state);
+                return;
+            }
+            state.HeldForStart = false;
+
             // PlayerId allocation goes through TryReservePlayerSlot — the Post-GameStart
             // path bumps _nextPlayerId and _assignedPlayerIdCount; on overflow it rejects + cleans up.
             if (!TryReservePlayerSlot(peerId, out int newPlayerId))
                 return;
 
             state.Completed = true;
-            state.AwaitingValidation = false;
 
             state.GetBestSample(out int avgRtt, out long avgOffset);
 
@@ -84,8 +154,6 @@ namespace xpTURN.Klotho.Network
             int prevCount = _players.Count;
             bool prevReady = AllPlayersReady;
             _players.Add(newPlayer);
-            RaisePlayerCountIfChanged(prevCount);
-            RaiseAllPlayersReadyIfChanged(prevReady);
             if (newPlayer.Entitlement != null && newPlayer.Entitlement.Length > 0)
                 _logger?.KInformation($"[ServerNetworkService][Entitlement] loaded via LateJoin: playerId={newPlayerId}, bytes={newPlayer.Entitlement.Length}");
             _peerToPlayer[peerId] = newPlayerId;
@@ -249,7 +317,22 @@ namespace xpTURN.Klotho.Network
 
             _logger?.KInformation(
                 $"[ServerNetworkService] Late join complete: peerId={peerId}, playerId={newPlayerId}, joinTick={joinTick}");
-            OnPlayerJoined?.Invoke(newPlayer);
+            // Once the join is complete: the game may close the room from a callback, or throw. A throw keeps none of the
+            // other callbacks away, and is contained: the transport would drop the messages that came behind the joiner's
+            // last one.
+            try
+            {
+                try { RaisePlayerCountIfChanged(prevCount); }
+                finally
+                {
+                    try { RaiseAllPlayersReadyIfChanged(prevReady); }
+                    finally { OnPlayerJoined?.Invoke(newPlayer); }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.KError($"[ServerNetworkService] A subscriber threw as player {newPlayerId} joined — ignored: {ex}");
+            }
         }
 
         // Builds roster-parallel entitlement propagation data (index-parallel to a roster built from

@@ -43,6 +43,8 @@ namespace xpTURN.Klotho.Network
         /// Connect to a server as a client/guest.
         /// Returns true on socket start success (actual connection establishment is reported via OnConnected/OnDisconnected),
         /// false on immediate failure.
+        /// Implementation requirement: the link before it, if one is still open, ends here without an OnDisconnected. One
+        /// raised later would read as the end of the new link, its payload included.
         /// </summary>
         bool Connect(string address, int port);
 
@@ -59,7 +61,9 @@ namespace xpTURN.Klotho.Network
         /// <summary>
         /// Disconnect a specific peer, attaching a small payload (e.g. a reject reason byte) to the
         /// disconnect packet. The remote receives it via <see cref="LastDisconnectPayload"/> alongside
-        /// its OnDisconnected (RemoteDisconnect) notification.
+        /// its OnDisconnected (RemoteDisconnect) notification. The byte is the wire code of a refused join
+        /// (<see cref="JoinFailReasonExtensions.ToWireCode"/>, not the value of the enum), or 128 + a
+        /// <see cref="ReconnectRejectReason"/> to an app that loses its player's place.
         /// </summary>
         void DisconnectPeer(int peerId, byte[] data);
 

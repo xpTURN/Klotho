@@ -330,7 +330,7 @@ namespace xpTURN.Klotho.Network.Tests
         #region Disconnect / LeaveRoom
 
         [Test]
-        public void PeerDisconnect_HostReturnsToLobby()
+        public void PeerDisconnect_HostStaysSynchronized()
         {
             CompleteHandshake();
 
@@ -338,7 +338,7 @@ namespace xpTURN.Klotho.Network.Tests
             _clientTransport.Disconnect();
             _hostService.Update();
 
-            Assert.AreEqual(SessionPhase.Lobby, _hostService.Phase);
+            Assert.AreEqual(SessionPhase.Synchronized, _hostService.Phase);
             Assert.AreEqual(1, _hostService.PlayerCount, "Only the Host itself should remain");
         }
 

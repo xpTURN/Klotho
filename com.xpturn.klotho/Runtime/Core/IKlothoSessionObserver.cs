@@ -22,10 +22,17 @@ namespace xpTURN.Klotho.Core
         /// <summary>The local client lost transport and started a reconnect attempt.</summary>
         void OnReconnecting() { }
 
-        /// <summary>A local reconnect attempt failed. <paramref name="reason"/> is one of <see cref="ReconnectRejectReason"/> values.</summary>
+        /// <summary>
+        /// A local reconnect attempt failed. <paramref name="reason"/> is one of <see cref="ReconnectRejectReason"/> values.
+        /// In peer-to-peer play it also comes without <see cref="OnReconnecting"/> before it, when the host has given this
+        /// app's place up (<c>TimedOut</c>) or given it to another app (<c>AlreadyConnected</c>) while its link was up.
+        /// <see cref="OnPhaseChanged"/> with <c>Disconnected</c> comes right before it; a session stopped there gets none.
+        /// The session does not come back from either: the game leaves the match here.
+        /// </summary>
         void OnReconnectFailed(ReconnectRejectReason reason) { }
 
-        /// <summary>A local reconnect attempt succeeded; transport is restored.</summary>
+        /// <summary>A local reconnect attempt succeeded; transport is restored. In peer-to-peer play <c>InputCommand</c> still
+        /// drops a command here: use <c>IssueOnce</c>.</summary>
         void OnReconnected() { }
 
         // ── Engine callbacks ──
@@ -33,7 +40,8 @@ namespace xpTURN.Klotho.Core
         /// <summary>Late-join or reconnect catchup finished; the local simulation chain is in sync.</summary>
         void OnCatchupComplete() { }
 
-        /// <summary>A full-state resync completed at <paramref name="tick"/>; verified state replaced prediction.</summary>
+        /// <summary>A full-state resync completed at <paramref name="tick"/>; verified state replaced prediction. In
+        /// peer-to-peer play <c>InputCommand</c> still drops a command here: use <c>IssueOnce</c>.</summary>
         void OnResyncCompleted(int tick) { }
 
         /// <summary>The match transitioned into the Running state. Fires once per match start.</summary>
@@ -45,7 +53,9 @@ namespace xpTURN.Klotho.Core
         /// <summary>The match ended normally at <paramref name="tick"/>; <paramref name="endEvt"/> carries the winner and end reason.</summary>
         void OnMatchEnded(int tick, IMatchEndEvent endEvt) { }
 
-        /// <summary>A corrective reset rolled the simulation back to a known-good state; the match continues.</summary>
+        /// <summary>A corrective reset rolled the simulation back to a known-good state; the match continues. In peer-to-peer
+        /// play <c>InputCommand</c> drops a command here when the reset came in place of a full state this app had asked for:
+        /// use <c>IssueOnce</c>.</summary>
         void OnMatchReset(ResetReason reason) { }
 
         // ── Session state callbacks ──

@@ -481,7 +481,7 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         // The answer that does not come is waited for once: after a later resync the commands go out as soon as its state is
-        // applied.
+        // applied, or a round trip later where that state lies far behind the host.
         [Test]
         public void ARequestTheHostNeverAnswers_DoesNotKeepTheCommandsOfALaterResync([Values(4, 12)] int link)
         {
@@ -497,7 +497,7 @@ namespace xpTURN.Klotho.Network.Tests
             }, 0, (0, G1, Do.Resync), (1, G1, Do.Retry), (2, G1, Do.Retry), (later, G1, Do.Resync));
 
             Assert.IsTrue(G1.Engine.AwaitsResyncAnswer, "precondition: the guest counts an answer that does not come");
-            Assert.AreEqual(applied, released, "the frame the guest sent the command in, against the one it applied the state in");
+            Assert.That(released, Is.InRange(applied, link == 4 ? applied : applied + 2 * link), "the frame the guest sent the command in, against the one it applied the state in");
             AssertEachRanOnceOnEveryPeer(guestResyncs: 2);
         }
 
@@ -742,7 +742,7 @@ namespace xpTURN.Klotho.Network.Tests
         }
 
         // The host has reset the match a moment ago and does not again: the peers find that they disagree, and the command
-        // goes out after the resync that follows.
+        // goes out after the resync that follows, as soon as its state no longer lies far behind the host.
         [Test]
         public void ACommandHeldWhenTheResyncTimesOut_WithoutAReset_RunsOnceOnEveryPeer([Values(2, 602)] int at)
         {
@@ -751,7 +751,7 @@ namespace xpTURN.Klotho.Network.Tests
 
             Assert.AreEqual(0, _resets, "precondition: the host did not reset the match");
             Assert.AreEqual(1, _guestResyncs, $"precondition: one resync followed — {Outcome()}");
-            Assert.AreEqual(back, released, "the frame the guest sent the command in, against the one it applied the state in");
+            Assert.That(released, Is.InRange(back, back + 2), "the frame the guest sent the command in, against the one it applied the state in");
             AssertEachRanOnceAndThePeersAgree();
         }
 

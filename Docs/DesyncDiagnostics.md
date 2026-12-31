@@ -239,9 +239,18 @@ Notes that decide how to read a report:
   does not either. The same log line prints `cleanup=` next to `types=` for exactly this split.
 - **The full-state check is placed after the apply and before the buffered ticks drain.** That ordering is
   what keeps it from reporting a mismatch that is not one: the drain executes further ticks, and a command
-  inside them can rebake the navmesh, pushing this peer's fingerprint past the snapshot the sender measured.
-  All four paths do it the same way (P2P resync, SD client, late join, spectator) — so if you *do* see a
-  full-state environment warning, a rebake race is not the explanation.
+  inside them can rebake the navmesh, pushing this peer's fingerprint past the one the sender measured.
+  A P2P resync and a spectator do it in this order. An SD client that resyncs compares later, once it has also
+  re-run the ticks from the state up to its own.
+- **A navmesh rebake around the time a full state is sent can still log a mismatch that is not one.** The two
+  fingerprints are then from different ticks. A P2P host sends the fingerprint it has now with a state that is
+  often some ticks older, to a spectator or to a guest that resyncs or reconnects within its session; an SD client
+  that resyncs compares at its own tick, past the state's. Nothing has diverged then, and the match goes on in
+  step. Before you read a full-state mismatch as a setup mistake, check whether a change to the navmesh took
+  effect between `servedTick` and `currentTick` in the host's `FullState sent` log line, or between `serverTick`
+  and `previousTick` in an SD client's `FullState restore complete` line. The error, `Static environment mismatch`,
+  is logged once, and again only after a full state has matched, so a real mismatch that follows a false one is
+  not logged.
 - **Dev escape hatch**: `KlothoSessionSetup.AllowLayoutMismatch` — and `SpectatorSessionSetup.AllowLayoutMismatch`
   for the spectator path — default `false`, and setting it downgrades the refusal to a log that says
   `AllowLayoutMismatch is on — continuing anyway`. It is deliberately *not* in `ISimulationConfig`: a guest

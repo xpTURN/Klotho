@@ -19,7 +19,9 @@ namespace xpTURN.Klotho.Network
     /// chosen from Dictionary/HashSet enumeration order, float math, culture-sensitive string operations, or
     /// a wall clock or RNG) diverges the tick-0 seed and desyncs the match. Because every peer holds the same
     /// lobby-signed entitlement bytes, a deterministic pure function with no ambient non-determinism is
-    /// sufficient — no cross-platform bit-reproducible derivation is required.
+    /// sufficient — no cross-platform bit-reproducible derivation is required. A player who comes into the match gets the
+    /// earlier players' configs as the host clamped them and runs the guard on those, so <see cref="Check"/> must also
+    /// leave a replacement of its own unchanged.
     /// </para>
     /// <para>
     /// A <see cref="PlayerConfigVerdict.Clamp"/> replaces the selection with a chosen valid one; a
@@ -35,7 +37,9 @@ namespace xpTURN.Klotho.Network
         /// authoritative <paramref name="playerId"/> (resolved by the core from the authenticated peer, not
         /// the wire-claimed id). <paramref name="entitlement"/> may be null/empty (player has no entitlement
         /// even though a guard is set) — the game decides, typically returning <see cref="PlayerConfigVerdict.Pass"/>.
-        /// Invoked on the network loop thread; must not block.
+        /// Invoked on the network loop thread; must not block. Must not throw either: a throw is logged and drops the
+        /// selection on the peer that runs the guard, as a <see cref="PlayerConfigVerdict.Reject"/> does. From a server or a
+        /// peer-to-peer host nobody then gets it; on another peer only that one lacks it.
         /// </summary>
         PlayerConfigVerdict Check(int playerId, byte[] entitlement, PlayerConfigBase selection);
     }

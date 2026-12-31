@@ -45,9 +45,9 @@ If any `.bytes` slot is empty, regenerate it via the editor menus listed in [Bra
 | `_botCount` | int | Bots spawned by the host (P2P) or server (SD) |
 | `_characterClass` | int | `0=Warrior, 1=Mage, 2=Rogue, 3=Knight` |
 
-> **Mode** is sourced from `_simulationConfig.Mode` (`USimulationConfig` asset), not `BrawlerSettings._mode`. Edit `Samples/Brawler/Config/SimulationConfig.asset` to switch between `P2P` / `ServerDriven`.
+> **Mode** is sourced from `_simulationConfig.Mode` (`USimulationConfig` asset), not `BrawlerSettings._mode`. Edit `Assets/Brawler/Config/SimulationConfig.asset` to switch between `P2P` / `ServerDriven`.
 >
-> **MaxPlayers** is sourced from `_sessionConfig.MaxPlayers` (`USessionConfig` asset), not `BrawlerSettings._maxPlayers`. Edit `Samples/Brawler/Config/SessionConfig.asset` to change the host capacity (single source of truth).
+> **MaxPlayers** is sourced from `_sessionConfig.MaxPlayers` (`USessionConfig` asset), not `BrawlerSettings._maxPlayers`. Edit `Assets/Brawler/Config/SessionConfig.asset` to change the host capacity (single source of truth).
 
 ### I-1-3. GameMenu buttons
 
@@ -68,7 +68,7 @@ Create Room / Join Room  ──▶  Ready  ──▶  Playing  ──▶  Stop
        (Action)              (Action)    (Action)     (Action)
 ```
 
-- **Ready** — calls `KlothoSession.SetReady(true)`. Once `AllPlayersReady` is true and `MinPlayers` is satisfied, the host/server starts the match.
+- **Ready** — calls `KlothoSession.SetReady(true)`. Once `AllPlayersReady` is true and `MinPlayers` is satisfied, the host/server starts the match. A peer-to-peer host first waits for a player who is still connecting, up to 10 s from when that player connected and never past 10 s after everyone in the room is ready, unless the room is full.
 - **Stop** — ends the session. The host's last match is saved to `Replays/brawler.rply` for later **Replay**.
 
 ---
@@ -116,7 +116,7 @@ Use `localhost` for the guest's `_hostAddress`.
 
 ### I-2-4. Notes
 
-- The P2P host is **not** a cold-start reconnect target — if the host quits, the match ends for all peers. Guests can auto-reconnect to a live host (see `PlayerPrefsReconnectCredentialsStore`).
+- The P2P host is **not** a cold-start reconnect target — if the host quits, the match cannot go on: the guests get `Disconnected`. Guests can auto-reconnect to a live host (see `PlayerPrefsReconnectCredentialsStore`).
 - `BrawlerGameController.StartHost()` overrides `_simulationConfig.Mode = NetworkMode.P2P` regardless of the asset's value (mutates the SO directly — be aware when reusing the asset across modes).
 - `_roomId` is forced to `-1` in `Start()` whenever `_simulationConfig.Mode != ServerDriven`.
 
@@ -212,7 +212,7 @@ The sample has no matchmaker — clients pick a room directly via `_roomId`. To 
 
 ### I-4-4. Spectating a specific room
 
-The **Spectator** button connects with `BrawlerSettings._roomId`, so set the room ID before clicking. The spectator path defers `Engine` creation until both `SimulationConfig` and `SessionConfig` arrive from the server, so spectators run with the room's authoritative settings. Spectator slots are bounded by `SessionConfig.MaxSpectators` (configured via `sessionconfig.json` for the dedicated server); if the value is 0 the transport rejects spectator connections.
+The **Spectator** button connects with `BrawlerSettings._roomId`, so set the room ID before clicking. The spectator path defers `Engine` creation until both `SimulationConfig` and `SessionConfig` arrive from the server, so spectators run with the room's authoritative settings. Spectator slots are bounded by `SessionConfig.MaxSpectators`, which is 4 in this sample: `sessionconfig.json` sets it for the dedicated server, and the `SessionConfig.asset` of the host for P2P. The server or the host refuses a spectator past that number, and every spectator if the value is 0.
 
 ---
 
@@ -238,8 +238,8 @@ Replay playback does not record commands, so **the file is not overwritten while
 Credentials are cleared on:
 
 - **Cancel** during reconnect
-- A hard rejection (`InvalidMagic`, `InvalidPlayer`, `TimedOut`, `AlreadyConnected` — see `HandleReconnectFailure`)
-- Graceful session end via `StopGame` (match end / explicit stop) — routes through `IKlothoNetworkService.LeaveRoom` with default `keepReconnectCredentials = false`
+- A hard rejection (`InvalidMagic`, `InvalidPlayer`, `TimedOut` — see `HandleReconnectFailure`), but not `AlreadyConnected`: the app that has the place now may have stored them
+- Graceful session end via `StopGame` (match end / explicit stop) — routes through `IKlothoNetworkService.LeaveRoom` with default `keepReconnectCredentials = false` — except after `AlreadyConnected`
 
 Credentials are **preserved** on process exit (`OnApplicationQuit` / `OnDestroy`). `BrawlerGameController.TeardownAll` and `KlothoSessionDriver.OnDestroy` pass `keepReconnectCredentials: true` so a relaunch can resume the in-progress match. (Earlier behavior wiped credentials on every normal quit, breaking cold-start Reconnect.)
 
@@ -252,6 +252,6 @@ Credentials are **preserved** on process exit (`OnApplicationQuit` / `OnDestroy`
 | `Players: 1` never increases | Firewall blocking the UDP port | Open `_port` (default 777 for P2P, 7777 for SD) on the host firewall |
 | Clients hang on `Connecting...` then drop back to **Join Room** | Wrong `_hostAddress` / `_port`, or server not running | Verify the server log shows it listening on the same address |
 | Match never starts after **Ready** | `MinPlayers` not satisfied | Lower `MinPlayers` in `sessionconfig.json` (SD) or add players (P2P) |
-| `Reconnect rejected: AlreadyConnected` | Same `PlayerId` already connected from another device | Quit the other client; credentials are auto-cleared after a hard reject |
+| `Reconnect rejected: AlreadyConnected` | Same `PlayerId` already connected from another device | Quit the other client, then reconnect again: the credentials are kept |
 | Multi-room join rejected | `_roomId` invalid (over-capacity or not active) | Check the server log for `RoomReject` and pick another room |
 | Editor freezes on Play | Bot count too high vs `MaxEntities` | Reduce `_botCount` or raise `MaxEntities` in `simulationconfig.json` |

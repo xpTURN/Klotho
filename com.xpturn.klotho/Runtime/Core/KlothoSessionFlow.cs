@@ -123,9 +123,9 @@ namespace xpTURN.Klotho.Core
         /// Starts a single-player session: one local player, no socket, running immediately.
         ///
         /// <para>Folds the four steps a solo session needs — create, take the host role, send the
-        /// local PlayerConfig, declare ready — into one call, because getting them wrong fails
-        /// silently. SetReady before HostGame returns without a log (the phase gate), and a
-        /// MinPlayers other than 1 leaves the start gate false forever, also without a log.</para>
+        /// local PlayerConfig, declare ready — into one call, because getting them wrong leaves
+        /// a session that never starts. SetReady before HostGame is ignored with a warning (the phase
+        /// gate), and a MinPlayers other than 1 leaves the start gate false forever, without a log.</para>
         ///
         /// <para>The transport is whatever the setup carries; <see cref="Network.NullTransport"/> is
         /// the one that costs nothing — no bind, no firewall prompt, no port held. A real transport

@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 
 using xpTURN.Klotho.Core; // IMatchResultProvider
+using xpTURN.Klotho.ECS;
+using xpTURN.Klotho.ECS.Systems;
 
 using Brawler; // BrawlerMatchResult, BrawlerPlayerResult, GameOverEvent, GameOverSystem
 
@@ -74,8 +76,39 @@ namespace xpTURN.Klotho.BrawlerDedicatedServer.Tests
             GameOverSystem.AssignPlacements(tie);
             Assert("tie broken by lower PlayerId", Find(tie, 4).Placement == 1 && Find(tie, 7).Placement == 2);
 
+            // ── last player standing ─────────────────────────────────────────
+            Assert("a player alone from the start has not won", Winner(1, 3) == null);
+            Assert("a match in which that player has no stock left ends without a winner", Winner(1, 0) == -1);
+            Assert("two players with stocks play on", Winner(2, 3, 1) == null);
+            Assert("nobody has won before the first character is out", Winner(1) == null);
+            Assert("the last of two wins", Winner(2, 0, 3) == 1);
+            Assert("a participant who never got a character does not hold the end up", Winner(3, 0, 3) == 1);
+            Assert("a bot wins when the only player has no stock left", Winner(1, 0, 3) == 1);
+
             Console.WriteLine($"\n=== BrawlerMatchResult results: {_passed} passed, {_failed} failed ===");
             return _failed;
+        }
+
+        // The winner of the match in a world of this many participants, with a character for each of these stock counts; null
+        // when the match goes on, and -1 when nobody has won it.
+        static int? Winner(int participants, params int[] stocks)
+        {
+            var simulation = new EcsSimulation(64, maxRollbackTicks: 1, deltaTimeMs: 25);
+            var registry = (IDataAssetRegistryBuilder)simulation.Frame.AssetRegistry;
+            registry.LoadMixedAndRegister(BrawlerSimSetup.CreateDefaultDataAssets());
+            simulation.AddSystem(new GameOverSystem(new EventSystem()), SystemPhase.PostUpdate);
+            simulation.LockAssetRegistry();
+            simulation.Initialize();
+            var frame = simulation.Frame;
+            frame.Add(frame.CreateEntity(), new GameTimerStateComponent { StartTick = -1 });
+            frame.Add(frame.CreateEntity(), new MatchEndStateComponent());
+            for (int i = 0; i < participants; i++)
+                frame.Add(frame.CreateEntity(), new SessionParticipantComponent { PlayerId = i });
+            for (int i = 0; i < stocks.Length; i++)
+                frame.Add(frame.CreateEntity(), new CharacterComponent { PlayerId = i, StockCount = stocks[i] });
+            simulation.Tick(new List<ICommand>());
+            ref readonly var end = ref simulation.Frame.GetReadOnlySingleton<MatchEndStateComponent>();
+            return end.Ended ? end.WinnerPlayerId : (int?)null;
         }
 
         static BrawlerPlayerResult Find(List<BrawlerPlayerResult> players, int playerId)

@@ -672,6 +672,101 @@ namespace xpTURN.Klotho.Network.Tests
             Assert.AreEqual(token, ServerToken(bId));
         }
 
+        // ── Code of the game that throws ──
+
+        private sealed class ADeviceIdThatThrows : IDeviceIdProvider
+        {
+            public string GetDeviceId() => throw new InvalidOperationException("the device id");
+        }
+
+        [Test]
+        public void AGameThatThrowsInOnReconnected_StillGetsTheState()
+        {
+            CreateServer();
+            AddClient();
+            var b = AddClient();
+            StartPlaying();
+            int states = 0;
+            b.Service.OnServerFullStateReceived += (tick, data, hash) => states++;
+            b.Service.OnReconnected += () => throw new InvalidOperationException("the game");
+            Drop(b);
+            ResumeReconnect(b);
+
+            Assert.AreEqual((SessionPhase.Playing, 1), (b.Service.Phase, states), "the phase, and the states its engine got");
+            Assert.IsTrue(_log.Contains(KLogLevel.Error, "An OnReconnected subscriber threw"), "the log tells of it");
+        }
+
+        [Test]
+        public void AStoreThatThrowsInSave_DoesNotKeepAPlayerOutOfTheMatch([Values] bool afterACountdown)
+        {
+            CreateServer();
+            AddClient();
+            var b = AddClient();
+            b.Store.Throws = true;
+            int starts = 0;
+            b.Service.OnGameStart += () => starts++;
+            if (afterACountdown)
+            {
+                typeof(ServerDrivenClientService).GetField("_sharedClock", Priv).SetValue(b.Service, new SharedTimeClock(1, 0));
+                typeof(ServerDrivenClientService).GetField("_gameStartTime", Priv).SetValue(b.Service, 0L);
+                typeof(ServerDrivenClientService).GetProperty("Phase").SetValue(b.Service, SessionPhase.Countdown);
+                b.Service.Update();
+                Assert.AreEqual(SessionPhase.Playing, b.Service.Phase);
+            }
+            else
+                StartPlaying();
+
+            Assert.AreEqual(1, starts, "times the match started for it");
+            Assert.IsNull(b.Store.Load(), "precondition: the store holds nothing");
+            Assert.IsTrue(_log.Contains(KLogLevel.Error, "credentials were not saved"), "the log tells of it");
+        }
+
+        [Test]
+        public void AStoreThatThrowsInSave_DoesNotKeepAPlayerFromComingBack([Values] bool inItsDeviceId)
+        {
+            CreateServer();
+            AddClient();
+            var b = AddClient();
+            StartPlaying();
+            var saved = b.Store.Load();
+            Drop(b);
+            var restarted = ColdReconnect(saved, new TestTransport());
+            Assert.IsNotNull(restarted.Result, "precondition: the server takes the player back");
+            var service = new ServerDrivenClientService();
+            service.SetReconnectCredentialsStore(new InMemoryReconnectCredentialsStore { Throws = !inItsDeviceId }, "1.0", inItsDeviceId ? new ADeviceIdThatThrows() : null);
+            service.InitializeFromConnection(restarted.Result, _commandFactory, _log);
+            service.SeedReconnectPlayers(restarted.Result.ReconnectPayload);
+
+            Assert.AreEqual((SessionPhase.Playing, 2), (service.Phase, service.PlayerCount));
+            Assert.IsTrue(_log.Contains(KLogLevel.Error, "credentials were not saved"), "the log tells of it");
+        }
+
+        [Test]
+        public void AStoreThatThrowsInClear_DoesNotKeepAPlayerIn([Values] bool leaves)
+        {
+            CreateServer();
+            AddClient();
+            var b = AddClient();
+            StartPlaying();
+            var failures = new List<ReconnectRejectReason>();
+            b.Service.OnReconnectFailed += failures.Add;
+            b.Store.Throws = true;
+            if (leaves)
+                b.Service.LeaveRoom();
+            else
+            {
+                Drop(b);
+                ExpireSlot(b.PlayerId);
+                ResumeReconnect(b);
+            }
+
+            Assert.AreEqual(SessionPhase.Disconnected, b.Service.Phase);
+            CollectionAssert.AreEqual(leaves ? new ReconnectRejectReason[0] : new[] { ReconnectRejectReason.TimedOut }, failures, "what its game was told");
+            if (leaves)
+                Assert.AreEqual(0, b.Service.PlayerCount);
+            Assert.IsTrue(_log.Contains(KLogLevel.Error, "credentials were not cleared"), "the log tells of it");
+        }
+
         // ── T8: a cold-start reconnect from saved credentials ──
 
         private (ConnectionResult Result, Exception Failure) ColdReconnect(PersistedReconnectCredentials credentials, TestTransport transport)

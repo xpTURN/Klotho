@@ -34,7 +34,7 @@ namespace xpTURN.Klotho.Network
     public enum SessionPhase
     {
         None,         // Initial state
-        Lobby,        // CreateRoom/JoinRoom complete, awaiting handshake
+        Lobby,        // A guest after JoinRoom, a server without players, or a host whose match was cut and whose peers have left
         Syncing,      // Handshake in progress (SyncRequest/Reply round trip)
         Synchronized, // Handshake complete, awaiting Ready
         Countdown,    // Game start countdown in progress
@@ -119,12 +119,15 @@ namespace xpTURN.Klotho.Network
         /// Leave room.
         /// keepReconnectCredentials: when true, persisted cold-start Reconnect credentials are
         /// retained (used by process-shutdown paths so a relaunch can still attempt Reconnect).
-        /// Default false matches "user-intent leave" — credentials are discarded.
+        /// Default false matches "user-intent leave" — credentials are discarded, except those an app keeps because
+        /// another one took its place (<see cref="ReconnectRejectReason.AlreadyConnected"/>).
         /// </summary>
         void LeaveRoom(bool keepReconnectCredentials = false);
 
         /// <summary>
-        /// Set ready state
+        /// Sets the local player's ready state. Peer-to-peer it counts once the player is in the room and until the
+        /// countdown starts; otherwise it is ignored. A host holds the start back, for up to 10 s, while a peer's
+        /// handshake still runs.
         /// </summary>
         void SetReady(bool ready);
 
@@ -320,7 +323,9 @@ namespace xpTURN.Klotho.Network
 
         /// <summary>
         /// Reconnect failed event (guest side). The value is one of
-        /// <see cref="ReconnectRejectReason"/> values.
+        /// <see cref="ReconnectRejectReason"/> values. In peer-to-peer play it is also raised, without
+        /// <see cref="OnReconnecting"/> before it, when the host has given this app's place up (<c>TimedOut</c>) or given it
+        /// to another app (<c>AlreadyConnected</c>) while its link was up.
         /// </summary>
         event Action<ReconnectRejectReason> OnReconnectFailed;
 

@@ -66,6 +66,8 @@ namespace xpTURN.Klotho.Core
         /// Connects to the host and performs handshake + SimulationConfig reception.
         /// On completion, returns ConnectionResult via the onCompleted callback.
         /// On failure, invokes the onFailed callback.
+        /// A join during the countdown completes once the match runs. The host or server tells this connection every 2 s
+        /// that it holds the join, and connectTimeoutMs then starts over.
         /// preJoinMessage: a prefix message sent before PlayerJoinMessage (e.g. RoomHandshakeMessage in SD multi-room).
         ///   If null, only PlayerJoinMessage is sent (P2P / SD single-room).
         /// </summary>
@@ -111,7 +113,7 @@ namespace xpTURN.Klotho.Core
         /// Cold-start Reconnect factory.
         /// Connects to creds.RemoteAddress:RemotePort and presents the persisted credentials via
         /// ReconnectRequestMessage. On success, returns ConnectionResult { Kind = JoinKind.Reconnect, ReconnectPayload }.
-        /// On reject (reason 1/2/3/4) or timeout, invokes onFailed.
+        /// On reject (reason 1/2/3/4/5) or timeout, invokes onFailed.
         /// Handshake upper bound = creds.ReconnectTimeoutMs — the host slot lifetime.
         /// </summary>
         public static KlothoConnection Reconnect(
@@ -162,7 +164,8 @@ namespace xpTURN.Klotho.Core
 
             _transport.PollEvents();
 
-            // Connect timeout. For Normal/LateJoin: connectTimeoutMs (default DEFAULT_CONNECT_TIMEOUT_MS, 15s).
+            // Connect timeout. For Normal/LateJoin: connectTimeoutMs (default DEFAULT_CONNECT_TIMEOUT_MS, 15s), counted
+            // anew each time the host or server says that it holds the join (HandleSyncRequest).
             // For cold-start Reconnect: creds.ReconnectTimeoutMs — the host slot lifetime.
             if (!_completed)
             {
@@ -270,17 +273,21 @@ namespace xpTURN.Klotho.Core
                 return;
             }
 
+            // The host may take the player's place away while the handshake runs (KlothoNetworkService.DisconnectLosingPlace).
+            int payload = _transport.LastDisconnectPayload;
+            bool placeLost = reason == DisconnectReason.RemoteDisconnect && payload > KlothoNetworkService.PLACE_LOST_CODE;
+
             if (_reconnectCreds != null)
             {
                 _onFailed?.Invoke(new ReconnectFailedException(
-                    reason == DisconnectReason.NetworkFailure ? ReconnectRejectReason.NetworkFailure : ReconnectRejectReason.Unknown));
+                    placeLost ? (ReconnectRejectReason)(payload - KlothoNetworkService.PLACE_LOST_CODE)
+                    : reason == DisconnectReason.NetworkFailure ? ReconnectRejectReason.NetworkFailure : ReconnectRejectReason.Unknown));
                 return;
             }
 
             // Join path: a server reject reason rides on the disconnect packet payload (>= 0 = present).
             // Fall back to the transport reason when there is no payload.
-            int payload = _transport.LastDisconnectPayload;
-            JoinFailReason joinReason = payload >= 0
+            JoinFailReason joinReason = payload >= 0 && !placeLost
                 ? JoinFailReasonExtensions.FromJoinReject((byte)payload)
                 : JoinFailReasonExtensions.FromDisconnect(reason);
             _onFailed?.Invoke(new JoinFailedException(joinReason));
@@ -329,6 +336,10 @@ namespace xpTURN.Klotho.Core
 
         private void HandleSyncRequest(SyncRequestMessage msg)
         {
+            // The host or server has every sample and holds the join until the match runs: the wait starts over.
+            if (msg.Sequence >= KlothoNetworkService.HELD_JOIN_SEQUENCE)
+                _connectStartMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
             var reply = new SyncReplyMessage
             {
                 Magic = msg.Magic,

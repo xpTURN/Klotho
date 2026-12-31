@@ -212,9 +212,9 @@ namespace Brawler
             if (!HasOwnCharacter(frame, playerId))
             {
                 // Framework's reliability tracker handles retry / escalation / fault injection for the
-                // outstanding spawn cmd. Emit an empty-move filler only when it does not collide with
-                // the outstanding spawn cmd's target slot (single cmd per (tick, playerId)).
-                if (_spawnHandle != null && !_spawnHandle.WouldCollideAt(tick))
+                // outstanding spawn cmd. Emit an empty-move filler meanwhile: the spawn cmd is a reliable one
+                // and takes no input's place.
+                if (_spawnHandle != null)
                 {
                     var emptyInput = CommandPool.Get<PlayerInputCommand>();
                     emptyInput.PlayerId = playerId;
@@ -241,13 +241,6 @@ namespace Brawler
                 _consumeHandle.Confirm();
                 _consumeHandle = null;
             }
-
-            // The consumable retry and this per-tick input share the single (tick, playerId) slot (last write
-            // wins). On the tick the outstanding consumable targets, skip this send so it is not overwritten;
-            // leave the one-shot inputs unconsumed so they fire next tick (deferred, not lost). Only the move
-            // axis of this one tick is dropped (physics keeps momentum).
-            if (_consumeHandle != null && !_consumeHandle.IsResolved && _consumeHandle.WouldCollideAt(tick))
-                return;
 
             // Single unified per-tick input (InputCommand sets Tick to CurrentTick+InputDelay). Move +
             // jump + attack + skill packed into one (tick, playerId) slot. Attack and skill are NOT

@@ -55,6 +55,7 @@ namespace xpTURN.Klotho.Network.Tests
         static readonly FieldInfo LastResyncResponseTimeField = typeof(KlothoNetworkService).GetField("_lastResyncResponseTime", Priv);
         static readonly FieldInfo LastCorrectiveResetMsField = typeof(KlothoEngine).GetField("_lastCorrectiveResetMs", Priv);
         static readonly FieldInfo LastResyncFailureReportMsField = typeof(KlothoEngine).GetField("_lastResyncFailureReportMs", Priv);
+        static readonly FieldInfo CommandFloorField = typeof(KlothoEngine).GetField("_lateJoinCommandFloorTick", Priv);
         static readonly FieldInfo TransportField = typeof(KlothoNetworkService).GetField("_transport", Priv);
         static readonly FieldInfo ServiceLoggerField = typeof(KlothoNetworkService).GetField("_logger", Priv);
         static readonly MethodInfo RequestResyncMethod = typeof(KlothoEngine).GetMethod("RequestFullStateResync", Priv);
@@ -560,8 +561,8 @@ namespace xpTURN.Klotho.Network.Tests
 
         // A late joiner (join delay 10) or a restarted app that comes back 10 frames after g1 drops at frame 40, on a link of
         // 3 frames, the catch-up running `speed` ticks a frame, its loop stopped for `hold` frames once it connects. In its
-        // first frame after the hold ("once"), or in every frame while it catches up ("every"), the game calls InputCommand
-        // on it, as a handler outside the input poll does. 600 frames follow.
+        // first frame after the hold ("once"), or in every frame while it catches up ("every"), it sends a command, as an older
+        // guest's InputCommand does. 600 frames follow.
         CallRun RunACallDuringTheCatchup(string form, int speed, int hold, string call)
         {
             bool cold = form == "cold reconnect";
@@ -610,7 +611,9 @@ namespace xpTURN.Klotho.Network.Tests
                     }
                     var command = CommandPool.Get<ColdReconnectACommand>();
                     command.Seq = CalledSeqBase + run.Calls++;
-                    target.Engine.InputCommand(command);
+                    command.PlayerId = targetPlayer;
+                    command.Tick = Math.Max((int)CommandFloorField.GetValue(target.Engine), target.Engine.CurrentTick + target.Engine.InputDelay + target.Engine.RecommendedExtraDelay);
+                    target.NetworkService.SendCommand(command);
                 }
                 _h.Tick();
                 FrameEnd();
@@ -630,14 +633,14 @@ namespace xpTURN.Klotho.Network.Tests
             yield return new TestCaseData("cold reconnect", 2, 120, "once");
         }
 
-        // T8 — a guest on which the game calls InputCommand while it catches up, before its marker reaches the host: the
-        // host keeps standing in for it until its marker, the quorum-miss watchdog does not take it for dropped, and the host
-        // keeps verifying. Desyncs are not asserted: the called command lands on a tick the host has run its stand-in at.
+        // T8 — an older guest that sends a command while it catches up, before its marker reaches the host: the host keeps
+        // standing in for it until its marker, the quorum-miss watchdog does not take it for dropped, and the host keeps
+        // verifying. Desyncs are not asserted: the command lands on a tick the host has run its stand-in at.
         [TestCaseSource(nameof(CallsDuringTheCatchup))]
         public void ACommandCalledWhileCatchingUp_LeavesTheStandInOnUntilTheMarker(string form, int speed, int hold, string call)
         {
             var run = RunACallDuringTheCatchup(form, speed, hold, call);
-            Assert.IsTrue(run.CalledBeforeTheMarker, $"precondition: the game called InputCommand while the guest caught up, before its marker reached the host {run}");
+            Assert.IsTrue(run.CalledBeforeTheMarker, $"precondition: the guest sent a command while it caught up, before its marker reached the host {run}");
             Assert.AreEqual(0, run.Activations, $"the quorum-miss watchdog took the guest for dropped {run}");
             Assert.LessOrEqual(run.MostHostLag, MostLagWithACall, $"the host's verified tick behind its current tick {run}");
             Assert.AreEqual(0, run.EndTicksDiffering, $"ticks the peers hold different states for at the end {run}");

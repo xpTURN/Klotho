@@ -94,13 +94,17 @@ namespace xpTURN.Klotho.Core
             }
 
             // Legacy slot path (P2P / server-side issue / non-reliable command).
-            _engine.InputCommand(cmd, extraDelay: 0);
+            // One that does not go out is given again at the next retry. A system command, as every reliable one is, holds no
+            // input slot: no input can collide with it.
+            if (!_engine.TryInputCommand(cmd, extraDelay: 0))
+                handle.IssueCount = 0;
+            else if (!(cmd is ISystemCommand))
+                handle.OutstandingTargetTick = _engine.CurrentTick + _engine.InputDelay;
             handle.LastAttemptTick = _engine.CurrentTick;
-            handle.OutstandingTargetTick = _engine.CurrentTick + _engine.InputDelay;
 
             _handles[playerId] = handle;
 
-            _logger?.KInformation($"[KlothoEngine][Reliable] Issue: playerId={playerId}, cmdType={cmd.GetType().Name}, targetTick={handle.OutstandingTargetTick}");
+            _logger?.KInformation($"[KlothoEngine][Reliable] Issue: playerId={playerId}, cmdType={cmd.GetType().Name}, targetTick={handle.OutstandingTargetTick}, issueCount={handle.IssueCount}");
 
             return handle;
         }
@@ -169,8 +173,10 @@ namespace xpTURN.Klotho.Core
                     CommandPool.Return(cmd);
                     continue;
                 }
-                _engine.InputCommand(cmd, extraDelay: handle.CurrentExtraDelay);
-                handle.OutstandingTargetTick = currentTick + inputDelay + handle.CurrentExtraDelay;
+                if (!_engine.TryInputCommand(cmd, extraDelay: handle.CurrentExtraDelay))
+                    continue;
+                if (!(cmd is ISystemCommand))
+                    handle.OutstandingTargetTick = currentTick + inputDelay + handle.CurrentExtraDelay;
                 handle.IssueCount++;
 
                 if (forced)
@@ -248,6 +254,7 @@ namespace xpTURN.Klotho.Core
 
                 // Legacy slot path: clear cooldown so the next due check re-emits immediately.
                 handle.LastAttemptTick = -1;
+                handle.OutstandingTargetTick = -1;
             }
         }
 

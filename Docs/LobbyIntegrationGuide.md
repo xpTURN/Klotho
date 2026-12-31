@@ -481,7 +481,7 @@ On failure the authority returns `Reject(wireCode)` → the core sends `JoinReje
 | IdentitySessionMismatch (cross-match / wrong room) | 8 | 14 |
 | IdentityRejected (redeem deny / ban / consumed nonce) | 9 | 15 |
 | IdentityRequired (validator present, no ticket) | 10 | 16 |
-| IdentityValidationFailed (transport fault / redeem timeout) | 11 | 17 |
+| IdentityValidationFailed (transport fault / redeem timeout / the validator threw on a P2P host, or a handle that a server waited for threw) | 11 | 17 |
 
 ---
 
@@ -533,7 +533,7 @@ LAN / prototype / samples keep working as-is; only production turns on the provi
 - [ ] Lobby: attach the account's owned set — P2P into the ticket payload (`issueTicket`), SD into the `redeemTicket` response — deterministic per account (reconnect re-redeem recovers the identical blob); keep it small
 - [ ] Server/host: implement `IPlayerConfigEntitlementGuard` (clamp start-of-match selection) and/or `IReliableCommandEntitlementGate` (drop unowned in-match commands); read the seed via `IKlothoEngine.GetPlayerEntitlement` at tick-0
 - [ ] SD: register on `RoomManagerConfig.PlayerConfigEntitlementGuard` / `.ReliableCommandEntitlementGate`. P2P: `WithPlayerConfigEntitlementGuard(...)` (this also turns on original-ticket propagation + per-peer re-verify; the validator must also implement `IPropagatedTicketVerifier`)
-- [ ] P2P only: the guard/seed/no-op logic must be a **deterministic pure function** (same signed bytes → byte-identical verdict on every peer) — no RNG / float / culture / dictionary-order, else tick-0 desync
+- [ ] P2P only: the guard/seed/no-op logic must be a **deterministic pure function** (same signed bytes → byte-identical verdict on every peer) — no RNG / float / culture / dictionary-order, else tick-0 desync. The guard also runs on a late joiner, for the configs sent before it came in, so `Check` must pass its own replacement. It must not throw: a peer whose guard threw goes without that config, and if it was the host's, everyone does
 - [ ] Leave the hooks unset for identity-only / LAN / prototype → `PlayerConfig` behaves exactly as today (no regression)
 
 **Match results (server → lobby — §4-F, optional)**
@@ -644,7 +644,7 @@ Already carried by the identity channel (§3) — no new transport:
 
 | Hook | When | Verdict | Notes |
 |---|---|---|---|
-| `IPlayerConfigEntitlementGuard.Check(playerId, entitlement, selection)` | client config arrives (post-join) | `Pass` / `Clamp(replacement)` / `Reject(wireCode)` | cross-check a *selection* against the owned set; recommended default is **clamp-to-default**, not reject |
+| `IPlayerConfigEntitlementGuard.Check(playerId, entitlement, selection)` | client config arrives (post-join); P2P also on a late joiner, for the configs sent before it came in, as the host left them | `Pass` / `Clamp(replacement)` / `Reject(wireCode)`; P2P: `Pass` for its own replacement | cross-check a *selection* against the owned set; recommended default is **clamp-to-default**, not reject |
 | `IReliableCommandEntitlementGate.Check(playerId, entitlement, command)` | in-match reliable command | `Accept` / `Drop` | an unowned action simply does not happen (no “default action” to substitute) |
 | `IPropagatedTicketVerifier.ReverifyPropagatedTicket(ticket)` | P2P guest, each propagated ticket | `IdentityValidationOutcome` | **signature-only** (do NOT re-check expiry/nonce/session) — the join-time gate already did; the reference P2P validator implements this alongside `IPlayerIdentityValidator` |
 | `IKlothoEngine.GetPlayerEntitlement(playerId)` | tick-0 world init | `byte[]` (opaque) | read it in `OnInitializeWorld` (before `SaveSnapshot(0)`) to seed the sim deterministically |

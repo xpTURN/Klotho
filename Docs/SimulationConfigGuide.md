@@ -18,7 +18,7 @@
 | `SDInputLeadTicks` | Less server-arrival slack · risk of unapplied input | Higher perceived input latency · greater stability | — (SD only) |
 | `InterpolationDelayTicks` | Fresher remote entities · more jitter exposure | Smoother interpolation · more delay | — (View) |
 | `EnableErrorCorrection` | Rollback jumps are drawn in full | Rollback jumps are visually smoothed | — (View · **inert without the marker in [1.1](#11-enabling-error-correction--three-touches)**) |
-| `QuorumMissDropTicks` | Faster presumed-drop recovery · false-positive rollback thrash on jitter | Slower recovery · more jitter-tolerant | — (P2P only) |
+| `QuorumMissDropTicks` | Faster presumed-drop recovery · false-positive rollback thrash on jitter | Slower recovery · more jitter-tolerant · off at `MaxRollbackTicks` or more | — (P2P only · needs `UsePrediction` on) |
 | `DiagnosticHistoryTicks` | `0` disables · desync localization falls back to check-tick granularity | Deeper layered hash history · **new** per-tick hash cost under P2P | — (diagnostic-only · not wire-propagated) |
 
 **Key formulas (SD mode):**
@@ -136,7 +136,7 @@ A genre where a single input frame translates directly to a visible result. **Ro
 | `SyncCheckInterval` | 30 | 30 | Once per second (Mobile ~1.2 s) |
 | `UsePrediction` | `true` | `true` | Required |
 | `SDInputLeadTicks` | — | **2** (2–4) | Keep small under SD |
-| `QuorumMissDropTicks` | **20** (10–40) | — | P2P presumed-drop watchdog (PC only) |
+| `QuorumMissDropTicks` | **20** (10–40) | — | No effect here: the P2P presumed-drop watchdog acts only while this and `InputDelayTicks` + extra delay + 12 are below `MaxRollbackTicks`. A player whose link dies is dropped when the link times out |
 | `EnableErrorCorrection` | `false` | `true` | Smoother interpolation on mobile |
 | `InterpolationDelayTicks` | **3** | **3** | Budget 51/75 ms. 1 and 2 were recommended here before the formula and have budget ≤ 0 — at a 16ms tick use 4 |
 | `MaxEntities` | 32 | 32 | Sized to characters + projectiles |
@@ -169,7 +169,7 @@ Many entities · responsiveness matters · deterministic simulation (the Brawler
 **Tuning notes:**
 - For builds with many characters/projectiles, set `MaxEntities` to the measured peak + 25% headroom.
 - In mobile handover environments (LTE↔5G transitions), raise `SDInputLeadTicks` to 8–10.
-- When running P2P, raise `InputDelayTicks` to 3–4, ignore `SDInputLeadTicks`, and tune `QuorumMissDropTicks` (default 20, sweet spot 20–40) for presumed-drop recovery.
+- When running P2P, set `UsePrediction` to `true`, raise `InputDelayTicks` to 3–4, ignore `SDInputLeadTicks`, and tune `QuorumMissDropTicks` (default 20, sweet spot 20–40, below `MaxRollbackTicks`) for presumed-drop recovery.
 
 ### 3.3 MOBA / Co-op Action RPG (PvE)
 
@@ -199,7 +199,7 @@ Many units · low input frequency · rollback impractical (simulation cost too h
 | `SyncCheckInterval` | 10 | 10 | Fast desync detection |
 | `UsePrediction` | `false` | `false` | Required |
 | `SDInputLeadTicks` | **4** | **6** | Only under SD |
-| `QuorumMissDropTicks` | **20** (10–40) | — | P2P watchdog (when PC runs P2P) |
+| `QuorumMissDropTicks` | **20** (10–40) | — | No effect with `UsePrediction` off: a player whose app hangs stops a P2P match until its link drops |
 | `EnableErrorCorrection` | `false` | `false` | Correction unnecessary |
 | `MaxEntities` | 1024+ | 512+ | Sized to unit count |
 

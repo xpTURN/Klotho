@@ -131,7 +131,9 @@ namespace xpTURN.Klotho.Network
             if (!_messageCache.TryGetValue(type, out var message))
             {
                 message = creator();
-                _messageCache[type] = message;
+                // The engine keeps a player's config, so each one gets an object of its own.
+                if (!(message is Core.PlayerConfigBase))
+                    _messageCache[type] = message;
             }
 
             var reader = new SpanReader(data, offset, length);

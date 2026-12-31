@@ -19,7 +19,7 @@ namespace xpTURN.Klotho.Network
         private readonly List<int> _deferredFullStateRequestPeers = new List<int>();
         private readonly FullStateRequestMessage _deferredFullStateRequestMessage = new FullStateRequestMessage();
 
-        // Set when this guest sends a FullStateRequest (desync-resync), consumed in
+        // Set when this guest sends a FullStateRequest (desync-resync, or a reconnect too far behind), consumed in
         // HandleFullStateResponse to flip _lateJoinState to Active. Without it, the resync path
         // leaves _lateJoinState unchanged and HandleCatchupInputMessage silent-drops the host's
         // catchup batch for the resync tick — verified chain stalls permanently.
@@ -143,8 +143,9 @@ namespace xpTURN.Klotho.Network
             _unsentTicks.Clear();
         }
 
-        // Host: a command of playerId reached it past its rollback window at a tick it holds no command of the player at
-        // (HandleCommandMessage), which it ran on its prediction of the player. That prediction is filled in, sealed and
+        // Host: fills a tick past its rollback window at which it holds no command of playerId and which it ran on its
+        // prediction of the player: a command of the player reached it too late there (HandleCommandMessage), or its
+        // stand-ins missed it (InjectCatchupPlayerInputs). That prediction is filled in, sealed and
         // sent to every peer, as for the ticks below a served state (ConfirmUnsentTicksBelow), so every peer runs the
         // command the host ran there.
         private void ConfirmRanPredictionAt(int playerId, int tick)
@@ -226,7 +227,7 @@ namespace xpTURN.Klotho.Network
         // peer (a second would only queue behind it), and while the peer may have verified the tick it would be served.
         private bool HoldsRequest(int peerId, int requestTick, long now)
         {
-            if (_lateJoinCatchups.TryGetValue(peerId, out var answer) && answer.IsInSessionResync && !answer.CompletionReceived)
+            if (_lateJoinCatchups.TryGetValue(peerId, out var answer) && answer.AnswersRequest && !answer.CompletionReceived)
                 return true;
             if (_lastResyncResponseTime.TryGetValue(peerId, out long lastTime) && now - lastTime < ResyncPolicy.RESYNC_RESPONSE_COOLDOWN_MS)
                 return true;
@@ -296,7 +297,7 @@ namespace xpTURN.Klotho.Network
             {
                 int currentTick = _engine.CurrentTick;
                 int joinTick = currentTick + _engine.InputDelay + _engine.RecommendedExtraDelay;
-                bool catchupRegistered = _lateJoinCatchups.ContainsKey(peerId);
+                bool catchupRegistered = _lateJoinCatchups.TryGetValue(peerId, out var registered);
                 _lateJoinCatchups[peerId] = new LateJoinCatchupInfo
                 {
                     PeerId = peerId,
@@ -306,7 +307,8 @@ namespace xpTURN.Klotho.Network
                     JoinTick = joinTick,
                     CatchupEndTick = catchupRegistered ? CatchupEndTickFor(joinTick) : joinTick,
                     IsReconnect = true,
-                    IsInSessionResync = true,
+                    IsInSessionResync = !catchupRegistered || registered.CompletionReceived,
+                    AnswersRequest = true,
                 };
                 if (!catchupRegistered)
                     SendHeldInputs(peerId, ServedFullStateTickOr(currentTick));
@@ -329,6 +331,15 @@ namespace xpTURN.Klotho.Network
         private void HandleFullStateResponse(FullStateResponseMessage msg)
         {
             if (IsHost) return;
+
+            // The host has started the match, so this guest starts too, even if its own clock says not yet. The host
+            // announces a player who comes in from here on behind this state, and that player is not one to start with.
+            // A throw of the game's is contained: the transport would drop the messages that came behind this state.
+            if (msg.KindEnum == FullStateKind.InitialState && Phase == SessionPhase.Countdown)
+            {
+                try { StartPlaying(); }
+                catch (Exception ex) { _logger?.KError($"[KlothoNetworkService] A subscriber threw as the match started — ignored: {ex}"); }
+            }
 
             // The state of a link that was lost: this guest waits for the one it reconnects with.
             if (_reconnectState == ReconnectState.WaitingForTransport || _reconnectState == ReconnectState.SendingRequest)
@@ -359,12 +370,14 @@ namespace xpTURN.Klotho.Network
                 // batch passes the guard and normal P2P broadcast also flows in.
                 _lateJoinState = LateJoinState.Active;
                 // No catch-up runs here. The host keeps the reconnect's catch-up going until it has this peer's
-                // CatchupComplete, which goes once this update has taken in the messages that came with the full state
+                // CatchupComplete or serves it another full state; the marker, or the request for that state, goes
+                // once this update has taken in the messages that came with the full state
                 // (CompleteInSessionReconnect). A marker may have gone out while the link was down; its answer does not
                 // come.
                 EndStandInEndWaitOnLinkLoss();
                 _inSessionReconnectCompletionPending = true;
-                OnReconnected?.Invoke();
+                try { OnReconnected?.Invoke(); }
+                catch (Exception ex) { _logger?.KError($"[KlothoNetworkService] An OnReconnected subscriber threw — ignored: {ex}"); }
                 _logger?.KInformation($"[KlothoNetworkService][Reconnect] Reconnect complete: tick={msg.Tick}");
             }
 
@@ -433,16 +446,18 @@ namespace xpTURN.Klotho.Network
 
         // The CatchupComplete of a guest that reconnected in session. The catch-up batch that came with the full state
         // holds the host's stand-in empty commands for this player, up to the newest tick it holds one at, and the host
-        // goes on standing in for it at its own current tick until this marker reaches it — stand-ins this peer never
+        // goes on standing in for it up to its own current tick until this marker reaches it — stand-ins this peer never
         // holds. Those ticks are the host's. This peer's own commands start past the stand-ins it holds and past the last
         // slot it filled, behind a prefill of empty commands that covers the ticks up to its first real command; an empty
         // command meeting the host's empty one changes nothing. When the stand-ins it holds reach the join tick (the
         // current tick + InputDelay + RecommendedExtraDelay), the prefill covers InputDelay + RecommendedExtraDelay ticks,
         // as after a late join (HandleCatchupComplete). It reaches past the stand-ins still in flight (EstimateStandInEnd)
         // when their estimated end lies within MaxRollbackTicks + InSessionReconnectLeadMarginTicks of the current tick.
-        // A first own tick further ahead than that is not taken — the other peers would run those ticks on a prediction of
-        // this player while it runs up to them, and its commands would reach them past their rollback window — and, as
-        // with no prefill, the commands start at the current tick.
+        // A first own tick further ahead than that is not taken: the other peers would run those ticks on a prediction of
+        // this player while it runs up to them, and its commands would reach them past their rollback window. The guest
+        // asks for a fresh full state instead and runs no tick before it has applied that one, when its marker goes. A
+        // reliable command the game issues meanwhile is held until then; any other is dropped. The host goes on standing
+        // in for it until that marker arrives.
         private void CompleteInSessionReconnect()
         {
             _inSessionReconnectCompletionPending = false;
@@ -456,13 +471,18 @@ namespace xpTURN.Klotho.Network
             int firstOwnTick = newestHeldOwnTick != int.MinValue && newestHeldOwnTick >= currentTick ? newestHeldOwnTick + 1 : currentTick;
             if (lastOwnSlotTick != int.MinValue && lastOwnSlotTick >= firstOwnTick)
                 firstOwnTick = lastOwnSlotTick + 1;
+            if (engine != null && firstOwnTick - currentTick > leadCap)
+            {
+                engine.RequestFullStateResync();
+                return;
+            }
             int prefillEnd = newestHeldOwnTick != int.MinValue && newestHeldOwnTick >= joinTick ? firstOwnTick + delay - 1 : firstOwnTick - 1;
             int standInEnd = EstimateStandInEnd(InSessionReconnectStandInMarginTicks);
             if (standInEnd > prefillEnd && standInEnd - currentTick <= leadCap)
                 prefillEnd = standInEnd;
-            if (prefillEnd < firstOwnTick || firstOwnTick - currentTick > leadCap)
+            if (prefillEnd < firstOwnTick)
             {
-                SendCatchupComplete(currentTick, pastLeadCap: firstOwnTick - currentTick > leadCap);
+                SendCatchupComplete(currentTick);
                 return;
             }
 
